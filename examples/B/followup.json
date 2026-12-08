@@ -1,0 +1,7 @@
+{
+  "case": "B",
+  "source": "synthetic",
+  "notes": {
+    "receiver_baud": 115200
+  }
+}

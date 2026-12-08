@@ -1,0 +1,53 @@
+{
+  "id": "A",
+  "kind": "enable",
+  "source": "synthetic",
+  "project": "../../参考工程/TPS54331-DCDC/ProPrj_TPS54331降压 DCDC 3.3V_2026-12-07.epro",
+  "board": "2.0",
+  "symptom": "上电后端口无输出。",
+  "points": {
+    "vin": [
+      "U3",
+      "2"
+    ],
+    "en": [
+      "R7",
+      "1"
+    ],
+    "vout": [
+      "F1",
+      "2"
+    ]
+  },
+  "limits": {
+    "vin_min_V": 4.88,
+    "en_low_V": 0.5,
+    "off_max_V": 0.2
+  },
+  "captures": {
+    "vin": {
+      "file": "fault.csv",
+      "channel": "vin_V",
+      "point": "vin",
+      "time": "time_ms",
+      "time_unit": "ms",
+      "unit": "V",
+      "window": [
+        0,
+        2
+      ]
+    },
+    "vout": {
+      "file": "fault.csv",
+      "channel": "vout_V",
+      "point": "vout",
+      "time": "time_ms",
+      "time_unit": "ms",
+      "unit": "V",
+      "window": [
+        0,
+        2
+      ]
+    }
+  }
+}

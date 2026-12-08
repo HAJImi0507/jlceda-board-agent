@@ -1,0 +1,32 @@
+{
+  "id": "B",
+  "kind": "uart",
+  "source": "synthetic",
+  "project": "../../参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro",
+  "board": "Board1",
+  "symptom": "发送固定 0x55，接收端乱码。",
+  "points": {
+    "tx": [
+      "H4",
+      "15"
+    ],
+    "gnd": [
+      "H4",
+      "2"
+    ]
+  },
+  "captures": {
+    "tx": {
+      "file": "tx.csv",
+      "channel": "tx",
+      "point": "tx",
+      "time": "time_us",
+      "time_unit": "us",
+      "unit": "logic",
+      "window": [
+        0,
+        1600
+      ]
+    }
+  }
+}

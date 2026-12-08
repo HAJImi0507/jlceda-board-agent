@@ -1,0 +1,18 @@
+{
+  "case": "A",
+  "source": "synthetic",
+  "captures": {
+    "en": {
+      "file": "en.csv",
+      "channel": "en_V",
+      "point": "en",
+      "time": "time_ms",
+      "time_unit": "ms",
+      "unit": "V",
+      "window": [
+        0,
+        2
+      ]
+    }
+  }
+}

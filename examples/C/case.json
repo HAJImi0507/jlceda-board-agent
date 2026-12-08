@@ -1,0 +1,48 @@
+{
+  "id": "C",
+  "kind": "ripple",
+  "source": "synthetic",
+  "project": "../../参考工程/TPS54331-DCDC/ProPrj_TPS54331降压 DCDC 3.3V_2026-12-07.epro",
+  "board": "2.0",
+  "symptom": "第二组输出波形的纹波看起来比基线大。",
+  "points": {
+    "out": [
+      "C5",
+      "2"
+    ],
+    "gnd": [
+      "C5",
+      "1"
+    ],
+    "port": [
+      "F1",
+      "2"
+    ]
+  },
+  "captures": {
+    "baseline": {
+      "file": "baseline.csv",
+      "channel": "out_mV",
+      "point": "out",
+      "time": "time_us",
+      "time_unit": "us",
+      "unit": "mV",
+      "window": [
+        0,
+        20
+      ]
+    },
+    "suspect": {
+      "file": "suspect.csv",
+      "channel": "out_mV",
+      "point": "out",
+      "time": "time_us",
+      "time_unit": "us",
+      "unit": "mV",
+      "window": [
+        0,
+        20
+      ]
+    }
+  }
+}

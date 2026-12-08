@@ -1,0 +1,12 @@
+{
+  "case": "B",
+  "source": "synthetic",
+  "notes": {
+    "retest": {
+      "receiver_baud": 9600,
+      "format": "8N1",
+      "only_receiver_changed": true,
+      "rx_hex": "55 55 55 55"
+    }
+  }
+}

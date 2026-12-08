@@ -1,0 +1,24 @@
+{
+  "case": "C",
+  "source": "synthetic",
+  "notes": {
+    "setups": {
+      "baseline": {
+        "load_mA": 50,
+        "input_V": 5.2,
+        "probe": "C5 短地弹簧",
+        "bandwidth_MHz": 5,
+        "coupling": "AC",
+        "sample_rate_Hz": 20000000
+      },
+      "suspect": {
+        "load_mA": 50,
+        "input_V": 5.2,
+        "probe": "C5 短地弹簧",
+        "bandwidth_MHz": 5,
+        "coupling": "AC",
+        "sample_rate_Hz": 20000000
+      }
+    }
+  }
+}
