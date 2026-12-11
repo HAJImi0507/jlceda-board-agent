@@ -1,0 +1,534 @@
+"""Turn uploaded design, visual and measurement evidence into a cited diagnosis.
+
+This module is the single intake path for the web desk.  It owns attachment
+decoding, ZIP expansion, per-file PDF page selection, text decoding, the
+evidence table handed to the tool-calling agent, and the deterministic offline
+fallback.
+"""
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import io
+import json
+import math
+import re
+import zipfile
+from pathlib import PurePosixPath
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from . import eda_parser
+from .agent import AgentError, retry_once
+from .offline import offline_report
+from .providers import ProviderError, ScriptedProvider, build
+from .report import markdown as report_markdown
+from .session import SessionStore
+from .tools import EvidenceStore, ToolBox
+
+DESIGN = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2"}
+FIRMWARE = {".ioc", ".c", ".h"}
+PHOTOS = {".jpg", ".jpeg", ".png", ".webp"}
+TEXT = {".txt"}
+FORMATS = DESIGN | FIRMWARE | PHOTOS | TEXT | {".pdf", ".csv"}
+LIMIT = 48 * 1024 * 1024
+MAX_FILES = 160
+MAX_IMAGES = 16
+TEXT_LIMIT_CHARS = 12000
+PAGE_PATTERN = re.compile(r"[1-9]\d{0,3}(?:\s*,\s*[1-9]\d{0,3}){0,15}")
+
+
+class UploadList(list):
+    """Attachment list that also carries the names ZIP expansion had to skip."""
+
+    def __init__(self, *args, skipped=None):
+        super().__init__(*args)
+        self.skipped = skipped or []
+
+
+def _decode_text(raw: bytes) -> tuple[str, str]:
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8/replace"
+
+
+def uploads(entries):
+    """Decode base64 attachments, expanding archives and reporting skipped members.
+
+    ``.epro`` / ``.epro2`` are archives too: their uncompressed content is
+    charged against the same 48 MiB budget as everything else, so a small
+    archive cannot smuggle an unbounded project into memory.
+    """
+    if not isinstance(entries, list) or len(entries) > MAX_FILES:
+        raise ValueError(f"每次最多接收 {MAX_FILES} 个文件")
+    result, skipped = [], []
+    total = 0
+
+    def charge(size, what):
+        nonlocal total
+        total += size
+        if total > LIMIT:
+            raise ValueError(f"{what} 超过 48 MiB 解包预算")
+
+    def add(name, raw):
+        charge(len(raw), name)
+        if len(result) >= MAX_FILES:
+            raise ValueError("工程及其他附件解包后限 48 MiB、160 个文件")
+        result.append((name, raw))
+
+    for item in entries:
+        if not isinstance(item, dict) or "name" not in item or "data" not in item:
+            raise ValueError("附件结构无效")
+        name = item["name"]
+        if not isinstance(name, str) or not name or len(name) > 450:
+            raise ValueError("文件名无效")
+        raw = base64.b64decode(item["data"], validate=True)
+        ext = PurePosixPath(name).suffix.lower()
+        if ext == ".zip" or (ext == ".eprj3" and zipfile.is_zipfile(io.BytesIO(raw))):
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                before = len(result)
+                for member in archive.infolist():
+                    if member.is_dir():
+                        continue
+                    inner = PurePosixPath(member.filename)
+                    if inner.suffix.lower() not in FORMATS:
+                        skipped.append(f"{name}/{member.filename}")
+                        continue
+                    if member.file_size > LIMIT - total or len(result) >= MAX_FILES:
+                        raise ValueError("工程超过解析上限")
+                    add(f"{name}/{member.filename}", archive.read(member))
+                if before == len(result):
+                    raise ValueError("压缩包内没有可用的设计、波形、图片、PDF 或固件文件")
+        elif ext in (".epro", ".epro2") and zipfile.is_zipfile(io.BytesIO(raw)):
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                uncompressed = sum(m.file_size for m in archive.infolist()
+                                   if not m.is_dir())
+            if uncompressed > LIMIT - total:
+                raise ValueError(f"{name} 解压后超过 48 MiB 预算（{uncompressed} 字节）")
+            add(name, raw)
+        elif ext in FORMATS:
+            add(name, raw)
+        else:
+            raise ValueError("不支持的附件格式：" + name)
+    return UploadList(result, skipped=skipped)
+
+
+def image_payload(image, label):
+    image = ImageOps.exif_transpose(image)
+    image.thumbnail((2400, 2400))
+    rgb = Image.new("RGB", image.size, "white")
+    if "A" in image.getbands() or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+    else:
+        rgb.paste(image.convert("RGB"))
+    output = io.BytesIO()
+    rgb.save(output, "JPEG", quality=91)
+    return {"name": label, "data": base64.b64encode(output.getvalue()).decode("ascii")}
+
+
+def wave(raw):
+    """Column statistics for the interactive canvas, with explicit unit checking."""
+    text, encoding = _decode_text(raw)
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    rows = csv.reader(io.StringIO(text), dialect)
+    headers = next(rows, [])
+    if len(headers) < 2 or len(headers) > 32:
+        raise ValueError("波形 CSV 需含时间列和至少一个通道，最多 32 列")
+    low = [math.inf] * len(headers)
+    high = [-math.inf] * len(headers)
+    changes = [0] * len(headers)
+    prev = None
+    count = 0
+    gaps = []
+    first = None
+    for row in rows:
+        if not any(row):
+            continue
+        if len(row) != len(headers):
+            raise ValueError("CSV 列数不一致")
+        values = list(map(float, row))
+        if not all(map(math.isfinite, values)):
+            raise ValueError("CSV 含无效数值")
+        if prev:
+            if values[0] <= prev[0]:
+                raise ValueError("CSV 第一列必须为严格递增的时间")
+            if len(gaps) < 32 and values[1] != prev[1]:
+                gaps.append(values[0])
+        if first is None:
+            first = values
+        for i, v in enumerate(values):
+            low[i] = min(low[i], v)
+            high[i] = max(high[i], v)
+            if prev and v != prev[i]:
+                changes[i] += 1
+        prev = values
+        count += 1
+    if count < 2:
+        raise ValueError("CSV 至少需要两个采样点")
+    from .tools import _infer_time_unit, _infer_value_unit
+    missing = []
+    if not _infer_time_unit(headers[0]):
+        missing.append({"field": "time_unit", "column": headers[0]})
+    for header in headers[1:]:
+        if not _infer_value_unit(header):
+            missing.append({"field": "unit", "column": header})
+    return {"samples": count, "start": first[0], "end": prev[0], "time_column": headers[0],
+            "encoding": encoding, "missing_units": missing,
+            "channels": [{"name": headers[i], "min": low[i], "max": high[i],
+                          "peak_to_peak": high[i] - low[i], "changes": changes[i]}
+                         for i in range(1, len(headers))],
+            "first_channel_first_change_times": gaps}
+
+
+def _parse_pages(text, label):
+    if isinstance(text, (list, tuple)):
+        pages = [int(n) for n in text]
+        if any(n < 1 for n in pages):
+            raise ValueError(f"{label} 页码必须为正整数")
+        return list(dict.fromkeys(pages))
+    if isinstance(text, int):
+        return [text]
+    text = (text or "").strip()
+    if not text:
+        return []
+    if not PAGE_PATTERN.fullmatch(text):
+        raise ValueError(f"{label} 页码用英文逗号分隔，最多 16 页")
+    return list(dict.fromkeys(map(int, text.split(","))))
+
+
+def _region_bounds(region, image):
+    """Accept a legacy quadrant name or a normalised ``[x1, y1, x2, y2]`` box."""
+    oriented = ImageOps.exif_transpose(image)
+    width, height = oriented.size
+    if isinstance(region, dict):
+        region = region.get("box")
+    if isinstance(region, (list, tuple)) and len(region) == 4:
+        x1, y1, x2, y2 = (float(v) for v in region)
+        if not all(0 <= v <= 1 for v in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
+            raise ValueError("图片区域无效")
+        return (int(x1 * width), int(y1 * height), int(x2 * width), int(y2 * height))
+    quadrant = {"左上": (0, 0), "右上": (1, 0), "左下": (0, 1), "右下": (1, 1)}.get(region)
+    if quadrant is None:
+        raise ValueError("图片区域无效")
+    x, y = quadrant
+    return (x * (width // 2), y * (height // 2),
+            width if x else max(1, width // 2),
+            height if y else max(1, height // 2))
+
+
+def _roi_bytes(image):
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, "JPEG", quality=92)
+    return buffer.getvalue()
+
+
+def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=None):
+    """Build the evidence table, the image payload and the parsed board model."""
+    import pymupdf
+
+    regions = regions or {}
+    pdf_pages = pdf_pages or {}
+    meta = meta or {}
+    evidence = [{"id": "E0", "name": "用户描述", "kind": "text", "detail": description}]
+    store = EvidenceStore()
+    store.add(evidence[0])
+    images, warnings = [], []
+    skipped = getattr(files, "skipped", [])
+    if skipped:
+        warnings.append("压缩包内以下文件未被读取：" + "、".join(skipped[:20])
+                        + ("…" if len(skipped) > 20 else ""))
+
+    def attach(image, label):
+        if len(images) >= MAX_IMAGES:
+            raise ValueError("本轮最多分析 16 张图片或 PDF 页面，请缩小页码或分批选择材料")
+        images.append(image_payload(image, label))
+
+    design_files = [(name, raw) for name, raw in files
+                    if PurePosixPath(name).suffix.lower() in DESIGN]
+    ir = eda_parser.parse_files(design_files, meta) if design_files else None
+    if ir is not None:
+        warnings.extend(ir.warnings)
+
+    for index, (name, raw) in enumerate(files, 1):
+        ext = PurePosixPath(name).suffix.lower()
+        eid = f"E{index}"
+        record = {"id": eid, "name": name, "kind": "text",
+                  "sha256": hashlib.sha256(raw).hexdigest(), "raw": raw}
+        try:
+            if ext in PHOTOS:
+                record["kind"] = "image"
+                with Image.open(io.BytesIO(raw)) as image:
+                    if image.width * image.height > 65_000_000:
+                        raise ValueError("图片超过 6500 万像素")
+                    record["detail"] = {"pixels": image.size,
+                                        "view": "完整图像，最长边 2400 像素"}
+                    attach(image, eid)
+                    region = regions.get(name)
+                    if region:
+                        bounds = _region_bounds(region, image)
+                        oriented = ImageOps.exif_transpose(image)
+                        label = f"{eid}-ROI"
+                        attach(oriented.crop(bounds), label)
+                        sub = {"id": label, "name": f"{name} · ROI", "kind": "image",
+                               "raw": _roi_bytes(oriented.crop(bounds)),
+                               "detail": {"pixel_box": bounds, "source": eid}}
+                        evidence.append(sub)
+                        store.add(sub)
+            elif ext == ".pdf":
+                record["kind"] = "pdf"
+                selected = _parse_pages(pdf_pages.get(name), f"{name} 的")
+                with pymupdf.open(stream=raw, filetype="pdf") as doc:
+                    if doc.needs_pass:
+                        raise ValueError("请上传已解密 PDF")
+                    if not selected:
+                        selected = _parse_pages(pages, "PDF") or \
+                            list(range(1, min(len(doc), 4) + 1))
+                    if any(n > len(doc) for n in selected):
+                        raise ValueError("选择的页码超出此 PDF")
+                    record["detail"] = {"pages": len(doc), "reviewed": selected}
+                    if len(selected) < len(doc):
+                        warnings.append(f"{eid} 共 {len(doc)} 页，本轮读取 {selected}。")
+                    for n in selected:
+                        page = doc[n - 1]
+                        label = f"{eid}-P{n}"
+                        scale = min(2.2, 1800 / max(page.rect.width, page.rect.height, 1))
+                        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale),
+                                              colorspace=pymupdf.csRGB, alpha=False)
+                        attach(Image.frombytes("RGB", (pix.width, pix.height), pix.samples),
+                               label)
+                        sub = {"id": label, "name": f"{name} 第 {n} 页", "kind": "pdf",
+                               "detail": page.get_text()[:4000]}
+                        evidence.append(sub)
+                        store.add(sub)
+            elif ext in DESIGN:
+                record["kind"] = "design"
+                if ext == ".eprj3" and not zipfile.is_zipfile(io.BytesIO(raw)):
+                    manifest = json.loads(_decode_text(raw)[0])
+                    if not isinstance(manifest, dict) or "profile" not in manifest:
+                        raise ValueError("需要目录格式 .eprj3 工程索引")
+                    profile = manifest["profile"]
+                    record["detail"] = {"project": manifest.get("name"), "documents": {
+                        key: [v.get("title") or v.get("name")
+                              for v in profile.get(key, {}).values()]
+                        for key in ("boards", "schematics", "sheets", "pcbs")}}
+                    present = {PurePosixPath(n).suffix.lower() for n, _ in files}
+                    for suffix in (".esch2", ".epcb2"):
+                        if suffix not in present:
+                            warnings.append(f"{eid} 当前只提供部分工程，缺少 {suffix}，"
+                                            "可选择工程文件夹或 ZIP。")
+                else:
+                    mine = [doc for doc in (ir.documents if ir else [])
+                            if (doc.identity or {}).get("source_file") == name]
+                    record["detail"] = [eda_parser.summarize_document(doc, description)
+                                        for doc in (mine or (ir.documents if ir else []))[:6]]
+            elif ext == ".csv":
+                record["kind"] = "csv"
+                record["detail"] = wave(raw)
+                if record["detail"]["missing_units"]:
+                    warnings.append(f"{eid} 的列名缺少单位，"
+                                    "analyze_waveform 会返回 missing_units 而不输出数值。")
+            elif ext in FIRMWARE:
+                record["kind"] = "firmware"
+                text, encoding = _decode_text(raw)
+                record["detail"] = text[:TEXT_LIMIT_CHARS]
+                if len(text) > TEXT_LIMIT_CHARS:
+                    warnings.append(f"{eid} 文本摘录上限为 {TEXT_LIMIT_CHARS} 字符"
+                                    f"（按字符计，当前 {len(text)} 字符，{encoding}）。")
+            else:
+                record["kind"] = "text"
+                text, encoding = _decode_text(raw)
+                record["detail"] = text[:TEXT_LIMIT_CHARS]
+                if len(text) > TEXT_LIMIT_CHARS:
+                    warnings.append(f"{eid} 文本摘录上限为 {TEXT_LIMIT_CHARS} 字符"
+                                    f"（按字符计，当前 {len(text)} 字符，{encoding}）。")
+        except (ValueError, KeyError, TypeError, IndexError, UnicodeError,
+                UnidentifiedImageError, Image.DecompressionBombError, csv.Error,
+                RuntimeError, OSError, zipfile.BadZipFile) as exc:
+            raise ValueError(f"{name} 解析失败。{exc}") from exc
+        evidence.append(record)
+        store.add(record)
+    return evidence, images, warnings, store, ir
+
+
+def extract(description, files, pages, regions=None, pdf_pages=None, meta=None):
+    """Backwards compatible view of :func:`prepare`."""
+    evidence, images, warnings, _, _ = prepare(description, files, pages, regions,
+                                               pdf_pages, meta)
+    return evidence, images, warnings
+
+
+def resolve_provider(mode, config=None):
+    """Pick a backend.
+
+    ``auto`` really probes DSH, then an OpenAI-compatible endpoint, then
+    Gemini, and only falls back to the deterministic engine when none of them
+    is configured.  Returns ``(provider, reason)``.
+    """
+    if mode == "offline":
+        return None, "已选择离线确定性模式"
+    try:
+        return build(mode, config), None
+    except ProviderError as exc:
+        if mode in (None, "auto"):
+            return None, str(exc)
+        raise
+
+
+def _session_history(session, current_round):
+    """Attachments of earlier rounds, oldest first."""
+    history = []
+    for past in session.rounds:
+        if past["round"] >= current_round:
+            continue
+        for attachment in past["attachments"]:
+            blob = session.path / attachment["blob"]
+            if blob.is_file():
+                history.append((attachment["name"], blob.read_bytes()))
+    return history
+
+
+def _prior_rounds_note(session, current_round):
+    lines = []
+    for past in session.rounds:
+        if past["round"] >= current_round or not past.get("report"):
+            continue
+        report = past["report"]
+        lines.append(f"第 {past['round']} 轮用户记录：{past['description']}")
+        lines.append(f"第 {past['round']} 轮结论：{report.get('summary', '')}")
+        for check in report.get("checks", []):
+            lines.append(f"第 {past['round']} 轮待办检查：{check.get('instruction', '')}")
+    return "\n".join(lines)
+
+
+def review(data, provider=None, session_store=None, on_step=None):
+    """Run one round of the joint diagnosis and return a validated report."""
+    description = data.get("description", "")
+    if not isinstance(description, str) or len(description) > TEXT_LIMIT_CHARS:
+        raise ValueError(f"描述上限为 {TEXT_LIMIT_CHARS} 字")
+    files = uploads(data.get("files", []))
+    if not description.strip() and not files:
+        raise ValueError("请填写故障现象或添加附件")
+    regions = data.get("regions", {})
+    if not isinstance(regions, dict):
+        raise ValueError("图片区域无效")
+    pdf_pages = data.get("pdf_pages", {})
+    if not isinstance(pdf_pages, dict):
+        raise ValueError("PDF 页码映射无效")
+    eda_meta = data.get("eda_meta", {})
+    if not isinstance(eda_meta, dict):
+        raise ValueError("EDA 图页身份映射无效")
+
+    store_ = session_store or SessionStore()
+    session = store_.get_or_create(data.get("session_id"),
+                                   {"source": "web", "mode": data.get("mode")})
+    round_record = session.new_round(description)
+    for name, raw in files:
+        session.attach(name, raw, round_record["round"])
+
+    # A follow-up round must still see the project, photos and waveforms of the
+    # earlier rounds: merge them back in, deduplicated by content hash.
+    merged = []
+    seen = set()
+    for name, raw in _session_history(session, round_record["round"]) + list(files):
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        merged.append((name, raw))
+    merged = UploadList(merged, skipped=getattr(files, "skipped", []))
+
+    evidence, images, warnings, evidence_store, ir = prepare(
+        description, merged, data.get("pages", ""), regions, pdf_pages, eda_meta)
+    for item in evidence_store.items.values():
+        digest = item.get("sha256")
+        if digest and session.has_blob(digest):
+            item["path"] = str(session.blob_path(digest))
+    toolbox = ToolBox(ir=ir, store=evidence_store, workspace=session.path)
+    if ir is not None:
+        # Remember where each designator lives so a later locate command can be
+        # completed with the right document UUID and document type.
+        refs = {}
+        for comp in ir.components():
+            if comp.ref:
+                refs.setdefault(comp.ref, [])
+                if comp.document_uuid not in refs[comp.ref]:
+                    refs[comp.ref].append(comp.document_uuid)
+        session.state["design_index"] = {
+            "documents": [{"uuid": d.uuid, "domain": d.domain,
+                           "board": (d.identity or {}).get("board_name")}
+                          for d in ir.documents],
+            "refs": refs,
+        }
+
+    note = _prior_rounds_note(session, round_record["round"])
+    agent_description = description if not note else f"{description}\n\n【历史轮次】\n{note}"
+
+    mode = data.get("mode") or "auto"
+    reason = None
+    if mode == "offline":
+        provider = None
+    elif provider is None:
+        provider, reason = resolve_provider(mode, data.get("provider_config"))
+    if provider is None:
+        if reason and mode != "offline":
+            warnings.append(f"未使用模型后端：{reason}")
+        outcome = offline_report(toolbox, agent_description, ir=ir,
+                                 evidence_cards=evidence_store.cards(),
+                                 on_step=on_step)
+        engine = "offline"
+    else:
+        try:
+            outcome = retry_once(provider, toolbox, agent_description, ir=ir,
+                                 images=[i["data"] for i in images],
+                                 on_step=on_step,
+                                 evidence_cards=evidence_store.cards())
+            engine = "agent_loop"
+        except (AgentError, ProviderError) as exc:
+            if data.get("strict"):
+                raise
+            warnings.append(f"模型未产出合规报告，已回退到确定性模式：{exc}")
+            outcome = offline_report(toolbox, agent_description, ir=ir,
+                                     evidence_cards=evidence_store.cards(),
+                                     on_step=on_step)
+            engine = "offline"
+    report = outcome["report"]
+    report["model_trace"]["mode"] = engine
+    # Cards are taken after the loop so evidence created by a tool (an ROI crop)
+    # is part of the exported index.
+    cards = evidence_store.cards()
+    round_record["report"] = report
+    round_record["trace"] = outcome["trace"]
+    warnings = list(dict.fromkeys(w for w in warnings + outcome["warnings"] if w))
+    round_record["warnings"] = warnings
+    session.save()
+    roi_images = [{"id": item["id"], "name": item["name"],
+                   "data": base64.b64encode(item["raw"]).decode("ascii")}
+                  for item in evidence_store.items.values()
+                  if "-ROI-" in item["id"] and item.get("raw")]
+    return {
+        "session_id": session.id, "round": round_record["round"], "engine": engine,
+        "report": report, "evidence": cards, "warnings": warnings,
+        "trace": outcome["trace"], "roi_images": roi_images,
+        "overview": ir.overview() if ir is not None else None,
+        "markdown": report_markdown(report, cards, warnings),
+    }
+
+
+def _legacy_infer(system, prompt, images):  # pragma: no cover - compatibility helper
+    """Old single-shot entry point, kept so external callers keep working."""
+    provider = build("dsh")
+    turn = provider.complete(system, [{"role": "user", "text": prompt,
+                                      "images": [i["data"] for i in images]}], [])
+    return turn["text"]
+
+
+infer = _legacy_infer
+ScriptedProvider = ScriptedProvider

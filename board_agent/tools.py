@@ -1,0 +1,514 @@
+"""Six strictly read-only, deterministic hardware analysis tools.
+
+The same toolbox is used by the CLI, the web desk and the agent tool loop, so a
+number produced in one surface is by construction identical in the others.
+
+No tool can execute shell commands, write to the project, or reach the network.
+The single exception to "read-only" is :meth:`ToolBox.inspect_image_roi`, which
+registers a new *evidence* sub-item inside the current session folder — it never
+mutates any user file.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import math
+import re
+from pathlib import Path
+
+from .eda_parser import (GROUND_NET, POWER_NODES, AmbiguousDesignator, net_topology,
+                         decoupling_hints)
+from .evidence import capture
+
+READ_ONLY_NOTE = "所有工具只读：不得执行命令、写入工程文件或访问网络。"
+
+FIRMWARE_SUFFIXES = {".ioc", ".c", ".h", ".txt"}
+PIN_TOKEN = re.compile(r"\b(P[A-G]\d{1,2})\b")
+FUNCTION_TOKENS = ("TX", "RX", "SCL", "SDA", "SCK", "MOSI", "MISO", "NSS", "PWM",
+                   "TIM", "ADC", "DAC", "EXTI", "WKUP", "MCO", "NRST", "BOOT")
+
+
+class ToolError(ValueError):
+    """A tool refused the request; the message is safe to show to the model."""
+
+
+class EvidenceStore:
+    """In-memory evidence table for one round."""
+
+    def __init__(self):
+        self.items: dict[str, dict] = {}
+
+    def add(self, item: dict):
+        self.items[item["id"]] = item
+        return item
+
+    def get(self, evidence_id: str) -> dict:
+        if evidence_id not in self.items:
+            raise ToolError(f"证据 {evidence_id} 不存在；可用：{sorted(self.items)}")
+        return self.items[evidence_id]
+
+    def ids(self):
+        return set(self.items)
+
+    def cards(self):
+        return [{"id": i["id"], "name": i["name"], "sha256": i.get("sha256", ""),
+                 "kind": i.get("kind", "")} for i in self.items.values()]
+
+
+class ToolBox:
+    def __init__(self, ir=None, store=None, workspace=None):
+        self.ir = ir
+        self.store = store or EvidenceStore()
+        self.workspace = Path(workspace) if workspace else None
+
+    # ------------------------------------------------------------------ #
+    # 1. query_components
+    # ------------------------------------------------------------------ #
+    def query_components(self, query="", designator=None, net=None, dnp_only=False):
+        if self.ir is None:
+            raise ToolError("本轮没有加载工程文件，无法查询器件。")
+        needle = (query or "").strip().lower()
+        out = []
+        for comp in self.ir.components():
+            if designator and (comp.ref or "").upper() != designator.upper():
+                continue
+            if net and net not in comp.pins.values() and \
+                    net not in {p.get("net") for p in comp.pads.values()}:
+                continue
+            if dnp_only and not comp.dnp:
+                continue
+            haystack = " ".join(filter(None, [comp.ref, comp.value, comp.part,
+                                              comp.footprint, json.dumps(comp.attrs,
+                                                                         ensure_ascii=False)])).lower()
+            if needle and needle not in haystack:
+                continue
+            entry = comp.as_dict()
+            entry["pcb_pads"] = {pin: {"net": pad.get("net"), "xy": pad.get("xy"),
+                                       "pad_id": pad.get("pad_id")}
+                                 for pin, pad in comp.pads.items()}
+            # Ambiguous only means "more than one object with this designator in
+            # the same board and the same domain".  A part that legitimately
+            # appears once in the schematic and once on the PCB is not ambiguous.
+            entry["ambiguous"] = sum(
+                1 for other in self.ir.find(comp.ref or "")
+                if other.board == comp.board and other.domain == comp.domain) > 1
+            out.append(entry)
+        if not out:
+            return {"matches": [], "note": "没有符合条件的器件；不要据此断言器件不存在，"
+                                           "请改用位号或网络名再查一次。"}
+        return {"matches": out[:60], "total": len(out),
+                "truncated": len(out) > 60}
+
+    # ------------------------------------------------------------------ #
+    # 2. trace_net_topology
+    # ------------------------------------------------------------------ #
+    def trace_net_topology(self, net_name):
+        if self.ir is None:
+            raise ToolError("本轮没有加载工程文件，无法追踪网络。")
+        if not self.ir.net_exists(net_name):
+            return {"net": net_name, "found": False,
+                    "note": f"网络 {net_name} 不在本轮工程中；请先用 query_components 核对网名。"}
+        if self.ir.cross_board():
+            return {"net": net_name, "found": True, "cross_board": True,
+                    "note": "本轮跨板，已禁止跨板联合断言，请按板分别上传。"}
+        schematic, pcb = [], []
+        unresolved = []
+        for comp, pin, origin in self.ir.pins_on(net_name):
+            record = {"ref": comp.ref, "id": comp.id, "pin": pin, "origin": origin,
+                      "board": comp.board, "document_uuid": comp.document_uuid}
+            (schematic if origin == "sch" else pcb).append(record)
+        for doc in self.ir.documents:
+            if doc.domain not in ("SCH", "SCH_PAGE"):
+                continue
+            for comp in doc.components.values():
+                for item in comp.unresolved_pins:
+                    unresolved.append({"ref": comp.ref or comp.id, **item})
+        routing = []
+        for doc in self.ir.documents:
+            if doc.domain != "PCB" or net_name not in doc.net_names():
+                continue
+            entry = net_topology(doc, net_name)
+            entry["document_uuid"] = doc.uuid
+            entry["board"] = (doc.identity or {}).get("board_name")
+            entry["decoupling"] = [h for h in decoupling_hints(doc) if h["net"] == net_name]
+            routing.append(entry)
+        risks = []
+        for entry in routing:
+            if entry["via_count"] and not entry["vias"]:
+                risks.append("存在换层过孔但未取到坐标")
+            far = [h for h in entry["decoupling"] if h["risk"] == "far"]
+            if far:
+                risks.append(f"{len(far)} 个电源/开关引脚到最近去耦电容的距离超过几何提示值")
+            if not entry["has_ground_reference"]:
+                risks.append("未发现同层地铺铜线索，回流路径连续性无法从几何上确认")
+        return {"net": net_name, "found": True, "schematic_pins": schematic,
+                "pcb_pads": pcb, "unresolved": unresolved, "routing": routing,
+                "geometric_risks": risks,
+                "note": "几何线索不是寄生参数仿真，不能由线长换算 L/C。"}
+
+    # ------------------------------------------------------------------ #
+    # 3. check_design_consistency
+    # ------------------------------------------------------------------ #
+    def check_design_consistency(self):
+        if self.ir is None:
+            raise ToolError("本轮没有加载工程文件，无法做一致性核对。")
+        result = {"cross_board": self.ir.cross_board(),
+                  "boards": self.ir.board_names(), "per_board": []}
+        for key, docs in self.ir.groups().items():
+            board = key[1]
+            sch = [c for d in docs if d.domain in ("SCH", "SCH_PAGE")
+                   for c in d.components.values() if c.ref]
+            pcb = [c for d in docs if d.domain == "PCB"
+                   for c in d.components.values() if c.ref]
+            sch_refs = {}
+            for comp in sch:
+                sch_refs.setdefault(comp.ref, []).append(comp)
+            pcb_refs = {}
+            for comp in pcb:
+                pcb_refs.setdefault(comp.ref, []).append(comp)
+            only_sch = sorted(set(sch_refs) - set(pcb_refs))
+            only_pcb = sorted(set(pcb_refs) - set(sch_refs))
+            mismatches = []
+            for ref in sorted(set(sch_refs) & set(pcb_refs)):
+                if len(sch_refs[ref]) != 1 or len(pcb_refs[ref]) != 1:
+                    continue
+                s, p = sch_refs[ref][0], pcb_refs[ref][0]
+                for pin, net in s.pins.items():
+                    pad_net = (p.pads.get(pin) or {}).get("net")
+                    if net and pad_net and net != pad_net:
+                        mismatches.append({"ref": ref, "pin": pin,
+                                           "schematic_net": net, "pcb_net": pad_net,
+                                           "document_uuid": p.document_uuid,
+                                           "board": p.board})
+            dnp = sorted({c.ref for c in sch + pcb if c.dnp})
+            not_in_bom = sorted({c.ref for c in sch + pcb if not c.in_bom})
+            ambiguous = sorted({r for r, v in {**sch_refs, **pcb_refs}.items() if len(v) > 1})
+            pin_counts = {}
+            for comp in pcb:
+                for pin, pad in comp.pads.items():
+                    if pad.get("net"):
+                        pin_counts.setdefault(pad["net"], []).append(f"{comp.ref}-{pin}")
+            dangling = sorted(net for net, pins in pin_counts.items()
+                              if len(pins) == 1 and not GROUND_NET.match(net))
+            missing_decoupling = []
+            for doc in docs:
+                if doc.domain != "PCB":
+                    continue
+                for hint in decoupling_hints(doc):
+                    if hint["risk"] == "far":
+                        missing_decoupling.append(hint)
+            unresolved = [{"ref": c.ref or c.id, **item}
+                          for d in docs if d.domain in ("SCH", "SCH_PAGE")
+                          for c in d.components.values() for item in c.unresolved_pins]
+            result["per_board"].append({
+                "board": board, "project": (docs[0].identity or {}).get("project_name"),
+                "schematic_only": only_sch, "pcb_only": only_pcb,
+                "net_mismatches": mismatches, "dnp": dnp, "not_in_bom": not_in_bom,
+                "ambiguous_refs": ambiguous, "single_pin_nets": dangling,
+                "decoupling_far": missing_decoupling, "unresolved_pins": unresolved,
+                "counts": {"schematic_components": len(sch), "pcb_components": len(pcb)},
+            })
+        result["note"] = ("原理图未命名的网络由同板 PCB 焊盘网络补全；"
+                          "摘要缺失不代表对象不存在。")
+        return result
+
+    # ------------------------------------------------------------------ #
+    # 4. analyze_waveform
+    # ------------------------------------------------------------------ #
+    def analyze_waveform(self, evidence_id, channel=None, window=None, task="auto"):
+        item = self.store.get(evidence_id)
+        raw = item.get("raw")
+        if raw is None:
+            raise ToolError(f"证据 {evidence_id} 没有可读取的原始波形数据。")
+        if item.get("kind") != "csv":
+            raise ToolError(f"证据 {evidence_id} 不是波形 CSV。")
+        columns = _csv_columns(raw)
+        if not columns:
+            raise ToolError(f"证据 {evidence_id} 的 CSV 没有表头。")
+        spec = dict(item.get("spec") or {})
+        spec["file"] = item.get("path") or item["name"]
+        spec.setdefault("time", columns[0])
+        if channel:
+            if channel not in columns:
+                raise ToolError(f"列 {channel} 不在 {evidence_id} 中；可用：{columns}")
+            spec["channel"] = channel
+        elif "channel" not in spec:
+            if len(columns) < 2:
+                raise ToolError("CSV 至少需要一列时间加一列通道。")
+            spec["channel"] = columns[1]
+        if window:
+            if len(window) != 2:
+                raise ToolError("window 必须是 [起点, 终点]。")
+            spec["window"] = list(window)
+        elif "window" not in spec:
+            spec["window"] = _csv_span(raw, spec["time"])
+        spec.setdefault("time_unit", _infer_time_unit(columns[0]))
+        spec.setdefault("unit", _infer_value_unit(spec["channel"]))
+        source = Path(spec["file"])
+        if not source.exists():
+            if self.workspace is None:
+                raise ToolError("波形文件路径不可用。")
+            source = Path(self.workspace) / "blobs" / f"{item.get('sha256') or item['id']}.csv"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(raw)
+        # capture() resolves the file relative to the folder it is given.
+        spec["file"] = source.name
+        try:
+            meta = capture(source.parent, spec, task=task)
+        except (KeyError, ValueError, OSError) as exc:
+            raise ToolError(f"波形分析失败：{exc}") from exc
+        meta["evidence_id"] = evidence_id
+        meta["columns"] = columns
+        return meta
+
+    # ------------------------------------------------------------------ #
+    # 5. parse_firmware_config
+    # ------------------------------------------------------------------ #
+    def parse_firmware_config(self, evidence_id):
+        item = self.store.get(evidence_id)
+        raw = item.get("raw")
+        if raw is None:
+            raise ToolError(f"证据 {evidence_id} 没有可读取的固件文本。")
+        text = _decode_text(raw)
+        # Comments routinely contain example baud rates and pin names that are
+        # not what the build actually uses; strip them before extracting.
+        code = _strip_comments(text)
+        pins, baud, macros = {}, [], {}
+        if item["name"].lower().endswith(".ioc"):
+            for line in text.splitlines():
+                if "=" not in line or line.lstrip().startswith("#"):
+                    continue
+                key, _, value = line.partition("=")
+                key, value = key.strip(), value.strip()
+                macros[key] = value
+                if "BaudRate" in key:
+                    try:
+                        baud.append({"key": key, "baud": int(value)})
+                    except ValueError:
+                        pass
+                match = re.match(r"^(P[A-G]\d{1,2})\.(Mode|Signal|GPIO_Label)$", key)
+                if match:
+                    pins.setdefault(match.group(1), {})[match.group(2)] = value
+        else:
+            for match in re.finditer(r"#define\s+(\w*(?:Baud|BAUD)\w*)\s+(\d+)", code):
+                macros[match.group(1)] = match.group(2)
+                baud.append({"key": match.group(1), "baud": int(match.group(2))})
+            for match in re.finditer(r"(\w*(?:BaudRate|Baud)\w*)\s*=\s*(\d+)", code):
+                macros[match.group(1)] = match.group(2)
+                baud.append({"key": match.group(1), "baud": int(match.group(2))})
+            # Bind the port from the HAL_GPIO_Init call that actually consumes
+            # this pin assignment, never from a blind character window.
+            for match in re.finditer(
+                    r"GPIO_InitStruct\.Pin\s*=\s*((?:GPIO_PIN_\d+\s*\|\s*)*GPIO_PIN_\d+)",
+                    code):
+                tail = code[match.end():match.end() + 600]
+                port = re.search(r"HAL_GPIO_Init\s*\(\s*GPIO([A-G])", tail)
+                if not port:
+                    continue
+                for number in re.findall(r"GPIO_PIN_(\d{1,2})", match.group(1)):
+                    pins.setdefault(f"P{port.group(1)}{number}", {})["Mode"] = "GPIO"
+            for match in PIN_TOKEN.finditer(code):
+                pins.setdefault(match.group(1), {})
+
+        conflicts = []
+        records = {}
+        if self.ir is not None:
+            for pin, config in sorted(pins.items()):
+                pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(pin) + r"(?![0-9])",
+                                     re.I)
+                nets = sorted({n for c in self.ir.components() for n in
+                               list(c.pins.values()) + [p.get("net") for p in c.pads.values()]
+                               if n and pattern.search(n)})
+                signal = config.get("Signal") or config.get("Mode") or ""
+                declared = _function_tokens(signal)
+                actual = _function_tokens(" ".join(nets))
+                record = {"pin": pin, "firmware": config, "board_nets": nets}
+                if declared and actual and not (declared & actual):
+                    record["conflict"] = True
+                    conflicts.append(record)
+                elif nets:
+                    record["conflict"] = False
+                records[pin] = record
+        else:
+            records = {pin: {"pin": pin, "firmware": config, "board_nets": []}
+                       for pin, config in sorted(pins.items())}
+        return {"evidence_id": evidence_id, "file": item["name"],
+                "sha256": item.get("sha256"), "pins": records, "baud": baud,
+                "macros": dict(list(macros.items())[:60]),
+                "conflicts": conflicts,
+                "note": "固件文本只作为证据；已剔除注释；未出现的引脚或外设不得当作不存在。"}
+
+    # ------------------------------------------------------------------ #
+    # 6. inspect_image_roi
+    # ------------------------------------------------------------------ #
+    def inspect_image_roi(self, evidence_id, x1, y1, x2, y2, reason):
+        item = self.store.get(evidence_id)
+        raw = item.get("raw")
+        if raw is None or item.get("kind") != "image":
+            raise ToolError(f"证据 {evidence_id} 不是可裁剪的图片。")
+        try:
+            from PIL import Image, ImageOps
+        except ImportError as exc:  # pragma: no cover - dependency documented
+            raise ToolError("缺少 Pillow，无法裁剪图像。") from exc
+        for value in (x1, y1, x2, y2):
+            if not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise ToolError("ROI 坐标必须是 0..1 的归一化数值。")
+        if x2 <= x1 or y2 <= y1:
+            raise ToolError("ROI 需要 x2 > x1 且 y2 > y1。")
+        with Image.open(io.BytesIO(raw)) as image:
+            image = ImageOps.exif_transpose(image)
+            width, height = image.size
+            box = (int(x1 * width), int(y1 * height), int(x2 * width), int(y2 * height))
+            crop = image.crop(box)
+            longest = max(crop.size)
+            if longest < 1200:
+                scale = 1200 / max(longest, 1)
+                crop = crop.resize((max(1, int(crop.width * scale)),
+                                    max(1, int(crop.height * scale))), Image.LANCZOS)
+            buffer = io.BytesIO()
+            crop.convert("RGB").save(buffer, "JPEG", quality=92)
+        data = buffer.getvalue()
+        index = sum(1 for key in self.store.items if key.startswith(f"{evidence_id}-ROI-")) + 1
+        new_id = f"{evidence_id}-ROI-{index}"
+        record = {"id": new_id, "name": f"{item['name']} · ROI {index}",
+                  "kind": "image", "sha256": hashlib.sha256(data).hexdigest(),
+                  "raw": data, "detail": {"source": evidence_id,
+                                          "pixel_box": list(box),
+                                          "normalized_box": [x1, y1, x2, y2],
+                                          "reason": str(reason)[:400],
+                                          "size": list(crop.size)}}
+        self.store.add(record)
+        if self.workspace:
+            target = self.workspace / f"{new_id}.jpg"
+            target.write_bytes(data)
+            record["path"] = str(target)
+        return {"evidence_id": new_id, "source": evidence_id, "reason": reason,
+                "pixel_box": list(box), "size": list(crop.size),
+                "note": "已注册为新证据子项，下一轮视觉推理可直接引用。"}
+
+    # ------------------------------------------------------------------ #
+    def call(self, name, arguments):
+        handler = getattr(self, name, None)
+        if handler is None or name.startswith("_") or name not in TOOL_NAMES:
+            raise ToolError(f"未知工具 {name}；可用：{sorted(TOOL_NAMES)}")
+        if not isinstance(arguments, dict):
+            raise ToolError("工具参数必须是 JSON 对象。")
+        try:
+            return handler(**arguments)
+        except TypeError as exc:
+            raise ToolError(f"工具 {name} 参数不匹配：{exc}") from exc
+
+
+TOOL_NAMES = {"query_components", "trace_net_topology", "check_design_consistency",
+              "analyze_waveform", "parse_firmware_config", "inspect_image_roi"}
+
+TOOL_SCHEMAS = [
+    {"name": "query_components",
+     "description": "按关键词、位号或网络查询器件详情、封装、BOM/DNP 状态、引脚网络与 PCB 焊盘坐标。只读。",
+     "parameters": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "关键词，例如 100nF、TPS54331"},
+         "designator": {"type": "string", "description": "精确位号，例如 R7"},
+         "net": {"type": "string", "description": "网络名，例如 EN"},
+         "dnp_only": {"type": "boolean", "description": "只列出标记 DNP 的器件"}},
+         "required": []}},
+    {"name": "trace_net_topology",
+     "description": "返回某网络的原理图引脚连接（含 unresolved）、PCB 焊盘、走线（线宽/层/圆弧）、过孔与最近地孔、去耦电容距离及几何风险线索。只读。",
+     "parameters": {"type": "object", "properties": {
+         "net_name": {"type": "string"}}, "required": ["net_name"]}},
+    {"name": "check_design_consistency",
+     "description": "比对原理图与 PCB 的器件与网络差异，列出 DNP/不入 BOM 器件、单引脚悬空网络与高风险电源去耦缺失。只读。",
+     "parameters": {"type": "object", "properties": {}, "required": []}},
+    {"name": "analyze_waveform",
+     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率）。缺少单位声明时返回 missing_units，不会输出无单位数值。只读。",
+     "parameters": {"type": "object", "properties": {
+         "evidence_id": {"type": "string"},
+         "channel": {"type": "string"},
+         "window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart"]}},
+         "required": ["evidence_id"]}},
+    {"name": "parse_firmware_config",
+     "description": "解析 .ioc/.c/.h/.txt 固件配置，提取 GPIO 引脚复用与波特率，并与已加载工程的网络名交叉比对冲突。只读。",
+     "parameters": {"type": "object", "properties": {
+         "evidence_id": {"type": "string"}}, "required": ["evidence_id"]}},
+    {"name": "inspect_image_roi",
+     "description": "按归一化坐标从原始高清板照或波形截图裁剪局部高分辨率图像，注册为新证据子项供下一轮视觉推理使用。",
+     "parameters": {"type": "object", "properties": {
+         "evidence_id": {"type": "string"},
+         "x1": {"type": "number"}, "y1": {"type": "number"},
+         "x2": {"type": "number"}, "y2": {"type": "number"},
+         "reason": {"type": "string"}},
+         "required": ["evidence_id", "x1", "y1", "x2", "y2", "reason"]}},
+]
+
+
+# --------------------------------------------------------------------------- #
+def _decode_text(raw: bytes) -> str:
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _strip_comments(text: str) -> str:
+    """Remove ``/* … */`` and ``// …`` comments while keeping line structure."""
+    without_block = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", without_block)
+
+
+def _csv_columns(raw: bytes):
+    text = _decode_text(raw)
+    sample = text[:4096]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    rows = csv.reader(io.StringIO(text), dialect)
+    return next(rows, [])
+
+
+def _csv_span(raw: bytes, time_column):
+    text = _decode_text(raw)
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+    first = last = None
+    for row in reader:
+        try:
+            value = float(row[time_column])
+        except (TypeError, ValueError):
+            continue
+        if first is None:
+            first = value
+        last = value
+    return [first or 0.0, last if last is not None else 0.0]
+
+
+def _infer_time_unit(column):
+    token = str(column or "").lower()
+    for unit in ("ns", "us", "µs", "ms", "s"):
+        if token.endswith("_" + unit) or token.endswith("(" + unit + ")") \
+                or token.endswith("[" + unit + "]"):
+            return unit
+    return None
+
+
+def _infer_value_unit(column):
+    token = str(column or "").lower()
+    if token.endswith("_mv") or token.endswith("(mv)") or token.endswith("[mv]"):
+        return "mV"
+    if token.endswith("_v") or token.endswith("(v)") or token.endswith("[v]"):
+        return "V"
+    if token in ("tx", "rx", "logic", "d0", "d1") or token.startswith("ch"):
+        return "logic"
+    return None
+
+
+def _function_tokens(text):
+    upper = (text or "").upper()
+    return {token for token in FUNCTION_TOKENS if token in upper}

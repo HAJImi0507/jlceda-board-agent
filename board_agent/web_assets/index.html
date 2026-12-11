@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Board Agent · 首板诊断台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<header><div class="brand"><span class="brandmark" aria-hidden="true">∿</span>Board Agent</div><span class="header-note">首板诊断工作台</span><span class="host">本机运行</span></header>
+<div class="layout">
+<aside><p><a href="/">返回故障诊断台</a></p><h2>诊断案例</h2><nav aria-label="选择诊断案例">
+<button data-case="A"><span class="symbol">⎓</span><span>供电使能<small>TPS54331 · V2.0</small></span></button>
+<button data-case="B" aria-current="true"><span class="symbol">∿</span><span>UART 乱码<small>STM32F103 · Board1</small></span></button>
+<button data-case="C"><span class="symbol">≈</span><span>输出纹波<small>TPS54331 · V2.0</small></span></button>
+</nav><div class="sources"><h2>证据来源</h2><p><i></i>真实 EDA 工程</p><p><i class="amber"></i>模拟测量数据</p></div></aside>
+<main><div class="pagehead"><div><h1 id="title">UART 乱码诊断</h1><p id="symptom"></p></div><button id="reset" class="quiet">重新开始</button></div>
+<section class="scope"><div class="scopehead"><h2>输入波形</h2><span id="legend"></span></div><canvas id="chart" role="img" aria-label="模拟输入波形"></canvas><div class="scopefoot"><span id="file"></span><span id="samples"></span></div></section>
+<div class="panels"><section class="control"><h2>运行诊断</h2><div id="steps"></div><div id="inputs"></div><label class="modeline"><input type="checkbox" id="offline"> 仅用确定性模式（离线，不调用模型）</label><button class="primary" id="run" disabled>运行初诊</button><p class="status" id="status" role="status">正在读取案例…</p></section>
+<section class="report" aria-live="polite"><div class="reporthead"><h2>诊断结果</h2><span id="engine"></span></div><div id="results"><p class="empty">运行初诊后，可在这里查看证据与下一项检查。</p></div></section></div>
+</main></div>
+</body></html>

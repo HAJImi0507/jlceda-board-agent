@@ -1,10 +1,55 @@
 # 首板故障反推与软硬物理联合诊断 Agent
 
-输入一份嘉立创EDA专业版导出的 `.epro`、故障描述和测量文件，程序核对所选板的焊盘与网络，计算波形特征，调用 DeepSeek Harness 从适用于当前证据的检查项中选出下一步。补测后再次运行同一案例，可得到更新后的判断。软件自测用真实工程及明确标记的模拟数据。
+输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用六个只读工具核对焊盘、网络、走线、波形与固件配置，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
+
+一核三端：CLI、`/examples` 示例页、首页自由上传共用同一个解析内核、同一个确定性工具箱和同一套报告校验。
+CLI 与 `/examples` 按 `case.json` 的测点映射运行；首页是自由输入，不读取 `case.json`，测点由 Agent 通过工具自行核对。
+
+## 打开网页诊断台
+
+在包含本 README 的目录打开 PowerShell。首次启动安装网页依赖，保持服务终端运行。
+
+```powershell
+python -m pip install -r requirements-web.txt
+python -X utf8 -m board_agent.web
+```
+
+打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、固件配置（`.ioc`/`.c`/`.h`），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
+
+- CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`）。列名或声明缺单位时，工具返回 `missing_units` 而不输出任何数值。
+- 图片可在预览上拖拽框选 ROI；PDF 可逐份填写页码（`pdf_pages`），不填默认前 4 页。
+- 点击「分析故障」后，右侧实时显示 Agent 的工具调用轨迹（SSE）。报告卡片区分状态徽章与置信度，可导出 Markdown 报告和 JSON 证据包。
+- 「模型与后端」抽屉可切换 `自动 / DeepSeek Harness / OpenAI 兼容 API / Gemini API / 离线确定性模式`，并内置连通性测试。API Key 只保存在页面内存中，不落盘。
+- 每一轮诊断保存在 `.board_agent_sessions/<session_id>/`；同名附件按轮次编号保存（`R1-board.jpg`、`R2-board.jpg`），不会覆盖旧证据。
+- 第 2 轮起不需要重传文件：后端会按内容哈希把前几轮的工程、照片与波形合并回本轮证据表，刷新页面会按 `sessionId` 从 `/api/session/<id>` 恢复历史记录。
+- 「自动」模式按 DSH → OpenAI 兼容 API → Gemini 的顺序实际探测，全部不可用时才回退离线并在报告里写明原因。
+
+## 接入嘉立创 EDA 插件
+
+在嘉立创 EDA 专业版「扩展管理器」中导入 [board-agent.eext](eda_extension/board-agent.eext)。启动本机诊断台后，在网页点「从 EDA 导入」取得连接码（3 分钟有效），然后在 EDA 的 Board Agent 菜单：
+
+| 菜单项 | 作用 |
+| --- | --- |
+| 连接诊断台（一次配对） | 绑定连接码并开始轮询定位指令；同一连接码拒绝另一个工程或另一块板 |
+| 一键同步当前工程（全页原理图 + PCB） | 一次发送全部图页，附带工程与板号身份 |
+| 发送当前图页 | 只发送当前激活的原理图页或 PCB |
+
+诊断报告里每个疑点卡片的「在嘉立创 EDA 中定位高亮」按钮会向已配对的扩展下发只读定位指令；`documentUuid`、`documentType` 与 `objectIds` 由后端结合本轮工程索引补全，前端不猜测图页类型。扩展切换到目标图页、选中目标器件/网络/图元并缩放居中，目标已被删除或打开了其他工程时给出明确提示。
+
+图页按 ACK 交接：浏览器收到后必须回 `ack` 才从队列移除，响应丢失时再次 `receive` 会拿到同一页而不是丢页；扩展在整批发送完成后上报 `batch`，浏览器据此停止轮询，不会因为瞬时队列为空而提前退出。
+
+插件需要扩展的外部交互权限，发送目标为本机 `127.0.0.1:8765`。文档与走线均只读，插件不写入设计。扩展声明 `engines.eda >= 4.1.0`（在 4.1.123 上验证）；反向定位依赖 `dmt_EditorControl` / `pcb_SelectControl` 的 BETA 接口，旧版本会提示不可用，整板同步仍可用。
+
+重新打包并核验插件包：
+
+```powershell
+python -X utf8 scripts/build_eext.py          # 打包 + 逐字节核验
+python -X utf8 scripts/build_eext.py --check  # 只核验
+```
 
 ## 运行串口示例
 
-在包含本 README 的目录打开 PowerShell。使用 Python 3.11 或更高版本，无第三方 Python 依赖。默认调用已经配置模型的 DSH headless。程序按 `BOARD_AGENT_DSH`、PATH、本机桌面版启动器 `C:/dsh/resources/runtime/cli/bin/dsh.cmd` 的顺序寻找入口。只复算结果可添加 `--offline`。
+在包含本 README 的目录打开 PowerShell。使用 Python 3.11 或更高版本，除网页依赖外无第三方 Python 依赖。默认调用已配置模型的 DSH headless；程序按 `BOARD_AGENT_DSH`、PATH、本机桌面版启动器 `C:/dsh/resources/runtime/cli/bin/dsh.cmd` 的顺序寻找入口。只复算结果可加 `--offline`，也可用 `--provider openai_compat|gemini` 切换后端。
 
 ```powershell
 python -X utf8 -m board_agent examples/B/case.json
@@ -12,7 +57,7 @@ python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.jso
 python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.json --add examples/B/retest.json
 ```
 
-第一轮在 H4-15 的 `PA9_TX` 波形中找到约 104 µs 的位宽，并请求接收设置。第二轮收到 115200 baud 的设置，指出它与发送速率不一致，并要求改回发送速率复测。第三轮读取只改变接收端后连续收到 `55` 的模拟记录，完成这个软件案例。旧测量与旧配置保存在各自的输入文件中。追加文件按命令行顺序应用，同名字段采用最近一次提供的值。
+第一轮在 H4-15 的 `PA9_TX` 波形中找到约 104 µs 的位宽（9615 baud），并请求接收设置。第二轮收到 115200 baud 的设置，指出它与发送速率不一致，并要求改回发送速率复测。第三轮读取只改变接收端后连续收到 `55` 的模拟记录，完成这个软件案例。旧测量与旧配置保存在各自的输入文件中；追加文件按命令行顺序应用，同名字段采用最近一次提供的值。复测结论绑定到当时的 TX 波形 SHA-256，替换波形后旧复测自动作废。
 
 ## 另外两个案例
 
@@ -21,24 +66,44 @@ python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.jso
 | A · 供电使能 | `python -X utf8 -m board_agent examples/A/case.json` | 初诊缺少 EN。追加 `--add examples/A/followup.json` 后，结合 U3-2、R7-1 和 F1-2 的读数，把排查范围收窄到使能支路。阈值为示例案例的筛查参数。 |
 | C · 输出纹波 | `python -X utf8 -m board_agent examples/C/case.json` | 在 C5 两端算出两段波形分别为 20 和 80 mVpp。追加 `--add examples/C/followup.json` 后，在给定的匹配测量条件下报告 +60 mV 的变化。布局根因仍需额外的受控对照。 |
 
-三个案例的初诊、补测报告保存在各自的 `examples` 子目录，B 另有复测报告。运行时默认打印 Markdown。用 `--out 我的报告.md` 保存结果，或用 `--json --out 证据.json` 导出完整索引，包含工程及波形 SHA-256、原理图路径、PCB 对象 ID 和选窗信息。模型生成的选择理由在不同运行间可能有差异。
+三个案例的初诊、补测报告保存在各自的 `examples` 子目录，B 另有复测报告。运行时默认打印 Markdown；用 `--out 我的报告.md` 保存结果，或用 `--json --out 证据.json` 导出完整索引，包含工程及波形 SHA-256、原理图路径、PCB 对象 ID、选窗信息与复测绑定。模型生成的选择理由在不同运行间可能有差异。
 
 ## 接入自己的文件
 
-1. 复制最接近的案例目录，修改 `case.json` 的 `id`、`kind`、`symptom`、`project`、`board` 和 `points`。工程路径相对于案例文件；板名必须与工程树一致。测点写为位号与焊盘号，例如 `["H4","15"]`。每种任务识别的测量名见对应示例。
-2. 给全部输入声明来源。模拟用 `synthetic`，实测用 `measured`。提交补测时，案例编号和来源必须匹配。实测复现应另存一份案例，把所有示例测量替换成真实文件与配置。
-3. 在 `captures` 中声明 CSV 文件、时间列、数值列、单位、测点与分析窗口。CSV 使用 UTF-8、逗号分隔、严格递增的时间。时间支持 s、ms、us，电压支持 V、mV，UART 支持 0/1 逻辑列。窗口含两个端点，数值与时间列使用相同单位。UART 模板用于已知 0x55、8N1 的测试帧。
-4. 每次新测量写到单独的补测 JSON，按示例添加 `captures` 或 `notes`。各 CSV 相对于声明它的 JSON。证据不足时保存本轮报告，按建议补测后追加文件重跑。
-5. 默认运行会将现象、映射、计算摘要与补测配置交给本机 DSH 配置的模型。原始工程和 CSV 留在本机。模型请求失败会返回错误；需要仅用规则时显式选择 `--offline`。
+1. 复制最接近的案例目录，修改 `case.json` 的 `id`、`kind`、`symptom`、`project`、`board` 和 `points`。工程路径相对于案例文件；板名必须与工程树一致。测点写为位号与焊盘号，例如 `["H4","15"]`。位号在同板出现重复时程序会报歧义并列出候选对象，要求按对象 ID 或网络二选一，不会静默返回错误网络。
+2. 给全部输入声明来源。模拟用 `synthetic`，实测用 `measured`。提交补测时，案例编号和来源必须匹配。
+3. 在 `captures` 中声明 CSV 文件、时间列、数值列、单位、测点与分析窗口。CSV 使用 UTF-8、逗号分隔、严格递增的时间。时间支持 s、ms、us、ns，电压支持 V、mV，UART 支持 0/1 逻辑列。窗口含两个端点，数值与时间列使用相同单位。
+4. 每次新测量写到单独的补测 JSON，按示例添加 `captures` 或 `notes`。证据不足时保存本轮报告，按建议补测后追加文件重跑。
+5. 默认运行会把现象、映射、计算摘要与补测配置交给所选后端的模型。原始工程和 CSV 留在本机。模型请求失败会返回错误；需要仅用规则时显式选择 `--offline`。
 
 ## 工程与验证范围
 
-示例使用 `参考工程/TPS54331-DCDC` 和 `参考工程/STM32F103C8T6-Pro` 中已下载的两份工程。另行获取时，在工程编辑器里使用“文件 → 另存为 → 工程另存为（本地）”，选 epro（V2格式），并把案例的 `project` 改为实际文件名。硬件设计归原作者，来源见[降压板项目](https://oshwhub.com/sensensen123/dcdc)与[串口板项目](https://oshwhub.com/dcolaniaxcmn/stm32f103c8t6-zui-xiao-xi-tong-ban-pro)。
+示例使用 `参考工程/TPS54331-DCDC` 和 `参考工程/STM32F103C8T6-Pro` 中已下载的两份工程。另行获取时，在工程编辑器里使用“文件 → 另存为 → 工程另存为（本地）”，选 epro（V2 格式），并把案例的 `project` 改为实际文件名。硬件设计归原作者，来源见[降压板项目](https://oshwhub.com/sensensen123/dcdc)与[串口板项目](https://oshwhub.com/dcolaniaxcmn/stm32f103c8t6-zui-xiao-xi-tong-ban-pro)。
 
-当前读取本地 .epro 的工程索引和 PCB 设计数据，按板核对原理图页存在，并从 PCB 提取焊盘网络、同网直线走线及过孔对象 ID。原理图独立网表交叉检查、.eprj3 的 CLI 适配、板照关联和实板验收留待后续。模型参与补测选择，数值计算、证据引用、UART 复测结束条件由 Python 执行。DeepSeek Harness 是运行宿主，具体模型由本机配置决定。[DSH headless 使用说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.zh.md)
+统一解析内核覆盖 V2（`.epro`/`.epro2`）与 V3/V4（`.eprj3`/`.esch2`/`.epcb2` 及插件直传源码），并处理记录 `ticket` 合并（`ticket: null` 视为无票）、同一 UUID 的多个 `DOCHEAD` 块合并回放、空体/`null`/空串删除、`DELETE_DOC` 整页作废、旋转与镜像元件的引脚映射、T 型节点、网标、PCB 圆弧长度、换层过孔、最近地过孔、铺铜线索与去耦电容距离。
+
+原理图引脚映射使用嘉立创元件格式的「先顺时针旋转、再水平镜像」变换，导线端点匹配容差 0.5，兼容 `positionX`/`positionY` 与多符号流各自的 UUID。未能解出的引脚显式记录在 `unresolved_pins`；由同板 PCB 焊盘推断出的网名单独记在 `pcb_inferred_pins`，不会抹除原理图断线证据。直线长度与圆弧长度分开统计，换层次数以实际过孔数为准。
+
+同一轮上传来自不同工程或板号的文件时，后端记录 `CROSS_BOARD_WARNING` 并禁止跨板原理图↔PCB 联合断言；没有工程/板号身份的散页按来源文件各自成组，不会跨来源配对。长度单位从文档记录探测，探测不到时标为 `unknown` 并给出告警，不会一律当成 mil，去耦距离在单位未知时也不套用 mil 阈值。去耦电容只统计未标 DNP 且另一端接地的器件。焊盘绝对坐标由封装库推算，报告会给出与同网络走线端点的重合率作为可信度。
+
+模型输出必须通过后端 Schema 校验：summary 非空、hypotheses 0..4 项、category/status/confidence 属于枚举、checks 1..4 条、证据编号必须存在于本轮证据表（含工具在循环中新建的 ROI 证据）。`location` 里的 `ref`/`pin`/`net`/`document_uuid`/`object_ids` 必须在同一块板的同一对象上，跨板定位直接拒绝。标为 `confirmed` 的候选必须引用至少一项非 E0 且非纯静态设计文件的实测/对照/复测证据，否则自动降级为 `hypothesis`；顶层 `conclusion_status` 由后端按校验后的候选推导，没有任何 `confirmed` 候选时不会保留 `confirmed`。校验不通过时最多要求模型修正一次，仍不通过则回退到确定性离线报告。
+
+模型后端通过 `board_agent/model_driver.cjs` 替换默认 runner 并显式传入空工具列表，模型进程没有任何宿主工具；六个只读硬件工具全部由 Python 执行，单轮工具调用总数上限 12 次。
+
+安全边界：DSH 启动器只从服务端环境变量、`PATH` 与固定回退路径解析，HTTP 请求体不能指定可执行文件；自定义 API Base 不会复用服务器环境变量里的 API Key；Gemini 密钥走 `x-goog-api-key` 请求头，不出现在 URL；所有写入响应与会话文件的错误信息都会做密钥脱敏。
 
 ```powershell
 python -X utf8 -m unittest -v
 ```
+
+## 验收对照表
+
+| 项目 | 命令 / 入口 | 预期 |
+|---|---|---|
+| 自动化测试 | `python -X utf8 -m unittest -v` | 126 项全部通过（含终审清单第 4 节的 5 组回归） |
+| 插件包同步 | `python -X utf8 scripts/build_eext.py --check` | `extension.json` 与 `dist/index.js` 逐字节一致 |
+| 三端一致性（案例 B） | CLI、`/examples`、首页上传 | 位宽 104.00 µs、9615 baud，测点 H4-15 / PA9_TX |
+| 离线可运行 | 断网且无 DSH | CLI 三个案例、`/examples`、首页自由上传均可完整跑通 |
+| 真实工程解析 | 首页上传两份 `.epro` | 解析出器件、引脚网络、走线、过孔与板号身份 |
 
 #嘉立创EDA AI生态热身赛

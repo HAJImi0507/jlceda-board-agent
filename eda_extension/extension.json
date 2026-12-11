@@ -1,0 +1,82 @@
+{
+  "name": "board-agent",
+  "uuid": "80f609c39d5f48b598177b09f66d2832",
+  "displayName": "Board Agent 首板诊断",
+  "description": "与本机首板诊断台双向协同：一键同步整板原理图与 PCB，并接收诊断结论反向高亮定位。",
+  "version": "0.2.0",
+  "publisher": "Board Agent",
+  "engines": {
+    "eda": ">=4.1.0"
+  },
+  "categories": [
+    "PCB",
+    "Schematic"
+  ],
+  "entry": "./dist/index",
+  "activationEvents": {},
+  "headerMenus": {
+    "sch": [
+      {
+        "id": "board-agent",
+        "title": "Board Agent",
+        "menuItems": [
+          {
+            "id": "board-agent-open",
+            "title": "打开故障诊断台",
+            "registerFn": "openDesk"
+          },
+          {
+            "id": "board-agent-connect",
+            "title": "连接诊断台（一次配对）",
+            "registerFn": "connectDesk"
+          },
+          {
+            "id": "board-agent-sync",
+            "title": "一键同步当前工程（全页原理图 + PCB）",
+            "registerFn": "syncProject"
+          },
+          {
+            "id": "board-agent-send",
+            "title": "发送当前图页",
+            "registerFn": "sendPage"
+          }
+        ]
+      }
+    ],
+    "pcb": [
+      {
+        "id": "board-agent",
+        "title": "Board Agent",
+        "menuItems": [
+          {
+            "id": "board-agent-open",
+            "title": "打开故障诊断台",
+            "registerFn": "openDesk"
+          },
+          {
+            "id": "board-agent-connect",
+            "title": "连接诊断台（一次配对）",
+            "registerFn": "connectDesk"
+          },
+          {
+            "id": "board-agent-sync",
+            "title": "一键同步当前工程（全页原理图 + PCB）",
+            "registerFn": "syncProject"
+          },
+          {
+            "id": "board-agent-send",
+            "title": "发送当前图页",
+            "registerFn": "sendPage"
+          }
+        ]
+      }
+    ],
+    "home": [
+      {
+        "id": "board-agent-open",
+        "title": "首板诊断台",
+        "registerFn": "openDesk"
+      }
+    ]
+  }
+}

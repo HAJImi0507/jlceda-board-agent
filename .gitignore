@@ -1,3 +1,4 @@
 __pycache__/
 *.py[cod]
-/参考工程/
+.board_agent_sessions/
+*.eext.tmp

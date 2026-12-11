@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Board Agent · 联合诊断</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/intake.css"><script defer src="/intake.js"></script></head>
+<body>
+<header><div class="brand"><span class="brandmark" aria-hidden="true">∿</span>Board Agent</div><span class="header-note">首板诊断工作台</span><a class="host" href="/examples">示例案例 ↗</a></header>
+<main class="desk">
+<div class="pagehead"><div><h1>首板故障联合诊断</h1><p>把设计意图、板上现象和测量结果放在同一轮分析中，Agent 自主调用只读工具核对工程与实测。</p></div><button type="button" id="openConfig" class="quiet">模型与后端</button></div>
+<div class="columns">
+<section class="composer"><h2>故障与证据</h2><form id="form">
+<label for="description">故障描述与补测记录</label>
+<textarea id="description" maxlength="12000" rows="5" placeholder="例如：上电后 3V3 只有 0.4 V。说明板本、工况、测点，以及预期读数。"></textarea>
+<fieldset><legend>添加证据</legend>
+<div class="actions">
+<label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.epro,.epro2,.eprj3,.esch2,.epcb2,.zip"></label>
+<label class="pick">选择 EDA 工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
+<button type="button" id="pair">从 EDA 导入</button>
+</div>
+<p class="hint">支持板照、波形截图、PDF、TXT、波形 CSV、固件（.ioc/.c/.h）与嘉立创 EDA 工程（.epro/.epro2 或 .eprj3+.esch2+.epcb2）。首次连接编辑器请<a href="/board-agent.eext" download>下载 EDA 扩展</a>。</p>
+<p id="pairStatus" role="status"></p>
+<ul id="filesList"></ul>
+</fieldset>
+<p class="hint">CSV 首列需为递增时间，列名带单位（如 <code>time_us</code>、<code>out_mV</code>）。图片可在下方预览中拖拽框选 ROI；PDF 可逐份填写页码。</p>
+<div class="actions"><button class="primary" id="analyze">分析故障</button><button type="button" id="resetCase">新建诊断</button></div>
+<p id="status" role="status"></p>
+</form></section>
+<section class="findings">
+<div class="reporthead"><h2>诊断记录</h2><div class="actions"><button id="saveMd" hidden>导出 Markdown</button><button id="saveJson" hidden>导出 JSON 证据包</button></div></div>
+<section id="tracePanel" hidden><h3>Agent 推理轨迹</h3><ol id="trace"></ol></section>
+<div id="history" aria-live="polite"><p class="empty">提交后可查看疑点位号、证据出处、返修与改版对策。</p></div>
+</section>
+</div>
+</main>
+<dialog id="configDialog"><form method="dialog" id="configForm">
+<h2>模型与后端</h2>
+<label for="mode">后端模式</label>
+<select id="mode">
+<option value="auto">自动（本机 DSH，不可用时回退离线）</option>
+<option value="dsh">DeepSeek Harness</option>
+<option value="openai_compat">OpenAI 兼容 API</option>
+<option value="gemini">Gemini API</option>
+<option value="offline">离线确定性模式</option>
+</select>
+<div id="openaiFields" hidden>
+<label for="apiBase">API Base</label><input id="apiBase" placeholder="https://api.deepseek.com/v1">
+<label for="apiKey">API Key（仅本轮内存，不落盘）</label><input id="apiKey" type="password" autocomplete="off">
+<label for="apiModel">模型</label><input id="apiModel" placeholder="deepseek-chat">
+</div>
+<div id="geminiFields" hidden>
+<label for="geminiKey">Gemini API Key（仅本轮内存，不落盘）</label><input id="geminiKey" type="password" autocomplete="off">
+<label for="geminiModel">模型</label><input id="geminiModel" value="gemini-2.0-flash">
+</div>
+<p class="hint" id="configHint">密钥只保存在当前页面内存中，刷新即清除。</p>
+<div class="actions"><button type="button" id="testConfig">连通性测试</button><button type="submit" class="primary">应用</button></div>
+<p id="configStatus" role="status"></p>
+</form></dialog>
+<dialog id="roiDialog"><form method="dialog">
+<h2 id="roiTitle">框选 ROI</h2>
+<p class="hint">在图片上按住鼠标拖拽框选要放大的区域。</p>
+<div class="roiStage"><img id="roiImage" alt="板照预览"><div id="roiBox" hidden></div></div>
+<div class="actions"><button type="button" id="roiClear">清除框选</button><button type="submit" class="primary">应用 ROI</button></div>
+</form></dialog>
+</body></html>
