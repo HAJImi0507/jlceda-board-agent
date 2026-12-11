@@ -1,4 +1,6 @@
-# 首板故障反推与软硬物理联合诊断 Agent
+# 首板故障反推与软硬物理联合诊断 Agent（Board Agent）
+
+> **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目 ｜ [用户与评委操作手册](docs/USER_GUIDE.md) ｜ [立项方案](立项方案.md) ｜ [MIT License](LICENSE)
 
 输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用六个只读工具核对焊盘、网络、走线、波形与固件配置，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
 
@@ -96,14 +98,42 @@ python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.jso
 python -X utf8 -m unittest -v
 ```
 
-## 验收对照表
+## 验收对照表（对照立项目标）
 
-| 项目 | 命令 / 入口 | 预期 |
+| 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
+|---|---|---|---|
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 138 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext` 内 `extension.json` 与 `dist/index.js` 逐字节一致（`ok: true`） | ✅ 已达成 |
+| **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
+| **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
+| **案例 C · 输出纹波** | `python -X utf8 -m board_agent examples/C/case.json --offline` 及追加 `followup.json` | 算出 `20.00 / 80.00 mVpp`；条件缺失拒绝直接对比（`align_setup`）；补齐匹配条件报告 `+60.00 mV`，报告见 `examples/C/` | ✅ 已达成 |
+| **三端波形复算（案例 B）** | CLI、`/examples`、首页 `/` 上传 | 三端一致算出位宽 `104.00 µs / 9615 baud`；CLI 与 `/examples` 绑定 `H4-15 / PA9_TX`，首页由描述或 Agent 工具关联物理测点 | ✅ 已达成 |
+| **双工程与安全防线** | 首页上传两份 `.epro`；反例见 `test_audit_regression.py` | 完整解析两份工程（含前置 `FOOTPRINT` 的第二块 PCB）；双 `-` 位号报歧义；静态材料不可标 `confirmed`；跨板触发 `CROSS_BOARD_WARNING` | ✅ 已达成 |
+
+## 模型接入与兼容性验证记录
+
+本项目通过统一 Provider 抽象层支持多模型接入，**默认内置离线确定性模式**，并可在网页右上角「模型与后端」或 CLI `--provider` 切换：
+
+| 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| 自动化测试 | `python -X utf8 -m unittest -v` | 138 项全部通过（不依赖本机 DSH 安装，含终审全套回归） |
-| 插件包同步 | `python -X utf8 scripts/build_eext.py --check` | `extension.json` 与 `dist/index.js` 逐字节一致 |
-| 三端波形复算（案例 B） | CLI、`/examples`、首页上传 | 三端一致算出位宽 104.00 µs / 9615 baud；CLI 与 `/examples` 绑定 `H4-15 / PA9_TX`，首页由描述或 Agent 工具关联物理测点 |
-| 离线可运行 | 断网且无 DSH | CLI 三个案例、`/examples`、首页自由上传均可完整跑通 |
-| 真实工程解析 | 首页上传两份 `.epro` | 解析出器件、引脚网络、走线、过孔与板号身份 |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（138 项全绿）及案例 A/B/C 全部报告复算 |
+| **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 6 个只读硬件工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
+| **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`test_agent_loop.py`、`test_audit_regression.py`） |
+| **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |
+
+## 现有限制与适用边界
+
+- 三个内置可复现案例基于两份真实开源 `.epro` 工程与明确标记为 `synthetic` 的模拟测量数据完成软件验证；真实硬件实测需替换为现场采集 CSV、板照及受控返修记录。
+- PCB 寄生路径与去耦电容距离检查提供几何线索与验证建议，不替代场求解或完整 SI/PI 仿真。
+- 嘉立创 EDA 扩展反向定位依赖 `dmt_EditorControl` / `pcb_SelectControl` / `sch_SelectControl` API，要求专业版 `>= 4.1.0` 且开启扩展外部交互权限。
+
+## 项目演示视频
+
+- 演示视频链接：*（录制上传后补充 B 站 / 视频平台公开链接，标题与简介保留 `#嘉立创EDA AI生态热身赛`）*
+- 详细操作与评委验收步骤见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
+
+## 开源协议
+
+本项目软件代码采用 [MIT License](LICENSE) 开源；`参考工程/` 下的两份 `.epro` 硬件工程版权归原作者所有，来源已在上方标注。
 
 #嘉立创EDA AI生态热身赛
