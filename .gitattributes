@@ -1,1 +1,7 @@
 examples/**/*.csv text eol=lf
+# The extension package is verified byte-for-byte against these sources, so
+# Git must not rewrite their line endings on checkout.
+eda_extension/dist/index.js -text
+eda_extension/extension.json -text
+eda_extension/board-agent.eext binary
+board_agent/model_driver.cjs -text
