@@ -173,18 +173,43 @@ var edaEsbuildExportName = (() => {
       if (!(pcbs || []).length && !(pages || []).length) {
         throw new Error("当前工程没有可同步的原理图页或 PCB。");
       }
+      // Restrict sync to the active board when a project contains multiple
+      // boards so a single pairing code never collides on board identity.
+      let targetBoard = "";
+      try {
+        const active = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+        if (active && active.documentType === 3) {
+          const m = (pcbs || []).find(p => p.uuid === active.uuid);
+          targetBoard = (m && m.parentBoardName) || "";
+        } else if (active && active.documentType === 1) {
+          const m = (pages || []).find(p => p.uuid === active.uuid);
+          if (m) targetBoard = context.boardBySchematic.get(m.parentSchematicUuid) || "";
+        }
+      } catch (error) { targetBoard = ""; }
+      if (!targetBoard) {
+        targetBoard = ((pcbs || []).find(p => p.parentBoardName) || {}).parentBoardName
+          || [...context.boardBySchematic.values()].find(Boolean) || "";
+      }
+      const targetPages = (pages || []).filter(page => {
+        const b = context.boardBySchematic.get(page.parentSchematicUuid) || "";
+        return !targetBoard || !b || b === targetBoard;
+      });
+      const targetPcbs = (pcbs || []).filter(pcb => {
+        const b = pcb.parentBoardName || "";
+        return !targetBoard || !b || b === targetBoard;
+      });
       let sent = 0;
-      for (const page of pages || []) {
-        const boardName = context.boardBySchematic.get(page.parentSchematicUuid) || "";
+      for (const page of targetPages) {
+        const boardName = context.boardBySchematic.get(page.parentSchematicUuid) || targetBoard;
         await sendDocument(code, page.uuid, 1, page.name || "", boardName, context);
         sent += 1;
       }
-      for (const pcb of pcbs || []) {
-        await sendDocument(code, pcb.uuid, 3, pcb.name || "", pcb.parentBoardName || "", context);
+      for (const pcb of targetPcbs) {
+        await sendDocument(code, pcb.uuid, 3, pcb.name || "", pcb.parentBoardName || targetBoard, context);
         sent += 1;
       }
       await markBatchDone(code);
-      toast("已同步 " + sent + " 个图页到本机诊断台。");
+      toast("已同步 " + sent + " 个图页" + (targetBoard ? "（" + targetBoard + "）" : "") + "到本机诊断台。");
     } catch (error) { fail(error); }
   }
 

@@ -12,9 +12,10 @@ CONFIDENCES = ("high", "medium", "low")
 CONCLUSIONS = ("confirmed", "hypothesis", "out_of_scope")
 MAX_HYPOTHESES = 4
 MAX_CHECKS = 4
-# Evidence that can support a confirmed conclusion: anything except the user
-# description (E0) and a purely static design file.
-MEASURED_KINDS = ("csv", "image", "pdf", "firmware")
+# Evidence that can support a confirmed conclusion: only electrical
+# measurements, controlled comparisons or retest captures — never E0, static
+# design files, PDFs, firmware text, or photos alone.
+MEASURED_KINDS = ("csv", "measured", "retest")
 
 
 class ReportError(ValueError):
@@ -101,17 +102,44 @@ def _check_location_consistency(location, field, ir):
                     raise ReportError(f"{field}.net {net} 与位号 {ref} 不属于同一对象")
                 candidates = on_net
         else:
-            boards |= {comp.board for comp, _, _ in ir.pins_on(net)}
+            if document_uuid:
+                doc_hits = [d for d in ir.documents if d.uuid == document_uuid]
+                if not doc_hits or not any(net in d.net_names() for d in doc_hits):
+                    raise ReportError(f"{field}.document_uuid 所指图页不包含网络 {net}")
+                boards |= {(d.identity or {}).get("board_name") for d in doc_hits}
+            else:
+                boards |= {comp.board for comp, _, _ in ir.pins_on(net)}
     if ref:
         boards |= {c.board for c in candidates}
 
+    candidate_ids = {c.id for c in candidates}
     for object_id in object_ids:
-        hits = ir.locate_object(object_id)
+        hits = ir.locate_object_details(object_id) if hasattr(ir, "locate_object_details") else [
+            (doc, board, None, None) for doc, board in ir.locate_object(object_id)
+        ]
         if not hits:
             raise ReportError(f"{field}.object_ids 中的 {object_id} 不在本轮工程中")
-        if document_uuid and not any(doc.uuid == document_uuid for doc, _ in hits):
-            raise ReportError(f"{field}.object_ids 中的 {object_id} 与 document_uuid 不符")
-        boards |= {board for _, board in hits}
+        if document_uuid:
+            hits = [h for h in hits if h[0].uuid == document_uuid]
+            if not hits:
+                raise ReportError(f"{field}.object_ids 中的 {object_id} 与 document_uuid 不符")
+        if ref:
+            matched = [
+                h for h in hits
+                if h[2] == ref or object_id in candidate_ids
+                or (net and h[2] is None and h[3] == net)
+            ]
+            if not matched:
+                raise ReportError(
+                    f"{field}.object_ids 中的 {object_id} 不属于位号 {ref}"
+                    + (f" 或网络 {net}" if net else ""))
+            hits = matched
+        elif net:
+            matched = [h for h in hits if h[3] in (None, net)]
+            if not matched:
+                raise ReportError(f"{field}.object_ids 中的 {object_id} 不属于网络 {net}")
+            hits = matched
+        boards |= {h[1] for h in hits}
 
     if len(boards) > 1:
         raise ReportError(

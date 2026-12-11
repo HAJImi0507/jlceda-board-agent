@@ -62,7 +62,7 @@ def project_evidence(base, case):
     objects = {}
     for label, (ref, pin) in case["points"].items():
         try:
-            pad = ir.resolve_pad(ref, str(pin))
+            pad = ir.resolve_pad_in_doc(pcb, ref, str(pin))
         except AmbiguousDesignator as exc:
             raise ValueError(f"测点 {label} 无法唯一确定：{exc}") from exc
         items = [t.id for t in pcb.traces if t.net == pad["net"]]
@@ -70,8 +70,9 @@ def project_evidence(base, case):
         objects[label] = {"pad": f"{ref}-{pin}", "net": pad["net"],
                           "component_id": pad["id"], "pad_id": pad["pad_id"],
                           "trace_via_ids": items}
+    pcb_ref = (pcb.identity or {}).get("archive_member") or f"{pcb.title or pcb.uuid}.epcb2"
     return {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "board": board, "pcb": f"{pcb.title or pcb.uuid}.epcb2", "sheets": sheets,
+            "board": board, "pcb": pcb_ref, "pcb_uuid": pcb.uuid, "sheets": sheets,
             "units": pcb.units, "format_version": pcb.format_version,
             "identity": pcb.identity, "warnings": list(ir.warnings) + list(pcb.warnings),
             "points": objects}
@@ -142,6 +143,8 @@ def _uart_analysis(times, values):
         if stop_end - frame[-1][0] < .85 * bit:
             continue
         idle_before = frame[0][0] - (edges[i - 1][0] if i else times[0])
+        if idle_before < .85 * bit:
+            continue
         out.update(bit_us=bit * 1e6, baud=1 / bit, frame="0x55 / 8N1",
                    frame_start_s=frame[0][0], idle_before_frame_us=idle_before * 1e6)
         break

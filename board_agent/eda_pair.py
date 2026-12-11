@@ -65,7 +65,7 @@ def pair(action, data):
         if action == "send":
             return _send(slot, data, now)
         if action == "receive":
-            return _receive(slot)
+            return _receive(slot, now)
         if action == "ack":
             return _ack(slot, data)
         if action == "locate":
@@ -132,19 +132,23 @@ def _send(slot, data, now):
     return {"ok": True, "count": len(slot["documents"]), "id": document["id"]}
 
 
-def _receive(slot):
+def _receive(slot, now=None):
     """Hand out the oldest un-acknowledged document.
 
     A document stays in the session until ``ack`` arrives, so a browser whose
     HTTP response was lost simply receives the same page again instead of
-    losing it.
+    losing it.  When the queue is empty, batch_done and expiry are returned
+    atomically under the same lock so the browser cannot race with ``batch``.
     """
     if not slot["documents"]:
-        return {"pending": True}
+        expires_in = max(0, int(slot["expires"] - (now if now is not None else time.monotonic())))
+        return {"pending": True, "batch_done": slot["batch_done"],
+                "expires_in": expires_in, "project": slot["project"]}
     document = slot["documents"][0]
     slot["delivered"][document["id"]] = time.monotonic()
     return {"name": document["name"], "data": document["data"], "id": document["id"],
-            "identity": document["identity"], "remaining": len(slot["documents"]) - 1}
+            "identity": document["identity"], "remaining": len(slot["documents"]) - 1,
+            "batch_done": slot["batch_done"]}
 
 
 def _ack(slot, data):
@@ -174,8 +178,8 @@ def _locate(slot, data, now):
         "summary": _short(data.get("summary"), 400),
         "id": secrets.token_hex(8),
     }
-    if not command["documentUuid"] and not command["objectIds"]:
-        raise ValueError("定位指令需要 documentUuid 或 objectIds")
+    if not command["documentUuid"]:
+        raise ValueError("定位指令需要有效的 documentUuid（请先完成工程解析或选择目标图页）")
     if len(slot["commands"]) >= 32:
         raise ValueError("定位指令队列已满，请先在 EDA 中处理现有提示")
     slot["commands"].append(command)

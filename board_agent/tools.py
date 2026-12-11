@@ -370,10 +370,11 @@ class ToolBox:
             buffer = io.BytesIO()
             crop.convert("RGB").save(buffer, "JPEG", quality=92)
         data = buffer.getvalue()
+        digest = hashlib.sha256(data).hexdigest()
         index = sum(1 for key in self.store.items if key.startswith(f"{evidence_id}-ROI-")) + 1
         new_id = f"{evidence_id}-ROI-{index}"
         record = {"id": new_id, "name": f"{item['name']} · ROI {index}",
-                  "kind": "image", "sha256": hashlib.sha256(data).hexdigest(),
+                  "kind": "image", "sha256": digest,
                   "raw": data, "detail": {"source": evidence_id,
                                           "pixel_box": list(box),
                                           "normalized_box": [x1, y1, x2, y2],
@@ -381,7 +382,11 @@ class ToolBox:
                                           "size": list(crop.size)}}
         self.store.add(record)
         if self.workspace:
-            target = self.workspace / f"{new_id}.jpg"
+            # Content-address ROI files by hash so a later round cropping the
+            # same image never overwrites an earlier round's archived crop.
+            roi_dir = self.workspace / "rois"
+            roi_dir.mkdir(parents=True, exist_ok=True)
+            target = roi_dir / f"{new_id}-{digest[:12]}.jpg"
             target.write_bytes(data)
             record["path"] = str(target)
         return {"evidence_id": new_id, "source": evidence_id, "reason": reason,

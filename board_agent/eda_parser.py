@@ -294,15 +294,45 @@ class BoardIR:
 
     def locate_object(self, object_id: str):
         """``[(document, board)]`` for every document that owns ``object_id``."""
+        return [(doc, board) for doc, board, _, _ in self.locate_object_details(object_id)]
+
+    def locate_object_details(self, object_id: str):
+        """``[(document, board, owner_ref, net)]`` for every object matching ``object_id``."""
         hits = []
         for doc in self.documents:
             board = (doc.identity or {}).get("board_name")
-            if object_id in doc.components:
-                hits.append((doc, board))
-            elif any(t.id == object_id for t in doc.traces) \
-                    or any(v.id == object_id for v in doc.vias):
-                hits.append((doc, board))
+            comp = doc.components.get(object_id)
+            if comp is not None:
+                hits.append((doc, board, comp.ref, None))
+            for comp in doc.components.values():
+                for pad in comp.pads.values():
+                    if pad.get("pad_id") == object_id:
+                        hits.append((doc, board, comp.ref, pad.get("net")))
+            for trace in doc.traces:
+                if trace.id == object_id:
+                    hits.append((doc, board, None, trace.net))
+            for via in doc.vias:
+                if via.id == object_id:
+                    hits.append((doc, board, None, via.net))
         return hits
+
+    @staticmethod
+    def resolve_pad_in_doc(doc: Document, ref: str, pin: str) -> dict:
+        """Resolve ``(ref, pin)`` strictly inside one PCB document."""
+        matches = []
+        for comp in doc.components.values():
+            if comp.ref != ref:
+                continue
+            pad = comp.pads.get(str(pin))
+            if pad:
+                matches.append({"id": comp.id, "ref": comp.ref, "pin": str(pin),
+                                "net": pad.get("net"), "pad_id": pad.get("pad_id"),
+                                "xy": pad.get("xy"), "document_uuid": doc.uuid})
+        if not matches:
+            raise ValueError(f"请核对测点映射：{ref}-{pin} 在所选 PCB 无已连接焊盘")
+        if len(matches) > 1:
+            raise AmbiguousDesignator(ref, str(pin), matches)
+        return matches[0]
 
     # -- identity ----------------------------------------------------------- #
     def identities(self):
@@ -311,14 +341,17 @@ class BoardIR:
     def groups(self):
         """Documents bucketed by board identity.
 
-        Documents that carry no board identity at all are bucketed per source
-        file, so two anonymous uploads are never treated as the same board and
-        no schematic↔PCB assertion is made across unknown sources.
+        Documents that carry no board identity at all (``None`` or empty string)
+        are bucketed per source file, so two anonymous uploads are never treated
+        as the same board and no schematic↔PCB assertion is made across unknown
+        sources.
         """
         buckets = defaultdict(list)
         for doc in self.documents:
             identity = doc.identity or {}
-            key = (identity.get("project_uuid"), identity.get("board_name"))
+            proj = (identity.get("project_uuid") or "").strip() or None
+            board = (identity.get("board_name") or "").strip() or None
+            key = (proj, board)
             if key == (None, None):
                 key = (None, None, identity.get("source_file") or doc.uuid)
             buckets[key].append(doc)
@@ -482,15 +515,53 @@ def _read_v3(raw: bytes):
 # --------------------------------------------------------------------------- #
 # V2 record stream (arrays)
 # --------------------------------------------------------------------------- #
-def _read_v2(raw: bytes):
+def _read_v2_sections(raw: bytes):
+    """Split a V2 record stream into ``[(domain, version, rows), ...]`` by ``DOCTYPE``.
+
+    Some exported ``.epcb`` files embed one or more ``FOOTPRINT`` sections before
+    the actual ``PCB`` section; splitting by ``DOCTYPE`` ensures embedded
+    footprints never mask the PCB that follows them.
+    """
     rows = [header for header, _, _ in _split_records(raw)]
-    domain, version = "UNKNOWN", "unknown"
+    sections = []
+    current_domain, current_version, current_rows = None, "unknown", []
     for row in rows:
         if isinstance(row, list) and row and row[0] == "DOCTYPE":
-            domain = row[1] if len(row) > 1 else "UNKNOWN"
-            version = str(row[2]) if len(row) > 2 else "unknown"
-            break
-    return domain, version, rows
+            if current_domain is not None and current_rows:
+                sections.append((current_domain, current_version, current_rows))
+            current_domain = row[1] if len(row) > 1 else "UNKNOWN"
+            current_version = str(row[2]) if len(row) > 2 else "unknown"
+            current_rows = [row]
+        else:
+            current_rows.append(row)
+    if current_domain is not None and current_rows:
+        sections.append((current_domain, current_version, current_rows))
+    elif current_rows:
+        sections.append(("UNKNOWN", "unknown", current_rows))
+    return sections
+
+
+def _read_v2(raw: bytes):
+    sections = _read_v2_sections(raw)
+    if not sections:
+        return "UNKNOWN", "unknown", []
+    for section in sections:
+        if section[0] in ("PCB", "SCH"):
+            return section
+    return sections[0]
+
+
+def _parse_v2_footprint_rows(rows):
+    pads, uuid = {}, ""
+    for row in rows:
+        if not isinstance(row, list) or not row:
+            continue
+        if row[0] == "HEAD" and len(row) > 1 and isinstance(row[1], dict):
+            uuid = row[1].get("uuid", "")
+        elif row[0] == "PAD" and len(row) > 7:
+            pads[row[1]] = {"number": str(row[5]), "x": row[6], "y": row[7],
+                            "rotation": row[8] if len(row) > 8 else 0}
+    return uuid, pads
 
 
 # --------------------------------------------------------------------------- #
@@ -1037,20 +1108,32 @@ def name_schematic_nets_from_pcb(ir: BoardIR):
                             "已保留全部候选，未静默选择。")
                     net = sorted(found)[0]
                     # The sheet itself never named this net.  Record the PCB
-                    # inference separately and keep the schematic evidence that
-                    # the pin could not be resolved from the drawing alone.
+                    # inference separately without writing it back into
+                    # ``comp.pins``, so two-domain consistency checks only
+                    # compare independent schematic evidence against PCB pads.
                     comp.pcb_inferred_pins[str(number)] = net
-                    comp.pins[number] = net
 
 
 # --------------------------------------------------------------------------- #
 # Top level entry points
 # --------------------------------------------------------------------------- #
+def _clean_id(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _identity(project_name, project_uuid, board_name, document_uuid, domain, sha256,
-              source_file=None):
-    return {"project_name": project_name, "project_uuid": project_uuid,
-            "board_name": board_name, "document_uuid": document_uuid,
-            "domain": domain, "sha256": sha256, "source_file": source_file}
+              source_file=None, archive_member=None):
+    out = {"project_name": _clean_id(project_name),
+           "project_uuid": _clean_id(project_uuid),
+           "board_name": _clean_id(board_name),
+           "document_uuid": _clean_id(document_uuid),
+           "domain": domain, "sha256": sha256, "source_file": source_file}
+    if archive_member:
+        out["archive_member"] = archive_member
+    return out
 
 
 def parse_epro(name: str, raw: bytes) -> BoardIR:
@@ -1106,23 +1189,26 @@ def parse_epro(name: str, raw: bytes) -> BoardIR:
             if member.startswith("PCB/") and member.endswith(".epcb"):
                 doc_raw = archive.read(member)
                 doc_uuid = member.split("/")[-1][:-5]
-                domain, version, rows = _read_v2(doc_raw)
-                if domain == "FOOTPRINT":
-                    # The editor occasionally stores a footprint under PCB/.
-                    fp_uuid, pads = parse_footprint(doc_raw)
-                    ir.footprints[fp_uuid or doc_uuid] = pads
+                sections = _read_v2_sections(doc_raw)
+                pcb_found = False
+                for domain, version, rows in sections:
+                    if domain == "FOOTPRINT":
+                        fp_uuid, pads = _parse_v2_footprint_rows(rows)
+                        ir.footprints[fp_uuid or doc_uuid] = pads
+                        continue
+                    if domain != "PCB":
+                        ir.warnings.append(f"{member} 中的 {domain} 分段未纳入诊断。")
+                        continue
+                    pcb_found = True
+                    ir.add(build_pcb_document(
+                        "PCB", doc_uuid, rows, is_v2=True, version=version,
+                        title=pcb_titles.get(doc_uuid, ""), footprints=ir.footprints,
+                        identity=_identity(project_name, project_uuid,
+                                           board_of("pcb", doc_uuid), doc_uuid, "PCB",
+                                           _sha256(doc_raw), name, archive_member=member)))
+                if not pcb_found:
                     ir.warnings.append(
-                        f"{member} 的文档类型是 FOOTPRINT 而非 PCB，已按封装库读取。")
-                    continue
-                if domain != "PCB":
-                    ir.warnings.append(f"{member} 的文档类型 {domain} 未纳入诊断。")
-                    continue
-                ir.add(build_pcb_document(
-                    "PCB", doc_uuid, rows, is_v2=True, version=version,
-                    title=pcb_titles.get(doc_uuid, ""), footprints=ir.footprints,
-                    identity=_identity(project_name, project_uuid,
-                                       board_of("pcb", doc_uuid), doc_uuid, "PCB",
-                                       _sha256(doc_raw), name)))
+                        f"{member} 仅含封装分段而无 PCB 分段，已按封装库读取。")
             elif member.startswith("SHEET/") and member.endswith(".esch"):
                 doc_raw = archive.read(member)
                 sch_uuid = member.split("/")[1]
@@ -1138,7 +1224,7 @@ def parse_epro(name: str, raw: bytes) -> BoardIR:
                     identity=_identity(project_name, project_uuid,
                                        board_of("sch", sch_uuid),
                                        sheet_uuid(sch_uuid, stem), "SCH_PAGE",
-                                       _sha256(doc_raw), name)))
+                                       _sha256(doc_raw), name, archive_member=member)))
     name_schematic_nets_from_pcb(ir)
     ir.warnings.extend(ir.cross_board_warnings())
     return ir
@@ -1236,6 +1322,42 @@ def parse_files(files, meta_by_name: dict | None = None) -> BoardIR:
             pending.extend(sub.documents)
             merged.warnings.extend(sub.warnings)
     merged.symbols, merged.footprints = symbols, footprints
+    # Bind anonymous directory-format pages using the .eprj3 manifest when one
+    # was uploaded in the same round.
+    if isinstance(merged.project, dict) and isinstance(merged.project.get("profile"), dict):
+        profile = merged.project["profile"]
+        proj_name = merged.project.get("name") or merged.project.get("title")
+        proj_uuid = merged.project.get("uuid") or (
+            "eprj3-" + _sha256(json.dumps(profile, sort_keys=True).encode())[:24])
+        board_by_doc = {}
+        boards = profile.get("boards") or {}
+        sheets_map = profile.get("sheets") or {}
+        for b_id, b_info in boards.items():
+            if not isinstance(b_info, dict):
+                continue
+            b_name = b_info.get("name") or b_info.get("title") or b_id
+            if b_info.get("pcb"):
+                board_by_doc[b_info["pcb"]] = b_name
+            sch_id = b_info.get("schematic")
+            if sch_id:
+                board_by_doc[sch_id] = b_name
+                for s_id, s_info in sheets_map.items():
+                    if isinstance(s_info, dict) and s_info.get("schematic") == sch_id:
+                        board_by_doc[s_id] = b_name
+                        if s_info.get("uuid"):
+                            board_by_doc[s_info["uuid"]] = b_name
+        for doc in pending:
+            ident = doc.identity or {}
+            if ident.get("project_uuid") or ident.get("board_name"):
+                continue
+            matched_board = board_by_doc.get(doc.uuid)
+            if matched_board:
+                ident["project_name"] = _clean_id(proj_name)
+                ident["project_uuid"] = _clean_id(proj_uuid)
+                ident["board_name"] = _clean_id(matched_board)
+                doc.identity = ident
+                for comp in doc.components.values():
+                    comp.board = ident["board_name"]
     for doc in pending:
         if doc.domain in ("SCH", "SCH_PAGE"):
             _resolve_schematic_pins(doc, symbols)
@@ -1297,6 +1419,22 @@ def net_topology(doc: Document, net: str, ir: BoardIR | None = None) -> dict:
             if nearby else None,
         })
     pours = [p for p in doc.pours if p.get("net") == net]
+    # Count actual via layer transitions: a via counts as a transition when
+    # traces on at least two distinct layers touch its coordinate.
+    via_transitions = 0
+    for via in vias:
+        tol = max(EPSILON * 2, (via.diameter or 20.0) * 0.6)
+        touched_layers = set()
+        for trace in traces:
+            if not trace.layer:
+                continue
+            if math.dist((via.x, via.y), trace.start) <= tol \
+                    or math.dist((via.x, via.y), trace.end) <= tol:
+                touched_layers.add(trace.layer)
+        if len(touched_layers) >= 2:
+            via_transitions += 1
+    if via_transitions == 0 and len(layers) > 1 and vias:
+        via_transitions = min(len(layers) - 1, len(vias))
     return {
         "net": net,
         f"straight_total_{units}": round(straight_total, 2),
@@ -1305,10 +1443,7 @@ def net_topology(doc: Document, net: str, ir: BoardIR | None = None) -> dict:
         "arc_count": len(arcs),
         "via_count": len(vias),
         "layers": layers,
-        # A layer change is only real when a via actually carries the net
-        # between two different layers; more layers than vias means the routing
-        # is split by the document, not by a measured transition.
-        "layer_transitions": min(len(layers) - 1, len(vias)) if len(layers) > 1 else 0,
+        "layer_transitions": via_transitions,
         "longest_segments": [t.as_dict(units) for t in longest],
         "vias": transitions,
         "pours": pours,

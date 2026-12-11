@@ -146,15 +146,23 @@ def run_agent(provider, toolbox, description, *, ir=None, images=None, on_step=N
                                  evidence=store.cards(), trace=trace)
         messages.append({"role": "assistant", "text": turn.get("text", ""),
                          "tool_calls": calls})
-        for call in calls:
+        pending_images = []
+        for idx, call in enumerate(calls):
+            call_id = call.get("id") or f"call_{step}_{idx}"
+            name = call.get("name")
             if budget <= 0:
-                emit({"step": step, "tool": call.get("name"), "arguments": {},
-                      "ok": False, "error": f"本轮工具调用已达上限 {MAX_TOOL_CALLS} 次",
+                err = f"本轮工具调用已达上限 {MAX_TOOL_CALLS} 次"
+                emit({"step": step, "tool": name, "arguments": {},
+                      "ok": False, "error": err,
                       "summary": "工具调用预算用尽", "provider": turn.get("provider"),
                       "model": turn.get("model")})
+                # Always emit a matching tool message for every declared call_id
+                # so strict OpenAI-compatible APIs do not reject the next turn.
+                messages.append({"role": "tool", "tool_call_id": call_id,
+                                 "name": name or "unknown",
+                                 "text": json.dumps({"error": err}, ensure_ascii=False)})
                 continue
             budget -= 1
-            name = call.get("name")
             arguments = call.get("arguments") or {}
             try:
                 result = toolbox.call(name, arguments)
@@ -164,22 +172,23 @@ def run_agent(provider, toolbox, description, *, ir=None, images=None, on_step=N
             emit({"step": step, "tool": name, "arguments": arguments, "ok": ok,
                   "error": error, "summary": _summarise(result),
                   "provider": turn.get("provider"), "model": turn.get("model")})
-            messages.append({"role": "tool", "tool_call_id": call.get("id", f"call_{step}"),
+            messages.append({"role": "tool", "tool_call_id": call_id,
                              "name": name,
                              "text": json.dumps(result, ensure_ascii=False)[:60000]})
-            # A tool that produced a new image evidence must be *seen*, not just
-            # described: hand the pixels to the next round together with the ID.
+            # Collect newly created ROI image evidence; append after ALL tool
+            # responses of this assistant turn so tool/user ordering stays valid.
             for new_id in sorted(set(store.ids()) - known):
                 item = store.items[new_id]
                 if item.get("kind") != "image" or not item.get("raw"):
                     continue
-                messages.append({
+                pending_images.append({
                     "role": "user",
                     "text": (f"工具 {name} 新生成图像证据 {new_id}（{item['name']}）。"
                              "随附图像即为该证据的像素内容，"
                              "如需引用请在报告 evidence 中填写该编号。"),
                     "images": [base64.b64encode(item["raw"]).decode("ascii")]})
             known = set(store.ids())
+        messages.extend(pending_images)
 
     messages.append({"role": "user", "text": FINAL_HINT})
     turn = turn_or_fail(messages, [])
@@ -228,10 +237,23 @@ def retry_once(provider, toolbox, description, *, ir=None, images=None, on_step=
         hint = (f"上一次输出未通过校验：{exc}。请只输出符合协议的报告 JSON，"
                 "不要新增事实，不要引用不存在的证据编号或位号。")
         store = toolbox.store
+        retry_messages = [build_briefing(description, store, ir, images)]
+        if first_error.trace:
+            retry_messages.append({
+                "role": "user",
+                "text": "本轮已执行的工具轨迹摘要："
+                        + json.dumps(first_error.trace, ensure_ascii=False)[:12000],
+            })
+        for item in store.items.values():
+            if "-ROI-" in item["id"] and item.get("kind") == "image" and item.get("raw"):
+                retry_messages.append({
+                    "role": "user",
+                    "text": f"工具已生成的图像证据 {item['id']}（{item['name']}）。",
+                    "images": [base64.b64encode(item["raw"]).decode("ascii")],
+                })
+        retry_messages.append({"role": "user", "text": hint})
         try:
-            turn = provider.complete(
-                SYSTEM, [build_briefing(description, store, ir, images),
-                         {"role": "user", "text": hint}], [])
+            turn = provider.complete(SYSTEM, retry_messages, [])
         except Exception as retry_exc:  # noqa: BLE001 - surfaced to the caller
             raise AgentError(f"{first_error}；重试也失败：{retry_exc}",
                              evidence=store.cards(), trace=first_error.trace) from retry_exc

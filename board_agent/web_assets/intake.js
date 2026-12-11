@@ -181,15 +181,14 @@ el("pair").onclick = async () => {
       if (version !== pairVersion) return;
       const result = await post("/api/eda/receive", {code: pairCode});
       if (result.pending) {
-        // An empty queue does not mean the batch is over: the extension may
-        // still be opening and sending the next page.
-        const status = await post("/api/eda/status", {code: pairCode}).catch(() => null);
-        if (!status) continue;
-        if (status.batch_done) {
-          label.textContent = "本批图页已全部接收（" + status.project?.boardName + "）。";
+        if (result.expires_in !== undefined && result.expires_in <= 0) {
+          label.textContent = "连接码已过期，请重新连接。";
           return;
         }
-        if (status.expires_in <= 0) { label.textContent = "连接码已过期，请重新连接。"; return; }
+        if (result.batch_done) {
+          const board = (result.project && result.project.boardName) || "当前工程";
+          label.textContent = "本批图页已全部接收（" + board + "），可继续从 EDA 发送或直接分析。";
+        }
         continue;
       }
       const bytes = Uint8Array.from(atob(result.data), c => c.charCodeAt(0));
@@ -378,7 +377,7 @@ el("form").onsubmit = async e => {
 };
 
 el("resetCase").onclick = () => {
-  pairVersion++; files.clear(); regions.clear(); pdfPages.clear(); sent.clear();
+  pairVersion++; pairCode = ""; files.clear(); regions.clear(); pdfPages.clear(); edaMeta.clear(); sent.clear();
   renderFiles(); rounds = 0; lastMarkdown = ""; lastJson = ""; sessionId = "";
   sessionStorage.removeItem("board-agent-session");
   el("form").reset(); el("tracePanel").hidden = true;
@@ -422,15 +421,22 @@ async function restoreSession() {
     const res = await fetch("/api/session/" + encodeURIComponent(sessionId));
     if (!res.ok) { sessionId = ""; sessionStorage.removeItem("board-agent-session"); return; }
     const state = await res.json();
+    if (state.eda_meta && typeof state.eda_meta === "object") {
+      for (const [k, v] of Object.entries(state.eda_meta)) edaMeta.set(k, v);
+    }
     for (const round of state.rounds || []) {
       for (const attachment of round.attachments || []) sent.add(attachment.sha256);
       if (!round.report) continue;
+      const cards = (round.evidence && round.evidence.length)
+        ? round.evidence
+        : (round.attachments || []).map(a => ({id: a.name, name: a.name, sha256: a.sha256}));
       show({
         session_id: state.id,
         engine: (round.report.model_trace || {}).mode || "offline",
         report: round.report,
-        evidence: (round.attachments || []).map(a => ({id: a.name, name: a.name, sha256: a.sha256})),
-        warnings: round.warnings || [], roi_images: [], markdown: ""
+        evidence: cards,
+        warnings: round.warnings || [], roi_images: [],
+        markdown: round.markdown || ""
       }, round.description);
     }
     if (state.rounds && state.rounds.length) {

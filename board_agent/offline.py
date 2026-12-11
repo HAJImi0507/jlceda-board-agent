@@ -145,7 +145,9 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
 
     uarts = [(eid, r) for eid, r in waveform_results.items() if r.get("baud")]
     if uarts:
-        eid, result = uarts[0]
+        # Use the most recent capture as the current measurement when multiple
+        # rounds uploaded waveforms, while keeping earlier captures in evidence.
+        eid, result = uarts[-1]
         baud = result["baud"]
         hypotheses.append({
             "category": "引脚配置", "status": "hypothesis", "confidence": "medium",
@@ -176,7 +178,8 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     ripple_pairs = [group for group in by_point.values() if len(group) >= 2]
 
     if ripple_pairs:
-        (a_id, a), (b_id, b) = ripple_pairs[0][0], ripple_pairs[0][1]
+        # Compare the earliest baseline against the latest capture on the same point.
+        (a_id, a), (b_id, b) = ripple_pairs[-1][0], ripple_pairs[-1][-1]
         delta = b["vpp_mV"] - a["vpp_mV"]
         hypotheses.append({
             "category": "其他", "status": "hypothesis", "confidence": "low",
@@ -196,7 +199,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             "expected_if_false": "统一条件后差值消失，原差异来自测量设置。",
         })
     elif waveform_results and not uarts:
-        first_id, first = next(iter(waveform_results.items()))
+        first_id, first = list(waveform_results.items())[-1]
         if first.get("vpp_mV") is not None:
             hypotheses.append({
                 "category": "其他", "status": "hypothesis", "confidence": "low",

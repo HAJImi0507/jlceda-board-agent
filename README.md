@@ -2,8 +2,8 @@
 
 输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用六个只读工具核对焊盘、网络、走线、波形与固件配置，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
 
-一核三端：CLI、`/examples` 示例页、首页自由上传共用同一个解析内核、同一个确定性工具箱和同一套报告校验。
-CLI 与 `/examples` 按 `case.json` 的测点映射运行；首页是自由输入，不读取 `case.json`，测点由 Agent 通过工具自行核对。
+一核三端：CLI、`/examples` 示例页、首页自由上传共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
+CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
 
 ## 打开网页诊断台
 
@@ -100,9 +100,9 @@ python -X utf8 -m unittest -v
 
 | 项目 | 命令 / 入口 | 预期 |
 |---|---|---|
-| 自动化测试 | `python -X utf8 -m unittest -v` | 126 项全部通过（含终审清单第 4 节的 5 组回归） |
+| 自动化测试 | `python -X utf8 -m unittest -v` | 138 项全部通过（不依赖本机 DSH 安装，含终审全套回归） |
 | 插件包同步 | `python -X utf8 scripts/build_eext.py --check` | `extension.json` 与 `dist/index.js` 逐字节一致 |
-| 三端一致性（案例 B） | CLI、`/examples`、首页上传 | 位宽 104.00 µs、9615 baud，测点 H4-15 / PA9_TX |
+| 三端波形复算（案例 B） | CLI、`/examples`、首页上传 | 三端一致算出位宽 104.00 µs / 9615 baud；CLI 与 `/examples` 绑定 `H4-15 / PA9_TX`，首页由描述或 Agent 工具关联物理测点 |
 | 离线可运行 | 断网且无 DSH | CLI 三个案例、`/examples`、首页自由上传均可完整跑通 |
 | 真实工程解析 | 首页上传两份 `.epro` | 解析出器件、引脚网络、走线、过孔与板号身份 |
 

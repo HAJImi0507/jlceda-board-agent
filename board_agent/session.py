@@ -105,9 +105,12 @@ class Session:
 
     # -- persistence -------------------------------------------------------- #
     def save(self):
+        import os
         self.path.mkdir(parents=True, exist_ok=True)
-        (self.path / "session.json").write_text(
-            json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(self.state, ensure_ascii=False, indent=2)
+        tmp = self.path / f"session.{secrets.token_hex(4)}.tmp"
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, self.path / "session.json")
 
 
 class SessionStore:

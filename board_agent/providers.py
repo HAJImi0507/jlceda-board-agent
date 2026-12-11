@@ -55,7 +55,7 @@ def _redact(text, *secrets):
     """Never let a key reach an error message, a log line or the session file."""
     out = str(text)
     for secret in secrets:
-        if secret and len(secret) >= 6:
+        if secret and len(secret) >= 4:
             out = out.replace(secret, "***")
     return out
 
@@ -68,8 +68,11 @@ def _post_json(url, payload, headers, timeout=170, secrets=()):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:400]
-        raise ProviderError(_redact(f"模型接口返回 {exc.code}：{detail}", *secrets)) from exc
+        # Redact BEFORE truncating so a secret straddling the 400-char boundary
+        # cannot survive partially unredacted.
+        raw_detail = exc.read().decode("utf-8", "replace")
+        detail = _redact(raw_detail, *secrets)[:400]
+        raise ProviderError(f"模型接口返回 {exc.code}：{detail}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ProviderError(_redact(f"无法连接模型接口：{exc}", *secrets)) from exc
 
@@ -221,17 +224,20 @@ class DshProvider(Provider):
     def complete(self, system, messages, tools):
         request = json.dumps({"system": system, "messages": messages, "tools": tools},
                              ensure_ascii=False)
-        with tempfile.TemporaryDirectory() as folder:
-            patch = Path(folder) / "driver.yml"
-            patch.write_text(
-                "- id: headless-runner\n  disabled: true\n- insert:\n"
-                "    - id: board-inference\n      name: "
-                + json.dumps(DRIVER.resolve().as_posix(), ensure_ascii=False) + "\n",
-                encoding="utf-8")
-            result = subprocess.run(
-                [self.executable, "--profile", "headless", "--patch", str(patch), "-"],
-                input=request, cwd=folder, capture_output=True, encoding="utf-8",
-                errors="replace", timeout=170)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                patch = Path(folder) / "driver.yml"
+                patch.write_text(
+                    "- id: headless-runner\n  disabled: true\n- insert:\n"
+                    "    - id: board-inference\n      name: "
+                    + json.dumps(DRIVER.resolve().as_posix(), ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+                result = subprocess.run(
+                    [self.executable, "--profile", "headless", "--patch", str(patch), "-"],
+                    input=request, cwd=folder, capture_output=True, encoding="utf-8",
+                    errors="replace", timeout=170)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ProviderError(f"Harness 启动或执行失败：{exc}") from exc
         if result.returncode or not result.stdout.strip():
             detail = next((line[13:400] for line in result.stderr.splitlines()
                            if line.startswith("Board Agent: ")), "")
@@ -288,15 +294,23 @@ def build(mode, config=None):
     raise ProviderError(f"未知后端模式 {mode}")
 
 
-def build_auto(config=None):
-    """Probe the configured backends in order and return the first that exists."""
+def build_auto_candidates(config=None):
+    """Return ``(providers, errors)`` in preference order so runtime failures can fall through."""
     config = config or {}
-    reasons = []
+    found, reasons = [], []
     for mode in ("dsh", "openai_compat", "gemini"):
         try:
-            return build(mode, config)
+            found.append(build(mode, config))
         except ProviderError as exc:
             reasons.append(f"{mode}: {_redact(str(exc))}")
+    return found, reasons
+
+
+def build_auto(config=None):
+    """Probe the configured backends in order and return the first that exists."""
+    found, reasons = build_auto_candidates(config)
+    if found:
+        return found[0]
     raise ProviderError("没有可用的模型后端（" + "；".join(reasons) + "）")
 
 

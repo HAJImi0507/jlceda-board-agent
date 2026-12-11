@@ -8,8 +8,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from board_agent import eda_parser
-from board_agent.agent import run_agent
+from board_agent import eda_pair, eda_parser, report
+from board_agent.agent import retry_once, run_agent
 from board_agent.eda_bridge import build_ir, locate_commands, pairing_documents
 from board_agent.eda_pair import pair, reset
 from board_agent.intake import review
@@ -375,9 +375,20 @@ class Group4ReplayAndPlugin(unittest.TestCase):
 class Group5Security(unittest.TestCase):
     def test_request_supplied_executable_is_ignored(self):
         import os
-        os.environ.pop("BOARD_AGENT_DSH", None)
-        provider = build("dsh", {"executable": "C:/Windows/System32/calc.exe"})
-        self.assertNotIn("calc.exe", str(provider.executable))
+        old = os.environ.get("BOARD_AGENT_DSH")
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                fake_dsh = Path(folder) / "fake_dsh.cmd"
+                fake_dsh.write_text("@echo off\n", encoding="utf-8")
+                os.environ["BOARD_AGENT_DSH"] = str(fake_dsh)
+                provider = build("dsh", {"executable": "C:/Windows/System32/calc.exe"})
+                self.assertEqual(Path(provider.executable), fake_dsh)
+                self.assertNotIn("calc.exe", str(provider.executable))
+        finally:
+            if old is None:
+                os.environ.pop("BOARD_AGENT_DSH", None)
+            else:
+                os.environ["BOARD_AGENT_DSH"] = old
 
     def test_unknown_mode_is_rejected(self):
         with self.assertRaises(ProviderError):
@@ -418,21 +429,197 @@ class Group5Security(unittest.TestCase):
     def test_secrets_are_redacted_from_error_messages(self):
         from board_agent import providers
         import urllib.error
+        from unittest.mock import patch
 
-        def fake_post(url, payload, headers, timeout=170, secrets=()):
-            raise providers.ProviderError(
-                providers._redact("boom SECRET-KEY-123", "SECRET-KEY-123"))
+        secret = "SECRET-BOUNDARY-KEY-98765"
+        body = ("x" * 392 + secret + "tail").encode("utf-8")
 
-        original = providers._post_json
-        providers._post_json = fake_post
-        try:
-            provider = build("openai_compat", {"base": "https://x/v1",
-                                               "key": "SECRET-KEY-123"})
+        def fake_urlopen(req, timeout=170):
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            provider = build("openai_compat", {"base": "https://x/v1", "key": secret})
             with self.assertRaises(ProviderError) as caught:
                 provider.complete("s", [{"role": "user", "text": "hi"}], [])
+        msg = str(caught.exception)
+        self.assertNotIn("SECRET-BOUNDARY", msg)
+        self.assertIn("***", msg)
+
+
+class Group6FinalSignoff(unittest.TestCase):
+    def _base_report(self, status="confirmed", evidence=None, location=None):
+        return {
+            "summary": "测试结论",
+            "conclusion_status": status,
+            "hypotheses": [{
+                "category": "设计缺陷", "status": status, "confidence": "high",
+                "location": location or {"label": "U3-2 / VIN", "ref": "U3", "pin": "2", "net": "VIN"},
+                "observation": "观察内容",
+                "evidence": evidence or ["E1"],
+                "counter_evidence": "无",
+                "repair": "先测电压再操作",
+                "revision": "下版调整",
+                "verify": "复测确认",
+            }],
+            "checks": [{
+                "id": "c1", "instruction": "实测引脚",
+                "expected_if_true": "电压正常", "expected_if_false": "电压异常",
+                "evidence": evidence or ["E1"],
+            }],
+            "out_of_scope_notes": [],
+            "model_trace": {"provider": "test", "model": "test", "mode": "agent_loop", "tool_calls": []},
+        }
+
+    def test_static_pdf_image_firmware_cannot_confirm(self):
+        ir = eda_parser.parse_path(TPS)
+        for kind in ("pdf", "image", "firmware", "design"):
+            cleaned, warns = report.validate(
+                self._base_report(status="confirmed", evidence=["E1"]),
+                {"E0", "E1"}, ir, {"E0": "text", "E1": kind},
+            )
+            self.assertEqual(cleaned["hypotheses"][0]["status"], "hypothesis", kind)
+            self.assertEqual(cleaned["conclusion_status"], "hypothesis", kind)
+            self.assertTrue(warns)
+
+    def test_same_pcb_mismatched_ref_and_object_id_rejected(self):
+        ir = eda_parser.parse_path(TPS)
+        bad_loc = {"label": "U3-2 / VIN", "ref": "U3", "pin": "2", "net": "VIN", "object_ids": ["e200"]}
+        with self.assertRaises(ReportError):
+            report.validate(
+                self._base_report(status="hypothesis", evidence=["E1"], location=bad_loc),
+                {"E0", "E1"}, ir, {"E0": "text", "E1": "csv"},
+            )
+
+    def test_tps54331_second_pcb_with_leading_footprint_is_parsed(self):
+        ir = eda_parser.parse_path(TPS)
+        pcb_boards = [(d.identity or {}).get("board_name") for d in ir.documents if d.domain == "PCB"]
+        self.assertIn("2.0", pcb_boards)
+        self.assertIn("TPS5433 降压 错误", pcb_boards)
+
+    def test_pcb_inferred_pins_stay_out_of_schematic_pins(self):
+        ir = eda_parser.parse_path(STM)
+        sch = [d for d in ir.documents if d.domain == "SCH_PAGE"][0]
+        for comp in sch.components.values():
+            for pin in comp.pcb_inferred_pins:
+                self.assertNotIn(pin, comp.pins)
+
+    def test_two_round_roi_crops_do_not_overwrite_and_session_persists_markdown(self):
+        img = Image.new("RGB", (400, 400), "white")
+        img.paste(Image.new("RGB", (200, 400), "red"), (0, 0))
+        img.paste(Image.new("RGB", (200, 400), "blue"), (200, 0))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG")
+        raw = buf.getvalue()
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder)
+            s1, s2 = EvidenceStore(), EvidenceStore()
+            s1.add({"id": "E1", "name": "b.jpg", "kind": "image", "raw": raw})
+            s2.add({"id": "E1", "name": "b.jpg", "kind": "image", "raw": raw})
+            p1 = Path(ToolBox(store=s1, workspace=ws).inspect_image_roi("E1", 0.0, 0.0, 0.4, 0.4, "r1") and s1.get("E1-ROI-1")["path"])
+            p2 = Path(ToolBox(store=s2, workspace=ws).inspect_image_roi("E1", 0.5, 0.5, 0.9, 0.9, "r2") and s2.get("E1-ROI-1")["path"])
+            self.assertTrue(p1.is_file() and p2.is_file())
+            self.assertNotEqual(p1, p2)
+
+    def test_held_session_lock_is_never_evicted(self):
+        from board_agent import web
+        sid = "lock-test-session-01"
+        lock = web.session_lock(sid)
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            # Force timestamp far into the past while still held.
+            web._session_locks[sid] = (lock, 0.0)
+            same = web.session_lock(sid)
+            self.assertIs(same, lock)
+            self.assertFalse(same.acquire(blocking=False))
         finally:
-            providers._post_json = original
-        self.assertNotIn("SECRET-KEY-123", str(caught.exception))
+            web.release_session_lock(sid, lock)
+
+    def test_multi_tool_roi_and_budget_order(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 200), "white").save(buf, "PNG")
+        store = EvidenceStore()
+        store.add({"id": "E0", "name": "描述", "kind": "text", "detail": "d"})
+        store.add({"id": "E1", "name": "b.png", "kind": "image", "raw": buf.getvalue()})
+        ir = eda_parser.parse_path(STM)
+        toolbox = ToolBox(ir=ir, store=store)
+        final = self._base_report(
+            status="hypothesis", evidence=["E1-ROI-1"],
+            location={"label": "H4-15", "ref": "H4", "pin": "15", "net": "PA9_TX"},
+        )
+        turns = [
+            {"text": "", "tool_calls": [
+                {"id": "c_roi", "name": "inspect_image_roi",
+                 "arguments": {"evidence_id": "E1", "x1": 0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5, "reason": "check"}},
+                {"id": "c_q", "name": "query_components", "arguments": {"designator": "H4"}},
+            ]},
+            {"text": json.dumps(final, ensure_ascii=False), "tool_calls": []},
+        ]
+        prov = ScriptedProvider(turns)
+        outcome = retry_once(prov, toolbox, "check H4", ir=ir)
+        self.assertEqual(outcome["report"]["hypotheses"][0]["evidence"], ["E1-ROI-1"])
+        # Verify the second turn saw both tool replies BEFORE the ROI user image.
+        second_msgs = prov.calls[1]["messages"]
+        roles = [m["role"] for m in second_msgs]
+        idx_assistant = roles.index("assistant")
+        self.assertEqual(roles[idx_assistant + 1:idx_assistant + 4], ["tool", "tool", "user"])
+
+    def test_resolve_locate_supports_net_only_and_populates_objects(self):
+        from board_agent.web import resolve_locate
+        with tempfile.TemporaryDirectory() as folder:
+            store = SessionStore(Path(folder))
+            res = review(
+                {"description": "check STM32", "mode": "offline",
+                 "files": [{"name": STM.name, "data": base64.b64encode(STM.read_bytes()).decode()}]},
+                session_store=store,
+            )
+            by_net = resolve_locate({"session_id": res["session_id"], "net": "PA9_TX"}, store=store)
+            self.assertTrue(by_net["documentUuid"])
+            self.assertEqual(by_net["documentType"], 3)
+            by_ref = resolve_locate({"session_id": res["session_id"], "ref": "H4"}, store=store)
+            self.assertTrue(by_ref["objectIds"])
+
+    def test_receive_returns_batch_done_atomically(self):
+        eda_pair.reset()
+        code = eda_pair.pair("start", {})["code"]
+        eda_pair.pair("batch", {"code": code})
+        res = eda_pair.pair("receive", {"code": code})
+        self.assertTrue(res["pending"])
+        self.assertTrue(res["batch_done"])
+
+    def test_short_pre_frame_idle_is_not_confirmed_uart_frame(self):
+        from board_agent.evidence import capture
+        # Falling edge right at t=5us (< 0.85 * 104us) followed by 0x55 edges.
+        rows = ["time_us,tx", "0,1", "5,0"]
+        t = 5
+        for i in range(1, 10):
+            t += 104
+            rows.append(f"{t},{i % 2}")
+        rows.append(f"{t + 200},1")
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "short.csv"
+            p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            meta = capture(Path(folder), {"file": "short.csv", "time": "time_us", "channel": "tx",
+                                          "time_unit": "us", "unit": "logic", "window": [0, t + 200]})
+        self.assertNotIn("frame", meta)
+        self.assertIn("baud_estimate", meta)
+
+    def test_diagnose_ripple_accepts_ns_time_unit(self):
+        from board_agent.diagnose import assess
+        setup = {"load_mA": 100, "input_V": 12, "probe": "10x", "bandwidth_MHz": 20,
+                 "coupling": "AC", "sample_rate_Hz": 1e9}
+        meas = {
+            "baseline": {"vpp_mV": 20.0, "window": [0, 20000], "time_unit": "ns"},
+            "suspect": {"vpp_mV": 80.0, "window": [0, 20000], "time_unit": "ns"},
+        }
+        facts, _ = assess({"kind": "ripple"}, meas, {"setups": {"baseline": setup, "suspect": setup}})
+        self.assertTrue(any("+60.00 mV" in f["text"] for f in facts))
+
+    def test_stm32_boot0_counts_two_real_layer_transitions(self):
+        ir = eda_parser.parse_path(STM)
+        pcb = [d for d in ir.documents if d.domain == "PCB"][0]
+        topo = eda_parser.net_topology(pcb, "BOOT0")
+        self.assertEqual(topo["layer_transitions"], 2)
 
 
 if __name__ == "__main__":

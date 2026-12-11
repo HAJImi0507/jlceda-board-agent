@@ -22,7 +22,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from . import eda_parser
 from .agent import AgentError, retry_once
 from .offline import offline_report
-from .providers import ProviderError, ScriptedProvider, build
+from .providers import ProviderError, ScriptedProvider, build, build_auto_candidates
 from .report import markdown as report_markdown
 from .session import SessionStore
 from .tools import EvidenceStore, ToolBox
@@ -74,8 +74,12 @@ def uploads(entries):
         if total > LIMIT:
             raise ValueError(f"{what} 超过 48 MiB 解包预算")
 
-    def add(name, raw):
-        charge(len(raw), name)
+    def _archive_uncompressed(member_name, raw_bytes):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as nested:
+            return sum(m.file_size for m in nested.infolist() if not m.is_dir())
+
+    def add(name, raw, charged_size=None):
+        charge(len(raw) if charged_size is None else charged_size, name)
         if len(result) >= MAX_FILES:
             raise ValueError("工程及其他附件解包后限 48 MiB、160 个文件")
         result.append((name, raw))
@@ -95,21 +99,24 @@ def uploads(entries):
                     if member.is_dir():
                         continue
                     inner = PurePosixPath(member.filename)
-                    if inner.suffix.lower() not in FORMATS:
+                    inner_ext = inner.suffix.lower()
+                    if inner_ext not in FORMATS:
                         skipped.append(f"{name}/{member.filename}")
                         continue
                     if member.file_size > LIMIT - total or len(result) >= MAX_FILES:
                         raise ValueError("工程超过解析上限")
-                    add(f"{name}/{member.filename}", archive.read(member))
+                    member_bytes = archive.read(member)
+                    charged = len(member_bytes)
+                    if inner_ext in (".epro", ".epro2") and zipfile.is_zipfile(io.BytesIO(member_bytes)):
+                        charged = max(charged, _archive_uncompressed(member.filename, member_bytes))
+                    add(f"{name}/{member.filename}", member_bytes, charged_size=charged)
                 if before == len(result):
                     raise ValueError("压缩包内没有可用的设计、波形、图片、PDF 或固件文件")
         elif ext in (".epro", ".epro2") and zipfile.is_zipfile(io.BytesIO(raw)):
-            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                uncompressed = sum(m.file_size for m in archive.infolist()
-                                   if not m.is_dir())
+            uncompressed = _archive_uncompressed(name, raw)
             if uncompressed > LIMIT - total:
                 raise ValueError(f"{name} 解压后超过 48 MiB 预算（{uncompressed} 字节）")
-            add(name, raw)
+            add(name, raw, charged_size=max(len(raw), uncompressed))
         elif ext in FORMATS:
             add(name, raw)
         else:
@@ -433,6 +440,12 @@ def review(data, provider=None, session_store=None, on_step=None):
     for name, raw in files:
         session.attach(name, raw, round_record["round"])
 
+    # Persist plugin board identities across rounds so a page reload never
+    # strips project/board metadata from earlier synced EDA pages.
+    persisted_meta = dict(session.state.get("eda_meta") or {})
+    persisted_meta.update(eda_meta)
+    session.state["eda_meta"] = persisted_meta
+
     # A follow-up round must still see the project, photos and waveforms of the
     # earlier rounds: merge them back in, deduplicated by content hash.
     merged = []
@@ -446,26 +459,43 @@ def review(data, provider=None, session_store=None, on_step=None):
     merged = UploadList(merged, skipped=getattr(files, "skipped", []))
 
     evidence, images, warnings, evidence_store, ir = prepare(
-        description, merged, data.get("pages", ""), regions, pdf_pages, eda_meta)
+        description, merged, data.get("pages", ""), regions, pdf_pages, persisted_meta)
     for item in evidence_store.items.values():
         digest = item.get("sha256")
         if digest and session.has_blob(digest):
             item["path"] = str(session.blob_path(digest))
     toolbox = ToolBox(ir=ir, store=evidence_store, workspace=session.path)
     if ir is not None:
-        # Remember where each designator lives so a later locate command can be
-        # completed with the right document UUID and document type.
-        refs = {}
-        for comp in ir.components():
-            if comp.ref:
-                refs.setdefault(comp.ref, [])
-                if comp.document_uuid not in refs[comp.ref]:
-                    refs[comp.ref].append(comp.document_uuid)
+        # Remember where each designator, net and object ID lives so a later
+        # locate command can always be completed with documentUuid/documentType.
+        refs, nets, object_docs = {}, {}, {}
+        doc_entries = []
+        for doc in ir.documents:
+            doc_objects = {}
+            for comp in doc.components.values():
+                if comp.ref:
+                    refs.setdefault(comp.ref, [])
+                    if doc.uuid not in refs[comp.ref]:
+                        refs[comp.ref].append(doc.uuid)
+                    doc_objects.setdefault(comp.ref, []).append(comp.id)
+                object_docs.setdefault(comp.id, doc.uuid)
+                for pad in comp.pads.values():
+                    if pad.get("pad_id"):
+                        object_docs.setdefault(pad["pad_id"], doc.uuid)
+            for trace in doc.traces:
+                object_docs.setdefault(trace.id, doc.uuid)
+            for via in doc.vias:
+                object_docs.setdefault(via.id, doc.uuid)
+            for net_name in sorted(doc.net_names()):
+                nets.setdefault(net_name, [])
+                if doc.uuid not in nets[net_name]:
+                    nets[net_name].append(doc.uuid)
+            doc_entries.append({"uuid": doc.uuid, "domain": doc.domain,
+                                "board": (doc.identity or {}).get("board_name"),
+                                "objects": doc_objects})
         session.state["design_index"] = {
-            "documents": [{"uuid": d.uuid, "domain": d.domain,
-                           "board": (d.identity or {}).get("board_name")}
-                          for d in ir.documents],
-            "refs": refs,
+            "documents": doc_entries, "refs": refs, "nets": nets,
+            "object_docs": object_docs,
         }
 
     note = _prior_rounds_note(session, round_record["round"])
@@ -473,28 +503,45 @@ def review(data, provider=None, session_store=None, on_step=None):
 
     mode = data.get("mode") or "auto"
     reason = None
+    candidates = []
     if mode == "offline":
-        provider = None
-    elif provider is None:
-        provider, reason = resolve_provider(mode, data.get("provider_config"))
-    if provider is None:
+        candidates = []
+    elif provider is not None:
+        candidates = [provider]
+    elif mode in (None, "auto"):
+        candidates, probe_reasons = build_auto_candidates(data.get("provider_config"))
+        if not candidates:
+            reason = "没有可用的模型后端（" + "；".join(probe_reasons) + "）"
+    else:
+        resolved, reason = resolve_provider(mode, data.get("provider_config"))
+        if resolved is not None:
+            candidates = [resolved]
+
+    outcome = None
+    engine = "offline"
+    if not candidates:
         if reason and mode != "offline":
             warnings.append(f"未使用模型后端：{reason}")
         outcome = offline_report(toolbox, agent_description, ir=ir,
                                  evidence_cards=evidence_store.cards(),
                                  on_step=on_step)
-        engine = "offline"
     else:
-        try:
-            outcome = retry_once(provider, toolbox, agent_description, ir=ir,
-                                 images=[i["data"] for i in images],
-                                 on_step=on_step,
-                                 evidence_cards=evidence_store.cards())
-            engine = "agent_loop"
-        except (AgentError, ProviderError) as exc:
-            if data.get("strict"):
-                raise
-            warnings.append(f"模型未产出合规报告，已回退到确定性模式：{exc}")
+        last_error = None
+        for candidate in candidates:
+            try:
+                outcome = retry_once(candidate, toolbox, agent_description, ir=ir,
+                                     images=[i["data"] for i in images],
+                                     on_step=on_step,
+                                     evidence_cards=evidence_store.cards())
+                engine = "agent_loop"
+                break
+            except (AgentError, ProviderError) as exc:
+                last_error = exc
+                if data.get("strict"):
+                    raise
+                warnings.append(f"后端 {candidate.name} 未产出合规报告：{exc}")
+        if outcome is None:
+            warnings.append(f"全部可用模型后端均失败，已回退到确定性模式：{last_error}")
             outcome = offline_report(toolbox, agent_description, ir=ir,
                                      evidence_cards=evidence_store.cards(),
                                      on_step=on_step)
@@ -502,12 +549,15 @@ def review(data, provider=None, session_store=None, on_step=None):
     report = outcome["report"]
     report["model_trace"]["mode"] = engine
     # Cards are taken after the loop so evidence created by a tool (an ROI crop)
-    # is part of the exported index.
+    # is part of the exported index and persisted for page-reload restore.
     cards = evidence_store.cards()
+    warnings = list(dict.fromkeys(w for w in warnings + outcome["warnings"] if w))
+    md_text = report_markdown(report, cards, warnings)
     round_record["report"] = report
     round_record["trace"] = outcome["trace"]
-    warnings = list(dict.fromkeys(w for w in warnings + outcome["warnings"] if w))
     round_record["warnings"] = warnings
+    round_record["evidence"] = cards
+    round_record["markdown"] = md_text
     session.save()
     roi_images = [{"id": item["id"], "name": item["name"],
                    "data": base64.b64encode(item["raw"]).decode("ascii")}
@@ -518,7 +568,7 @@ def review(data, provider=None, session_store=None, on_step=None):
         "report": report, "evidence": cards, "warnings": warnings,
         "trace": outcome["trace"], "roi_images": roi_images,
         "overview": ir.overview() if ir is not None else None,
-        "markdown": report_markdown(report, cards, warnings),
+        "markdown": md_text,
     }
 
 

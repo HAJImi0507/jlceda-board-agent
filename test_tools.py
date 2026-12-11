@@ -177,7 +177,9 @@ class ImageToolTests(unittest.TestCase):
             self.assertEqual(result["evidence_id"], "E1-ROI-1")
             self.assertGreaterEqual(max(result["size"]), 1200)
             self.assertIn("E1-ROI-1", store.ids())
-            self.assertTrue((Path(folder) / "E1-ROI-1.jpg").is_file())
+            saved = Path(store.get("E1-ROI-1")["path"])
+            self.assertTrue(saved.is_file())
+            self.assertEqual(saved.parent.name, "rois")
 
     def test_roi_rejects_out_of_range_coordinates(self):
         store = EvidenceStore()

@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from .__main__ import diagnose, load, markdown
 from .eda_pair import SIZE_LIMIT, pair
 from .intake import review
-from .providers import ProviderError, available_modes, build
+from .providers import ProviderError, available_modes, build, build_auto_candidates
 from .session import SessionStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,18 +29,27 @@ LOCK_IDLE_SECONDS = 900
 
 
 def session_lock(session_id):
-    """One lock per session; different sessions may analyse concurrently."""
+    """One lock per session; never evict a lock that is currently held."""
     key = session_id or "anonymous"
     now = time.monotonic()
     with _locks_guard:
-        for name, (_, used) in list(_session_locks.items()):
-            if now - used > LOCK_IDLE_SECONDS:
+        for name, (lock, used) in list(_session_locks.items()):
+            if name != key and not lock.locked() and now - used > LOCK_IDLE_SECONDS:
                 del _session_locks[name]
         entry = _session_locks.get(key)
         if entry is None:
             entry = (threading.Lock(), now)
         _session_locks[key] = (entry[0], now)
         return entry[0]
+
+
+def release_session_lock(session_id, lock):
+    """Release ``lock`` and refresh its idle timestamp atomically."""
+    key = session_id or "anonymous"
+    with _locks_guard:
+        if key in _session_locks and _session_locks[key][0] is lock:
+            _session_locks[key] = (lock, time.monotonic())
+        lock.release()
 
 
 def ensure_session_id(data):
@@ -101,24 +110,33 @@ def run_case(data):
                              "only_receiver_changed": True}})
         mode = data.get("mode") or "auto"
         offline = mode == "offline"
-        provider_mode = "dsh"
+        provider_modes = []
         if not offline:
-            probe = "dsh" if mode in ("auto", "dsh") else mode
-            provider_mode = probe
-            try:
-                build(probe, data.get("provider_config"))
-            except ProviderError:
-                offline = True
-        try:
-            report = diagnose(folder / "case.json", additions, offline, provider_mode)
-        except (ValueError, ProviderError, subprocess.TimeoutExpired) as exc:
-            if offline:
-                raise
-            # The backend was configured but failed at run time: degrade to the
-            # deterministic engine instead of losing the round.
-            report = diagnose(folder / "case.json", additions, True, provider_mode)
-            report["issues"] = list(report["issues"]) + [
-                f"模型后端运行失败，已降级为确定性模式：{exc}"]
+            if mode == "auto":
+                found, _ = build_auto_candidates(data.get("provider_config"))
+                provider_modes = [p.name for p in found]
+                if not provider_modes:
+                    offline = True
+            else:
+                try:
+                    build(mode, data.get("provider_config"))
+                    provider_modes = [mode]
+                except ProviderError:
+                    offline = True
+        report = None
+        last_exc = None
+        if not offline:
+            for p_mode in provider_modes:
+                try:
+                    report = diagnose(folder / "case.json", additions, False, p_mode)
+                    break
+                except (ValueError, ProviderError, subprocess.TimeoutExpired) as exc:
+                    last_exc = exc
+        if report is None:
+            report = diagnose(folder / "case.json", additions, True, "dsh")
+            if last_exc is not None:
+                report["issues"] = list(report["issues"]) + [
+                    f"模型后端运行失败，已降级为确定性模式：{last_exc}"]
     return {"engine": report["engine"], "findings": report["findings"],
             "next": report["next"], "reason": report["reason"],
             "issues": report["issues"], "markdown": markdown(report),
@@ -142,11 +160,24 @@ def resolve_locate(data, store=None):
             index = {}
     documents = {d["uuid"]: d for d in index.get("documents", [])}
     ref = data.get("ref") or ""
+    net = data.get("net") or ""
+    object_ids = list(data.get("objectIds") or [])
     document_uuid = data.get("documentUuid") or ""
+    if not document_uuid and object_ids:
+        for oid in object_ids:
+            found = (index.get("object_docs") or {}).get(oid)
+            if found:
+                document_uuid = found
+                break
     if not document_uuid and ref:
-        for candidate in index.get("refs", {}).get(ref, []):
-            document_uuid = candidate
-            break
+        candidates = index.get("refs", {}).get(ref, [])
+        # Prefer PCB when a ref exists on both schematic and PCB.
+        pcb_first = [u for u in candidates if (documents.get(u) or {}).get("domain") == "PCB"]
+        document_uuid = (pcb_first or candidates)[0] if candidates else ""
+    if not document_uuid and net:
+        candidates = (index.get("nets") or {}).get(net, [])
+        pcb_first = [u for u in candidates if (documents.get(u) or {}).get("domain") == "PCB"]
+        document_uuid = (pcb_first or candidates)[0] if candidates else ""
     entry = documents.get(document_uuid)
     if entry:
         data["documentUuid"] = document_uuid
@@ -248,7 +279,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def worker():
             try:
-                lock = session_lock(ensure_session_id(data))
+                sid = ensure_session_id(data)
+                lock = session_lock(sid)
                 if not lock.acquire(blocking=False):
                     events.put(("error", {"error": "该会话的另一轮分析正在运行，请稍后重试"}))
                     return
@@ -256,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = review(data, on_step=lambda step: events.put(("step", step)))
                     events.put(("result", result))
                 finally:
-                    lock.release()
+                    release_session_lock(sid, lock)
             except (ValueError, KeyError, TypeError, AttributeError,
                     zipfile.BadZipFile) as exc:
                 events.put(("error", {"error": str(exc)}))
@@ -311,13 +343,14 @@ class Handler(BaseHTTPRequestHandler):
                     data = resolve_locate(data)
                 result = pair(action, data)
             elif self.path == "/api/review":
-                lock = session_lock(ensure_session_id(data))
+                sid = ensure_session_id(data)
+                lock = session_lock(sid)
                 if not lock.acquire(blocking=False):
                     return self.reply(409, {"error": "该会话的另一轮分析正在运行，请稍后重试"})
                 try:
                     result = review(data)
                 finally:
-                    lock.release()
+                    release_session_lock(sid, lock)
             elif self.path == "/api/config/test":
                 result = self.test_provider(data)
             else:

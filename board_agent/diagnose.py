@@ -1,6 +1,8 @@
 """Derive bounded findings and applicable next measurements from evidence."""
 import math
 
+from .evidence import TIME_FACTORS
+
 
 def assess(case, measurements, notes):
     kind = case["kind"]
@@ -68,7 +70,7 @@ def assess(case, measurements, notes):
             a,b = (setups.get(k, {}) for k in ("baseline","suspect"))
             def duration(m):
                 t0,t1 = m["window"]
-                return (t1-t0)*{"s":1,"ms":.001,"us":.000001}[m["time_unit"]]
+                return (t1-t0)*TIME_FACTORS[m["time_unit"]]
             same_window = math.isclose(duration(measurements["baseline"]), duration(measurements["suspect"]))
             if same_window and all(a.get(k) not in (None,"") and a[k]==b.get(k) for k in keys):
                 delta = measurements["suspect"]["vpp_mV"] - measurements["baseline"]["vpp_mV"]
