@@ -2,7 +2,7 @@
 
 > **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目 ｜ [用户与评委操作手册](docs/USER_GUIDE.md) ｜ [立项方案](立项方案.md) ｜ [MIT License](LICENSE)
 
-输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用六个只读工具核对焊盘、网络、走线、波形与固件配置，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
+输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用七个只读工具核对焊盘、网络、走线、波形、固件配置与本地结构化 PCB 故障知识库，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
 
 一核三端：CLI、`/examples` 示例页、首页自由上传共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
 CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
@@ -90,7 +90,7 @@ python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.jso
 
 模型输出必须通过后端 Schema 校验：summary 非空、hypotheses 0..4 项、category/status/confidence 属于枚举、checks 1..4 条、证据编号必须存在于本轮证据表（含工具在循环中新建的 ROI 证据）。`location` 里的 `ref`/`pin`/`net`/`document_uuid`/`object_ids` 必须在同一块板的同一对象上，跨板定位直接拒绝。标为 `confirmed` 的候选必须引用至少一项非 E0 且非纯静态设计文件的实测/对照/复测证据，否则自动降级为 `hypothesis`；顶层 `conclusion_status` 由后端按校验后的候选推导，没有任何 `confirmed` 候选时不会保留 `confirmed`。校验不通过时最多要求模型修正一次，仍不通过则回退到确定性离线报告。
 
-模型后端通过 `board_agent/model_driver.cjs` 替换默认 runner 并显式传入空工具列表，模型进程没有任何宿主工具；六个只读硬件工具全部由 Python 执行，单轮工具调用总数上限 12 次。
+模型后端通过 `board_agent/model_driver.cjs` 替换默认 runner 并显式传入空工具列表，模型进程没有任何宿主工具；七个只读硬件与知识库工具全部由 Python 执行，单轮工具调用总数上限 12 次。
 
 安全边界：DSH 启动器只从服务端环境变量、`PATH` 与固定回退路径解析，HTTP 请求体不能指定可执行文件；自定义 API Base 不会复用服务器环境变量里的 API Key；Gemini 密钥走 `x-goog-api-key` 请求头，不出现在 URL；所有写入响应与会话文件的错误信息都会做密钥脱敏。
 
@@ -102,7 +102,7 @@ python -X utf8 -m unittest -v
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 138 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 169 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、68 条故障知识库、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
 | **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext` 内 `extension.json` 与 `dist/index.js` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
@@ -116,8 +116,8 @@ python -X utf8 -m unittest -v
 
 | 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（138 项全绿）及案例 A/B/C 全部报告复算 |
-| **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 6 个只读硬件工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（169 项全绿）及案例 A/B/C 全部报告复算 |
+| **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 7 个只读硬件与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
 | **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`test_agent_loop.py`、`test_audit_regression.py`） |
 | **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |
 

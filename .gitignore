@@ -2,3 +2,4 @@ __pycache__/
 *.py[cod]
 .board_agent_sessions/
 *.eext.tmp
+.env

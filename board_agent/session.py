@@ -144,3 +144,50 @@ class SessionStore:
             except SessionError:
                 pass
         return self.create(meta)
+
+    def list_sessions(self, limit=20):
+        """Return safe summaries of completed sessions, newest updated first."""
+        if not self.root.is_dir():
+            return []
+        entries = []
+        for child in self.root.iterdir():
+            if not child.is_dir() or not re.fullmatch(r"[0-9A-Za-z\-]{8,64}", child.name):
+                continue
+            state_file = child / "session.json"
+            if not state_file.is_file():
+                continue
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(state, dict):
+                continue
+            rounds = [r for r in (state.get("rounds") or []) if isinstance(r, dict) and r.get("report")]
+            if not rounds:
+                continue
+            latest = rounds[-1]
+            report = latest.get("report") or {}
+            board_names = []
+            for b in ((latest.get("consistency") or {}).get("per_board") or []):
+                label = " / ".join(x for x in (b.get("project"), b.get("board")) if x)
+                if label and label not in board_names:
+                    board_names.append(label)
+            if not board_names:
+                for meta_val in (state.get("eda_meta") or {}).values():
+                    if isinstance(meta_val, dict):
+                        label = " / ".join(x for x in (meta_val.get("projectName"), meta_val.get("boardName")) if x)
+                        if label and label not in board_names:
+                            board_names.append(label)
+            updated = latest.get("created") or state.get("created") or 0
+            entries.append({
+                "id": str(state.get("id") or child.name),
+                "created": state.get("created") or 0,
+                "updated": updated,
+                "rounds": len(rounds),
+                "board": " · ".join(board_names[:2]) or "未载入工程",
+                "summary": str(report.get("summary") or "")[:140],
+                "conclusion_status": str(report.get("conclusion_status") or "hypothesis"),
+                "source": str(state.get("source") or "measured"),
+            })
+        entries.sort(key=lambda item: item["updated"], reverse=True)
+        return entries[:max(1, min(int(limit), 50))]

@@ -61,6 +61,11 @@ def _location(value, field, ir):
     return out
 
 
+def _board_key(doc):
+    ident = (doc.identity or {}) if doc is not None else {}
+    return (ident.get("project_uuid"), ident.get("board_name"))
+
+
 def _check_location_consistency(location, field, ir):
     """Every part of a location must resolve to the same board and object."""
     ref = location.get("ref")
@@ -69,6 +74,10 @@ def _check_location_consistency(location, field, ir):
     document_uuid = location.get("document_uuid")
     object_ids = location.get("object_ids") or []
     boards = set()
+    doc_by_uuid = {d.uuid: d for d in ir.documents if d.uuid}
+
+    if document_uuid and document_uuid not in doc_by_uuid:
+        raise ReportError(f"{field}.document_uuid 声称的图页 {document_uuid} 不在本轮工程中")
 
     candidates = ir.find(ref) if ref else []
     if ref and not candidates:
@@ -106,11 +115,17 @@ def _check_location_consistency(location, field, ir):
                 doc_hits = [d for d in ir.documents if d.uuid == document_uuid]
                 if not doc_hits or not any(net in d.net_names() for d in doc_hits):
                     raise ReportError(f"{field}.document_uuid 所指图页不包含网络 {net}")
-                boards |= {(d.identity or {}).get("board_name") for d in doc_hits}
+                boards |= {_board_key(d) for d in doc_hits}
             else:
-                boards |= {comp.board for comp, _, _ in ir.pins_on(net)}
+                boards |= {_board_key(doc_by_uuid.get(comp.document_uuid))
+                           if comp.document_uuid in doc_by_uuid else (None, comp.board)
+                           for comp, _, _ in ir.pins_on(net)}
     if ref:
-        boards |= {c.board for c in candidates}
+        boards |= {_board_key(doc_by_uuid.get(c.document_uuid))
+                   if c.document_uuid in doc_by_uuid else (None, c.board)
+                   for c in candidates}
+    if document_uuid and not ref and not net and not object_ids:
+        boards.add(_board_key(doc_by_uuid[document_uuid]))
 
     candidate_ids = {c.id for c in candidates}
     for object_id in object_ids:
@@ -135,11 +150,19 @@ def _check_location_consistency(location, field, ir):
                     + (f" 或网络 {net}" if net else ""))
             hits = matched
         elif net:
-            matched = [h for h in hits if h[3] in (None, net)]
+            matched = []
+            for h in hits:
+                if h[3] == net:
+                    matched.append(h)
+                elif h[3] is None and h[0].components.get(object_id) is not None:
+                    comp_obj = h[0].components[object_id]
+                    if net in comp_obj.pins.values() or net in {
+                            p.get("net") for p in comp_obj.pads.values()}:
+                        matched.append(h)
             if not matched:
                 raise ReportError(f"{field}.object_ids 中的 {object_id} 不属于网络 {net}")
             hits = matched
-        boards |= {h[1] for h in hits}
+        boards |= {_board_key(h[0]) for h in hits}
 
     if len(boards) > 1:
         raise ReportError(
@@ -147,7 +170,7 @@ def _check_location_consistency(location, field, ir):
             "禁止跨板定位；请补充 document_uuid 或 object_ids 以消除歧义。")
 
 
-def validate(report, evidence_ids, ir=None, evidence_kinds=None):
+def validate(report, evidence_ids, ir=None, evidence_kinds=None, verified_evidence_ids=None):
     """Return ``(cleaned, warnings)`` or raise :class:`ReportError`."""
     if not isinstance(report, dict):
         raise ReportError("报告必须是 JSON 对象")
@@ -179,13 +202,19 @@ def validate(report, evidence_ids, ir=None, evidence_kinds=None):
             raise ReportError(f"{field}.confidence 必须属于 {CONFIDENCES}")
         evidence = _evidence_list(item.get("evidence"), f"{field}.evidence", evidence_ids)
         if status == "confirmed":
-            measured = [e for e in evidence
-                        if e != "E0" and kinds.get(e, "text") in MEASURED_KINDS]
+            measured = []
+            for e in evidence:
+                if e == "E0":
+                    continue
+                k = kinds.get(e, "text")
+                if k in ("measured", "retest", "csv"):
+                    if verified_evidence_ids is None or e in verified_evidence_ids:
+                        measured.append(e)
             if not measured:
                 status = "hypothesis"
                 warnings.append(
-                    f"{field} 标为 confirmed 但没有引用任何实测/对照/复测证据"
-                    "（只引用了描述或静态设计文件），已自动降级为 hypothesis。")
+                    f"{field} 标为 confirmed 但没有引用任何已完成校验的实测/对照/复测证据"
+                    "（只引用了描述、静态设计文件、未校验备注或未计算/缺单位的波形），已自动降级为 hypothesis。")
         cleaned_h.append({
             "category": category, "status": status, "confidence": confidence,
             "location": _location(item.get("location"), f"{field}.location", ir),
@@ -232,6 +261,8 @@ def validate(report, evidence_ids, ir=None, evidence_kinds=None):
     if conclusion == "confirmed" and not any(h["status"] == "confirmed"
                                              for h in cleaned_h):
         conclusion = "hypothesis"
+        if not summary.startswith("【待验证】"):
+            summary = "【待验证】" + summary
         warnings.append("没有任何候选通过 confirmed 校验，顶层 conclusion_status "
                         "已同步降级为 hypothesis。")
 

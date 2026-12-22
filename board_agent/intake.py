@@ -20,14 +20,15 @@ from pathlib import PurePosixPath
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import eda_parser
-from .agent import AgentError, retry_once
+from .agent import AgentError, ReviewCancelled, retry_once
+from .evidence import TIME_ALIASES, VALUE_ALIASES, normalize_time_unit, normalize_value_unit, parse_csv_table
 from .offline import offline_report
 from .providers import ProviderError, ScriptedProvider, build, build_auto_candidates
 from .report import markdown as report_markdown
 from .session import SessionStore
 from .tools import EvidenceStore, ToolBox
 
-DESIGN = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2"}
+DESIGN = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2", ".esym", ".efoo"}
 FIRMWARE = {".ioc", ".c", ".h"}
 PHOTOS = {".jpg", ".jpeg", ".png", ".webp"}
 TEXT = {".txt"}
@@ -35,8 +36,200 @@ FORMATS = DESIGN | FIRMWARE | PHOTOS | TEXT | {".pdf", ".csv"}
 LIMIT = 48 * 1024 * 1024
 MAX_FILES = 160
 MAX_IMAGES = 16
+MAX_MEASUREMENTS = 40
 TEXT_LIMIT_CHARS = 12000
 PAGE_PATTERN = re.compile(r"[1-9]\d{0,3}(?:\s*,\s*[1-9]\d{0,3}){0,15}")
+HEX_BYTES_PATTERN = re.compile(r"[A-Fa-f0-9]{2}(?: [A-Fa-f0-9]{2}){0,31}")
+MEASUREMENT_UNITS = {
+    "voltage": {"V": 1.0, "mV": 1e-3},
+    "resistance": {"Ω": 1.0, "ohm": 1.0, "kΩ": 1e3, "kohm": 1e3, "MΩ": 1e6, "Mohm": 1e6},
+    "current": {"A": 1.0, "mA": 1e-3},
+}
+CANONICAL_M_UNITS = {
+    "ohm": "Ω", "Ω": "Ω", "kohm": "kΩ", "kΩ": "kΩ", "Mohm": "MΩ", "MΩ": "MΩ",
+    "V": "V", "v": "V", "mV": "mV", "mv": "mV", "A": "A", "a": "A", "mA": "mA", "ma": "mA",
+}
+CONTINUITY_VALUES = ("导通", "开路", "低阻导通", "高阻开路")
+METRIC_LABELS = {
+    "voltage": "电压", "resistance": "阻值", "current": "电流",
+    "continuity": "通断", "uart_rx": "串口接收", "other": "备注",
+}
+
+
+def validate_measurements(entries, existing_ids=None, round_index=1):
+    """Validate structured bench measurements/retests and normalize base SI values."""
+    if entries is None:
+        return []
+    if not isinstance(entries, list) or len(entries) > MAX_MEASUREMENTS:
+        raise ValueError(f"单轮最多提交 {MAX_MEASUREMENTS} 条实测读数")
+    used = set(existing_ids or ())
+    next_num = 1
+    for mid in used:
+        m = re.fullmatch(r"M(\d+)", str(mid))
+        if m:
+            next_num = max(next_num, int(m.group(1)) + 1)
+
+    cleaned = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            raise ValueError("实测读数条目必须是对象")
+        kind = str(raw.get("kind") or "measured").strip()
+        if kind not in ("measured", "retest"):
+            raise ValueError("实测类型必须是 measured 或 retest")
+        metric = str(raw.get("metric") or "").strip()
+        if metric not in METRIC_LABELS:
+            raise ValueError(f"不支持的实测项目：{metric}")
+        point = str(raw.get("point") or "").strip()[:120]
+        if not point:
+            raise ValueError("实测读数必须填写测点或网络名")
+        condition = str(raw.get("condition") or "").strip()[:160]
+        note = str(raw.get("note") or "").strip()[:240]
+        check_id = str(raw.get("check_id") or "").strip()[:80] or None
+        check_round = raw.get("check_round")
+        if check_round is not None:
+            if isinstance(check_round, bool) or not isinstance(check_round, int) or check_round < 1:
+                raise ValueError("check_round 必须是正整数")
+        capture_sha = str(raw.get("capture_sha256") or "").strip().lower() or None
+        if capture_sha and not re.fullmatch(r"[0-9a-f]{64}", capture_sha):
+            raise ValueError("capture_sha256 必须是 64 位十六进制哈希")
+
+        req_id = str(raw.get("id") or "").strip()
+        if req_id and re.fullmatch(r"M[0-9A-Za-z_\-]{1,24}", req_id) and req_id not in used:
+            mid = req_id
+        else:
+            while f"M{next_num}" in used:
+                next_num += 1
+            mid = f"M{next_num}"
+            next_num += 1
+        used.add(mid)
+
+        record = {
+            "id": mid, "kind": kind, "metric": metric, "point": point,
+            "condition": condition, "note": note, "round": round_index,
+            "active": True,
+        }
+        if check_id:
+            record["check_id"] = check_id
+        if check_round is not None:
+            record["check_round"] = check_round
+        if capture_sha:
+            record["capture_sha256"] = capture_sha
+
+        if metric in MEASUREMENT_UNITS:
+            val_raw = raw.get("value")
+            if isinstance(val_raw, bool) or val_raw in (None, ""):
+                raise ValueError(f"测点 {point} 的 {METRIC_LABELS[metric]} 读数必须是有效数值")
+            try:
+                val = float(val_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"测点 {point} 的 {METRIC_LABELS[metric]} 读数无效") from exc
+            if not math.isfinite(val):
+                raise ValueError(f"测点 {point} 的读数必须是有限数值")
+            if metric in ("resistance", "current") and val < 0:
+                raise ValueError(f"测点 {point} 的{METRIC_LABELS[metric]}不能为负")
+            unit_raw = str(raw.get("unit") or "").strip()
+            unit = CANONICAL_M_UNITS.get(unit_raw, unit_raw)
+            scale = MEASUREMENT_UNITS[metric].get(unit)
+            if scale is None:
+                allowed = "/".join(sorted({CANONICAL_M_UNITS.get(u, u) for u in MEASUREMENT_UNITS[metric]}))
+                raise ValueError(f"测点 {point} 缺少或使用了不支持的单位（可用：{allowed}）")
+            record["value"] = val
+            record["unit"] = unit
+            record["verified"] = True
+            if metric == "voltage":
+                record["value_V"] = round(val * scale, 6)
+            elif metric == "resistance":
+                record["value_ohm"] = round(val * scale, 6)
+            elif metric == "current":
+                record["value_A"] = round(val * scale, 6)
+            val_desc = f"{METRIC_LABELS[metric]} {val:g} {unit}"
+        elif metric == "continuity":
+            val = str(raw.get("value") or "").strip()
+            if val not in CONTINUITY_VALUES:
+                raise ValueError(f"通断结果仅支持：{' / '.join(CONTINUITY_VALUES)}")
+            record["value"] = val
+            record["unit"] = ""
+            record["verified"] = True
+            val_desc = f"通断 {val}"
+        elif metric == "uart_rx":
+            rx_hex = str(raw.get("rx_hex") or raw.get("value") or "").strip().upper()
+            rx_hex = " ".join(rx_hex.split())
+            if not HEX_BYTES_PATTERN.fullmatch(rx_hex):
+                raise ValueError("串口接收记录请填写 1 至 32 个十六进制字节（如 55 55 55 55）")
+            record["rx_hex"] = rx_hex
+            record["value"] = rx_hex
+            record["unit"] = ""
+            baud = raw.get("receiver_baud")
+            if baud not in (None, ""):
+                if isinstance(baud, bool):
+                    raise ValueError("接收波特率必须是正整数")
+                try:
+                    baud_int = int(baud)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("接收波特率必须是正整数") from exc
+                if not 1 <= baud_int <= 4_000_000:
+                    raise ValueError("接收波特率超出有效范围（1–4000000）")
+                record["receiver_baud"] = baud_int
+            if raw.get("only_receiver_changed") is not None:
+                record["only_receiver_changed"] = bool(raw.get("only_receiver_changed"))
+            record["verified"] = True
+            baud_txt = f" @ {record['receiver_baud']} baud" if record.get("receiver_baud") else ""
+            val_desc = f"串口接收 {rx_hex}{baud_txt}"
+        else:
+            val = str(raw.get("value") or "").strip()[:400]
+            if not val:
+                raise ValueError(f"测点 {point} 的备注内容不能为空")
+            record["value"] = val
+            record["unit"] = ""
+            # Free-text notes never unlock confirmed status.
+            record["verified"] = False
+            val_desc = f"备注 {val[:80]}"
+
+        prefix = "复测" if kind == "retest" else ("实测" if record["verified"] else "记录")
+        cond_txt = f"（{condition}）" if condition else ""
+        record["label"] = f"{prefix} · {point} · {val_desc}{cond_txt}"
+        cleaned.append(record)
+    return cleaned
+
+
+def _validate_csv_specs(raw_specs):
+    if raw_specs is None:
+        return {}
+    if not isinstance(raw_specs, dict) or len(raw_specs) > MAX_FILES:
+        raise ValueError("CSV 单位配置格式无效")
+    cleaned = {}
+    for key, spec in raw_specs.items():
+        if not isinstance(key, str) or not key.strip() or len(key) > 450:
+            continue
+        if not isinstance(spec, dict):
+            raise ValueError(f"CSV 配置 {key} 必须是对象")
+        entry = {}
+        t_unit = str(spec.get("time_unit") or "").strip()
+        if t_unit:
+            norm_t = normalize_time_unit(t_unit)
+            if str(norm_t).lower() not in TIME_ALIASES:
+                raise ValueError(f"不支持的时间单位：{t_unit}")
+            entry["time_unit"] = TIME_ALIASES[str(norm_t).lower()]
+        v_unit = str(spec.get("unit") or "").strip()
+        if v_unit:
+            norm_v = normalize_value_unit(v_unit)
+            if str(norm_v).lower() not in VALUE_ALIASES:
+                raise ValueError(f"不支持的数值单位：{v_unit}")
+            entry["unit"] = VALUE_ALIASES[str(norm_v).lower()]
+        task = str(spec.get("task") or "").strip()
+        if task:
+            if task not in ("auto", "dc", "ripple", "uart"):
+                raise ValueError(f"不支持的波形分析模式：{task}")
+            if task != "auto":
+                entry["task"] = task
+        channel = str(spec.get("channel") or "").strip()[:120]
+        if channel:
+            entry["channel"] = channel
+        point = str(spec.get("point") or "").strip()[:120]
+        if point:
+            entry["point"] = point
+        cleaned[key.strip()] = entry
+    return cleaned
 
 
 class UploadList(list):
@@ -138,15 +331,12 @@ def image_payload(image, label):
     return {"name": label, "data": base64.b64encode(output.getvalue()).decode("ascii")}
 
 
-def wave(raw):
+def wave(raw, spec=None):
     """Column statistics for the interactive canvas, with explicit unit checking."""
-    text, encoding = _decode_text(raw)
-    try:
-        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
-    rows = csv.reader(io.StringIO(text), dialect)
-    headers = next(rows, [])
+    table = parse_csv_table(raw)
+    encoding = table["encoding"]
+    headers = table["headers"]
+    unit_row = table["unit_row"]
     if len(headers) < 2 or len(headers) > 32:
         raise ValueError("波形 CSV 需含时间列和至少一个通道，最多 32 列")
     low = [math.inf] * len(headers)
@@ -156,7 +346,7 @@ def wave(raw):
     count = 0
     gaps = []
     first = None
-    for row in rows:
+    for row in table["rows"]:
         if not any(row):
             continue
         if len(row) != len(headers):
@@ -181,18 +371,35 @@ def wave(raw):
     if count < 2:
         raise ValueError("CSV 至少需要两个采样点")
     from .tools import _infer_time_unit, _infer_value_unit
+    spec = spec or {}
+    time_unit = spec.get("time_unit") or _infer_time_unit(headers[0]) or (unit_row[0] if unit_row else None)
     missing = []
-    if not _infer_time_unit(headers[0]):
+    if not time_unit:
         missing.append({"field": "time_unit", "column": headers[0]})
-    for header in headers[1:]:
-        if not _infer_value_unit(header):
+    selected_channel = spec.get("channel")
+    for idx, header in enumerate(headers[1:], 1):
+        if selected_channel and header != selected_channel:
+            continue
+        row_u = unit_row[idx] if unit_row and idx < len(unit_row) else None
+        col_u = spec.get("unit") or _infer_value_unit(header) or row_u
+        if not col_u:
             missing.append({"field": "unit", "column": header})
-    return {"samples": count, "start": first[0], "end": prev[0], "time_column": headers[0],
-            "encoding": encoding, "missing_units": missing,
-            "channels": [{"name": headers[i], "min": low[i], "max": high[i],
-                          "peak_to_peak": high[i] - low[i], "changes": changes[i]}
-                         for i in range(1, len(headers))],
-            "first_channel_first_change_times": gaps}
+    if missing:
+        out = {"samples": count, "time_column": headers[0],
+               "encoding": encoding, "missing_units": missing,
+               "channels": [{"name": headers[i]} for i in range(1, len(headers))]}
+        if table["skipped_preamble"]:
+            out["skipped_preamble_lines"] = table["skipped_preamble"]
+        return out
+    out = {"samples": count, "start": first[0], "end": prev[0], "time_column": headers[0],
+           "encoding": encoding, "missing_units": missing,
+           "channels": [{"name": headers[i], "min": low[i], "max": high[i],
+                         "peak_to_peak": high[i] - low[i], "changes": changes[i]}
+                        for i in range(1, len(headers))],
+           "first_channel_first_change_times": gaps}
+    if table["skipped_preamble"]:
+        out["skipped_preamble_lines"] = table["skipped_preamble"]
+    return out
 
 
 def _parse_pages(text, label):
@@ -201,7 +408,9 @@ def _parse_pages(text, label):
         if any(n < 1 for n in pages):
             raise ValueError(f"{label} 页码必须为正整数")
         return list(dict.fromkeys(pages))
-    if isinstance(text, int):
+    if isinstance(text, int) and not isinstance(text, bool):
+        if text < 1:
+            raise ValueError(f"{label} 页码必须为正整数")
         return [text]
     text = (text or "").strip()
     if not text:
@@ -237,13 +446,16 @@ def _roi_bytes(image):
     return buffer.getvalue()
 
 
-def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=None):
+def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=None,
+            measurements=None, csv_specs=None):
     """Build the evidence table, the image payload and the parsed board model."""
     import pymupdf
 
     regions = regions or {}
     pdf_pages = pdf_pages or {}
     meta = meta or {}
+    csv_specs = csv_specs or {}
+    measurements = list(measurements or ())
     evidence = [{"id": "E0", "name": "用户描述", "kind": "text", "detail": description}]
     store = EvidenceStore()
     store.add(evidence[0])
@@ -338,10 +550,13 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                                         for doc in (mine or (ir.documents if ir else []))[:6]]
             elif ext == ".csv":
                 record["kind"] = "csv"
-                record["detail"] = wave(raw)
+                spec = dict(csv_specs.get(record["sha256"]) or csv_specs.get(name) or {})
+                if spec:
+                    record["spec"] = spec
+                record["detail"] = wave(raw, spec=spec)
                 if record["detail"]["missing_units"]:
                     warnings.append(f"{eid} 的列名缺少单位，"
-                                    "analyze_waveform 会返回 missing_units 而不输出数值。")
+                                    "analyze_waveform 会返回 missing_units 而不输出数值；可在附件下方补选单位。")
             elif ext in FIRMWARE:
                 record["kind"] = "firmware"
                 text, encoding = _decode_text(raw)
@@ -362,6 +577,45 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
             raise ValueError(f"{name} 解析失败。{exc}") from exc
         evidence.append(record)
         store.add(record)
+
+    # Register structured bench measurements / retests AFTER file attachments so
+    # evidence IDs never collide or drift onto an attachment slot.
+    active_csv_shas = {item.get("sha256") for item in store.items.values()
+                       if item.get("kind") == "csv" and item.get("sha256")}
+    next_index = len(files) + 1
+    for m in measurements:
+        if not m.get("active", True):
+            continue
+        eid = f"E{next_index}"
+        next_index += 1
+        verified = bool(m.get("verified", False))
+        stale = False
+        bound_sha = m.get("capture_sha256")
+        if m.get("kind") == "retest" and bound_sha and bound_sha not in active_csv_shas:
+            verified = False
+            stale = True
+            warnings.append(
+                f"{eid}（{m['id']}）绑定的原始波形哈希 {bound_sha[:12]} 已变更或移除，"
+                "该复测记录已作废且不可作为 confirmed 依据。")
+        ev_kind = m["kind"] if verified else "text"
+        detail = {k: v for k, v in m.items()
+                  if k in ("id", "kind", "metric", "point", "value", "unit", "value_V",
+                           "value_ohm", "value_A", "condition", "check_id", "check_round",
+                           "rx_hex", "receiver_baud", "only_receiver_changed",
+                           "capture_sha256", "note", "round") and v not in (None, "")}
+        if stale:
+            detail["stale"] = True
+        rec = {
+            "id": eid,
+            "name": m.get("label") or f"{m['point']} · {m['value']}",
+            "kind": ev_kind,
+            "measurement_id": m["id"],
+            "verified": verified,
+            "stale": stale,
+            "detail": detail,
+        }
+        evidence.append(rec)
+        store.add(rec)
     return evidence, images, warnings, store, ir
 
 
@@ -415,14 +669,23 @@ def _prior_rounds_note(session, current_round):
     return "\n".join(lines)
 
 
-def review(data, provider=None, session_store=None, on_step=None):
+def review(data, provider=None, session_store=None, on_step=None, cancel_event=None):
     """Run one round of the joint diagnosis and return a validated report."""
+    def check_cancelled():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ReviewCancelled("本轮分析已取消")
+
+    check_cancelled()
     description = data.get("description", "")
     if not isinstance(description, str) or len(description) > TEXT_LIMIT_CHARS:
         raise ValueError(f"描述上限为 {TEXT_LIMIT_CHARS} 字")
     files = uploads(data.get("files", []))
-    if not description.strip() and not files:
-        raise ValueError("请填写故障现象或添加附件")
+    raw_measurements = data.get("measurements")
+    if raw_measurements is not None and not isinstance(raw_measurements, list):
+        raise ValueError("实测读数必须是数组")
+    excluded_mids = set(str(x) for x in (data.get("excluded_measurement_ids") or ()) if x)
+    if not description.strip() and not files and not raw_measurements and not excluded_mids:
+        raise ValueError("请填写故障现象、添加附件或录入实测读数")
     regions = data.get("regions", {})
     if not isinstance(regions, dict):
         raise ValueError("图片区域无效")
@@ -432,34 +695,78 @@ def review(data, provider=None, session_store=None, on_step=None):
     eda_meta = data.get("eda_meta", {})
     if not isinstance(eda_meta, dict):
         raise ValueError("EDA 图页身份映射无效")
+    new_csv_specs = _validate_csv_specs(data.get("csv_specs"))
+    req_source = data.get("source")
+    if req_source not in (None, "", "measured", "synthetic"):
+        raise ValueError("source 仅支持 measured 或 synthetic")
 
     store_ = session_store or SessionStore()
     session = store_.get_or_create(data.get("session_id"),
-                                   {"source": "web", "mode": data.get("mode")})
+                                   {"source": req_source or "web", "mode": data.get("mode")})
+    if req_source == "synthetic" or session.state.get("source") == "synthetic":
+        session.state["source"] = "synthetic"
+    else:
+        session.state.setdefault("source", "measured")
+
+    next_round_idx = len(session.rounds) + 1
+    existing_measurements = list(session.state.get("measurements") or [])
+    existing_ids = {m["id"] for m in existing_measurements if isinstance(m, dict) and m.get("id")}
+    validated_new_m = validate_measurements(raw_measurements, existing_ids=existing_ids,
+                                            round_index=next_round_idx)
+
+    # Mark excluded measurements inactive permanently so deleted readings never resurrect.
+    merged_measurements = []
+    for item in existing_measurements:
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        if copy_item.get("id") in excluded_mids:
+            copy_item["active"] = False
+        merged_measurements.append(copy_item)
+    merged_measurements.extend(validated_new_m)
+    active_measurements = [m for m in merged_measurements if m.get("active", True)]
+
     round_record = session.new_round(description)
+    round_record["measurements"] = validated_new_m
     for name, raw in files:
         session.attach(name, raw, round_record["round"])
 
-    # Persist plugin board identities across rounds so a page reload never
-    # strips project/board metadata from earlier synced EDA pages.
+    # Persist plugin board identities and CSV overrides across rounds so a page
+    # reload never strips project/board metadata or user-declared CSV units.
     persisted_meta = dict(session.state.get("eda_meta") or {})
     persisted_meta.update(eda_meta)
     session.state["eda_meta"] = persisted_meta
+    persisted_csv_specs = dict(session.state.get("csv_specs") or {})
+    for spec_key, spec_val in new_csv_specs.items():
+        if spec_val:
+            persisted_csv_specs[spec_key] = spec_val
+        else:
+            persisted_csv_specs.pop(spec_key, None)
+    excluded = set(data.get("excluded_shas") or ())
+    for ex_sha in excluded:
+        persisted_csv_specs.pop(ex_sha, None)
+    session.state["csv_specs"] = persisted_csv_specs
+    session.state["measurements"] = merged_measurements
 
     # A follow-up round must still see the project, photos and waveforms of the
-    # earlier rounds: merge them back in, deduplicated by content hash.
+    # earlier rounds: merge them back in, deduplicated by content hash, while
+    # respecting any hashes the user explicitly excluded in this round.
     merged = []
     seen = set()
     for name, raw in _session_history(session, round_record["round"]) + list(files):
         digest = hashlib.sha256(raw).hexdigest()
-        if digest in seen:
+        if digest in seen or digest in excluded:
             continue
         seen.add(digest)
         merged.append((name, raw))
     merged = UploadList(merged, skipped=getattr(files, "skipped", []))
 
+    check_cancelled()
     evidence, images, warnings, evidence_store, ir = prepare(
-        description, merged, data.get("pages", ""), regions, pdf_pages, persisted_meta)
+        description, merged, data.get("pages", ""), regions, pdf_pages, persisted_meta,
+        measurements=active_measurements, csv_specs=persisted_csv_specs)
+    if session.state.get("source") == "synthetic":
+        warnings.append("本会话使用模拟演示数据（source=synthetic），仅用于流程演示与软件复算，不代表真实板件实测。")
     for item in evidence_store.items.values():
         digest = item.get("sha256")
         if digest and session.has_blob(digest):
@@ -519,33 +826,40 @@ def review(data, provider=None, session_store=None, on_step=None):
 
     outcome = None
     engine = "offline"
+    check_cancelled()
     if not candidates:
         if reason and mode != "offline":
             warnings.append(f"未使用模型后端：{reason}")
         outcome = offline_report(toolbox, agent_description, ir=ir,
                                  evidence_cards=evidence_store.cards(),
-                                 on_step=on_step)
+                                 on_step=on_step, cancel_event=cancel_event)
     else:
         last_error = None
         for candidate in candidates:
+            check_cancelled()
             try:
                 outcome = retry_once(candidate, toolbox, agent_description, ir=ir,
                                      images=[i["data"] for i in images],
                                      on_step=on_step,
-                                     evidence_cards=evidence_store.cards())
+                                     evidence_cards=evidence_store.cards(),
+                                     cancel_event=cancel_event)
                 engine = "agent_loop"
                 break
+            except ReviewCancelled:
+                raise
             except (AgentError, ProviderError) as exc:
                 last_error = exc
                 if data.get("strict"):
                     raise
                 warnings.append(f"后端 {candidate.name} 未产出合规报告：{exc}")
         if outcome is None:
+            check_cancelled()
             warnings.append(f"全部可用模型后端均失败，已回退到确定性模式：{last_error}")
             outcome = offline_report(toolbox, agent_description, ir=ir,
                                      evidence_cards=evidence_store.cards(),
-                                     on_step=on_step)
+                                     on_step=on_step, cancel_event=cancel_event)
             engine = "offline"
+    check_cancelled()
     report = outcome["report"]
     report["model_trace"]["mode"] = engine
     # Cards are taken after the loop so evidence created by a tool (an ROI crop)
@@ -553,11 +867,19 @@ def review(data, provider=None, session_store=None, on_step=None):
     cards = evidence_store.cards()
     warnings = list(dict.fromkeys(w for w in warnings + outcome["warnings"] if w))
     md_text = report_markdown(report, cards, warnings)
+    consistency_summary = None
+    if ir is not None:
+        try:
+            consistency_summary = toolbox.check_design_consistency()
+        except Exception:  # noqa: BLE001 - best-effort UI summary
+            consistency_summary = None
     round_record["report"] = report
     round_record["trace"] = outcome["trace"]
     round_record["warnings"] = warnings
     round_record["evidence"] = cards
     round_record["markdown"] = md_text
+    round_record["consistency"] = consistency_summary
+    check_cancelled()
     session.save()
     roi_images = [{"id": item["id"], "name": item["name"],
                    "data": base64.b64encode(item["raw"]).decode("ascii")}
@@ -568,7 +890,11 @@ def review(data, provider=None, session_store=None, on_step=None):
         "report": report, "evidence": cards, "warnings": warnings,
         "trace": outcome["trace"], "roi_images": roi_images,
         "overview": ir.overview() if ir is not None else None,
+        "consistency": consistency_summary,
         "markdown": md_text,
+        "measurements": active_measurements,
+        "csv_specs": persisted_csv_specs,
+        "source": session.state.get("source", "measured"),
     }
 
 

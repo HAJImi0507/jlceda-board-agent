@@ -1,0 +1,2841 @@
+{
+  "version": "2.0.0",
+  "description": "面向首板调试与软硬物理联合诊断的全领域结构化 PCB/PCBA 故障知识库（68 条），覆盖原理图/PCB SI-PI/PCBA 工艺(IPC-A-610/7095)/制板可靠性/器件物理疑难杂症/射频物联网/电源浪涌与 BMS/模拟 ADC/EMC 干扰/连接器与机械/软硬协议及测试测量伪故障。",
+  "references": [
+    "IPC-A-610 (Acceptability of Electronic Assemblies)",
+    "IPC-7095 / IPC-7093 (BGA / BTC Assembly & Failure Analysis)",
+    "J-STD-001 (Requirements for Soldered Electrical and Electronic Assemblies)",
+    "JLCPCB / 嘉立创 DFM 制板与贴片工艺规范",
+    "Open-source PCB Bring-up Checklists & Electronic DFMEA Practices"
+  ],
+  "faults": [
+    {
+      "id": "SCH_NET_TYPO_SPLIT",
+      "name": "近似网名拼写差异导致隐蔽断连",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "3V3",
+        "3.3V",
+        "网标",
+        "拼写",
+        "未连接",
+        "表面完好",
+        "无响应",
+        "没供电",
+        "断连"
+      ],
+      "related_components": [
+        "MCU",
+        "LDO",
+        "DCDC",
+        "IC"
+      ],
+      "mechanism": "不同原理图页或模块间使用了近似但不完全一致的网络名（如 3V3 与 3.3V、NRST 与 RESET、TX 与 TXD），导致网表拆分为两个孤立网络。",
+      "eda_clues": [
+        "check_design_consistency 报 similar_nets 或 single_pin_nets"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电用万用表通断档测量两疑似同义网络的代表焊盘是否导通。",
+          "expected_if_true": "两网络实测开路且原理图本应同网，强支持网标拼写差异造成断连。",
+          "expected_if_false": "两网络实际导通，说明板内已通过其他路径连接，转向排查其他节点。"
+        }
+      ],
+      "repair": "确认设计意图后，在首板上飞线短接两网络复测功能。",
+      "revision": "统一全工程电源与总线网名规范，在原理图 ERC 中开启单引脚网络报错。",
+      "false_positive_guard": "先确认两网并非有意隔离的独立域（如模拟地/数字地、开关前/后供电）。",
+      "lab_escalation": null,
+      "verify": "飞线或改版统一网名后，断电复测原两网络呈低阻导通且上电对应功能稳定恢复。"
+    },
+    {
+      "id": "SCH_PIN_FOOTPRINT_MISMATCH",
+      "name": "原理图符号引脚与 PCB 封装焊盘映射错位",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "封装错",
+        "引脚反",
+        "三极管",
+        "MOS管",
+        "MOSFET",
+        "排针镜像",
+        "接插件反",
+        "发烫",
+        "不工作",
+        "SOT-23"
+      ],
+      "related_components": [
+        "Q",
+        "MOSFET",
+        "LDO",
+        "J",
+        "H",
+        "CONNECTOR",
+        "U"
+      ],
+      "mechanism": "原理图符号的引脚编号与 PCB 封装焊盘号不对应（常见于 SOT-23 三极管/MOS 管 G/D/S 或 B/C/E 顺序混乱、LDO 引脚序不同、双排针/FPC 顶底层镜像翻面）。",
+      "eda_clues": [
+        "核对器件数据手册 Pinout 与 query_components 返回的引脚/封装信息"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "对照器件原厂 Datasheet 引脚定义，断电核查实板上 1/2/3 脚对应网络与封装丝印方向。",
+          "expected_if_true": "实板焊盘网络与 Datasheet 引脚功能错位，强支持符号-封装映射错误。",
+          "expected_if_false": "引脚顺序与手册完全一致，暂不支持封装错位。"
+        }
+      ],
+      "repair": "小封装可飞线或将 SOT-23 翻面/旋转跳接验证；大封装需改版。",
+      "revision": "建库时严格按原厂手册校验引脚号与 3D 封装预览，贴片前做引脚核对清单。",
+      "false_positive_guard": "注意部分国产替代料（如不同厂商的 LDO 或 MOS）虽同为 SOT-23，引脚序可能不同。",
+      "lab_escalation": null,
+      "verify": "修正引脚映射重焊后，核对各脚直流电平与功能波形均符合器件手册，无异常温升。"
+    },
+    {
+      "id": "SCH_UART_TX_TX_SWAP",
+      "name": "UART/SPI 通信线序未交叉（TX-TX/RX-RX 或 MOSI-MISO 反接）",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "串口无数据",
+        "收不到",
+        "TX",
+        "RX",
+        "接反",
+        "对发",
+        "SPI无响应",
+        "MOSI",
+        "MISO",
+        "UART"
+      ],
+      "related_components": [
+        "UART",
+        "MCU",
+        "CH340",
+        "CP2102",
+        "SPI"
+      ],
+      "mechanism": "板内两颗芯片的 TX 直接连到 TX、RX 连到 RX（或 SPI 主从 MOSI/MISO 交叉与否弄反），导致双方同时驱动输出甚至轻度总线竞争。",
+      "eda_clues": [
+        "用 trace_net_topology 核对 TX/RX 网络所连两颗 IC 的引脚方向"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在发送数据时用示波器分别测主控与桥接芯片侧的 TX/RX 波形，并核对两引脚驱动方向。",
+          "expected_if_true": "波形出现在对方的输出脚而非输入脚，且互换 TX/RX 后立即收发正常。",
+          "expected_if_false": "线序正确，转向排查波特率、共地或固件引脚复用。"
+        }
+      ],
+      "repair": "割断原走线或拆掉串联 0Ω 电阻后交叉飞线连接复测。",
+      "revision": "在 UART/SPI 线上预留 0Ω 串联电阻便于首板跳线，网名明确标注驱动源（如 MCU_TX_TO_USB_RX）。",
+      "false_positive_guard": "部分 USB 转串口模块（如 CH340/FT232）丝印标注的是“接对端引脚”还是“自身引脚”易混淆。",
+      "lab_escalation": null,
+      "verify": "交叉调整 TX/RX 或 MOSI/MISO 后，复测通信连续收发无乱码/丢包且波形幅值正常。"
+    },
+    {
+      "id": "SCH_I2C_MISSING_PULLUP",
+      "name": "I²C 开漏总线缺上拉电阻或上拉阻值失配",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "I2C",
+        "IIC",
+        "SDA",
+        "SCL",
+        "读不到传感器",
+        "无ACK",
+        "NACK",
+        "上拉",
+        "上升沿缓",
+        "常低"
+      ],
+      "related_components": [
+        "I2C",
+        "SENSOR",
+        "EEPROM",
+        "OLED",
+        "MCU"
+      ],
+      "mechanism": "I²C 为开漏（Open-Drain）总线，缺少外部上拉电阻时高电平无法建立；或上拉阻值过大（如仅靠 MCU 内部 40kΩ 弱上拉）叠加总线电容导致上升沿过缓，400kHz 下采样失败。",
+      "eda_clues": [
+        "check_design_consistency 报 i2c_missing_pullup"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用示波器观察空闲态与通信态的 SCL/SDA 电平及上升时间（按 I²C 规范测量 30%–70% VDD 区间）。",
+          "expected_if_true": "总线一直偏低或上升沿过缓（Standard-mode >1000ns、Fast-mode >300ns），补焊适当阻值上拉电阻后波形变方且通信恢复，高度指向缺上拉或阻值过大。",
+          "expected_if_false": "波形方正且上升时间与低电平 VOL 均达标，转向排查器件地址、时序或从机锁死。"
+        }
+      ],
+      "repair": "结合总线等效电容与器件灌电流规格，在 SDA/SCL 至对应 IO 电源轨间就近补焊 2.2kΩ~4.7kΩ 上拉电阻（并验证 VOL 满足规范）。",
+      "revision": "在原理图 I²C 总线上明确放置独立上拉电阻并标明电源域。",
+      "false_positive_guard": "确认外接模块板是否已自带上拉；过多模块并联上拉会导致总阻值过小、低电平拉不下去。",
+      "lab_escalation": null,
+      "verify": "补焊上拉电阻后，示波器复测 SCL/SDA 30%–70% 上升时间符合速率规范，且连续读写从机 100% 收到 ACK。"
+    },
+    {
+      "id": "SCH_USBC_CC_MISSING",
+      "name": "USB-C 缺少 CC1/CC2 各自独立 5.1kΩ 下拉电阻",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "Type-C",
+        "USB-C",
+        "C口",
+        "C转C",
+        "C-to-C",
+        "A转C能用",
+        "没电",
+        "无5V",
+        "VBUS为0",
+        "CC1",
+        "CC2",
+        "5.1k"
+      ],
+      "related_components": [
+        "USB",
+        "TYPEC",
+        "CONNECTOR",
+        "VBUS"
+      ],
+      "mechanism": "作为受电端（Sink/UFP）的 USB-C 接口必须在 CC1 和 CC2 分别接一颗独立 5.1kΩ 下拉电阻到地；若悬空则 C-to-C 充电头不输出 VBUS，若两脚短接共用一颗 5.1kΩ 电阻则遇到带 eMarker 的高速线无法供电。",
+      "eda_clues": [
+        "用 query_components 查 Type-C 接插件的 CC1/CC2 网络是否各接独立 5.1kΩ 到 GND"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "先拔线彻底断电，用万用表分别测 CC1 对地、CC2 对地以及 CC1 与 CC2 彼此之间的阻值；再分别用 A-to-C 线和普通/eMarker C-to-C 线插入核对 VBUS。",
+          "expected_if_true": "A-to-C 有 5V 而 C-to-C 无 VBUS，且断电测得 CC1/CC2 对地开路，或 CC1-CC2 间接近 0Ω（短接共用单颗电阻；独立两颗应约 10.2kΩ）。",
+          "expected_if_false": "CC1、CC2 各自对地约 5.1kΩ 且彼此间约 10.2kΩ、两种线缆 VBUS 均正常，转向排查下游保护/电源。"
+        }
+      ],
+      "repair": "若两脚短接须先割断 CC1/CC2 间的连线，再在 CC1、CC2 焊盘分别补焊一颗独立 5.1kΩ（1%）下拉电阻到 GND。",
+      "revision": "原理图严格为 CC1、CC2 配置两颗独立 5.1kΩ 下拉电阻，禁止合并共用。",
+      "false_positive_guard": "若板子是 PD 受电芯片控制，CC 引脚应直接接 PD 芯片而非死接 5.1kΩ。",
+      "lab_escalation": null,
+      "verify": "补焊两颗独立 5.1kΩ 后，断电复测 CC1/CC2 对地各约 5.1kΩ、彼此间约 10.2kΩ，实插普通及 eMarker C-to-C 线均稳定输出 5V。"
+    },
+    {
+      "id": "SCH_CONTROL_STRAP_FLOAT",
+      "name": "EN / NRST / BOOT / Strapping 启动脚悬空或被外设拉偏",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "EN",
+        "NRST",
+        "RESET",
+        "BOOT0",
+        "BOOT",
+        "GPIO12",
+        "GPIO0",
+        "Strapping",
+        "进不去程序",
+        "反复进入下载",
+        "不启动",
+        "无输出"
+      ],
+      "related_components": [
+        "MCU",
+        "ESP32",
+        "STM32",
+        "LDO",
+        "DCDC"
+      ],
+      "mechanism": "使能、复位或启动模式脚（如 STM32 BOOT0、ESP32 GPIO0/GPIO2/GPIO12/GPIO15、电源芯片 EN）悬空或挂接了 LED/上拉传感器，导致上电采样瞬间电平不确定或误入 Bootloader/错误 Flash 电压模式。",
+      "eda_clues": [
+        "check_design_consistency 报 control_pin_floating 或 critical_dnp"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "上电瞬间及稳态下测量 EN、NRST、BOOT/Strapping 引脚对地电平，并与芯片手册启动真值表比对。",
+          "expected_if_true": "控制脚处于悬空中间电平或与正常启动所需电平相反，强制偏置后芯片恢复启动。",
+          "expected_if_false": "所有控制与启动脚电平均满足手册启动条件，转向查时钟与供电纹波。"
+        }
+      ],
+      "repair": "补焊确定阻值的上下拉电阻，或暂时断开挂在 Strapping 脚上的外设负载复测。",
+      "revision": "为 EN/NRST/BOOT 提供明确且抗干扰的外部偏置，避免将高优先级外设直接复用在 Strapping 引脚。",
+      "false_positive_guard": "部分电源芯片 EN 脚内部带微安级上拉电流，需查手册确认是否允许悬空。",
+      "lab_escalation": null,
+      "verify": "补齐偏置电阻或隔离外设干扰后，复测冷启动与热重启连续 10 次均可靠进入预期工作模式。"
+    },
+    {
+      "id": "SCH_DCDC_FB_BOOT_ERR",
+      "name": "DC-DC 反馈分压错配、自举电容缺失或功率拓扑错误",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "DCDC",
+        "Buck",
+        "Boost",
+        "输出电压不对",
+        "电压偏高",
+        "电压偏低",
+        "FB",
+        "反馈",
+        "自举",
+        "BOOT",
+        "BST",
+        "SW无波形"
+      ],
+      "related_components": [
+        "DCDC",
+        "U",
+        "L",
+        "R",
+        "C"
+      ],
+      "mechanism": "FB 反馈电阻比值算错或错贴、高边 NMOS 驱动所需的 BOOT/BST 自举电容漏焊/接错网、或异步 Buck 续流肖特基二极管选型/方向错误，导致输出电压偏离标称或无法正常开关。",
+      "eda_clues": [
+        "用 query_components 和 trace_net_topology 查 FB 分压电阻阻值与 BOOT-SW 之间电容"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "轻载上电测 VOUT、FB 脚电压及 SW 节点开关波形，核对 FB 电压是否等于手册 Vref 且计算分压比。",
+          "expected_if_true": "FB 等于手册基准电压但 VOUT 错误（分压比错），或 SW 无方波且 BOOT 压差异常。",
+          "expected_if_false": "FB 与 SW 开关正常但输出仍拉低，转查后级短路或电感饱和。"
+        }
+      ],
+      "repair": "按手册公式更换 FB 反馈电阻，或补焊正确容值（通常 100nF）的自举电容。",
+      "revision": "在原理图旁注明 VOUT 计算公式与基准电压 Vref，FB 走线远离 SW/电感干扰源。",
+      "false_positive_guard": "FB 节点为高阻抗节点，示波器探头直接点测可能改变分压或引入噪声导致误判。",
+      "lab_escalation": null,
+      "verify": "调整 FB 分压电阻或自举电容后，空载与满载复测输出电压误差在设计容差内、SW 波形规整稳定。"
+    },
+    {
+      "id": "SCH_LEVEL_DOMAIN_MISMATCH",
+      "name": "跨电压域逻辑电平不匹配（阈值不足或非 5V 容忍灌流）",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "电平不匹配",
+        "1.8V",
+        "3.3V",
+        "5V",
+        "高电平识别不到",
+        "通信丢包",
+        "IO发热",
+        "电平转换"
+      ],
+      "related_components": [
+        "MCU",
+        "LEVEL_SHIFTER",
+        "SENSOR",
+        "IC"
+      ],
+      "mechanism": "低电压域输出高电平达不到高电压域的 VIH 阈值（如 1.8V 驱动 3.3V/5V 器件），或高电压域输出直接接入不具备耐压容忍的 IO 引脚导致钳位大电流甚至损坏。",
+      "eda_clues": [
+        "核对通信总线两端器件所在供电网络是否属于不同电压轨且缺少电平转换器"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用示波器测量通信线高/低电平实测值，并对照接收端芯片手册的 VIH/VIL 与最大耐压规格。",
+          "expected_if_true": "实测高电平低于接收端 VIH，或高电平被钳位在接收端 VDD+0.3V 且伴随发热。",
+          "expected_if_false": "电平完全落在接收端规范内，转向排查协议时序。"
+        }
+      ],
+      "repair": "串接分压/限流电阻或外接双向电平转换模块（如 TXS0108E/MOS 管转换）验证。",
+      "revision": "在跨电压域接口间设计专用电平转换芯片，双向开漏总线优先选 MOS 型或专用 I²C 转换器。",
+      "false_positive_guard": "确认目标芯片 IO 是否原生支持 5V Tolerant（如 STM32 标注 FT 的引脚）。",
+      "lab_escalation": null,
+      "verify": "加装电平转换或匹配电阻后，示波器复测高/低电平完全满足接收端 VIH/VIL 且无钳位发热，长时间通信零误码。"
+    },
+    {
+      "id": "SCH_OPAMP_POLARITY_OR_RAIL",
+      "name": "模拟运放正负输入接反、非轨到轨饱和或缺少直流偏置",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "运放",
+        "放大器",
+        "饱和",
+        "卡在电源轨",
+        "ADC满量程",
+        "输出为0",
+        "偏置",
+        "轨到轨",
+        "采样不准"
+      ],
+      "related_components": [
+        "OPAMP",
+        "U",
+        "ADC"
+      ],
+      "mechanism": "负反馈错接到同相输入端形成正反馈锁死在电源轨；或单电源供电却使用了非 Rail-to-Rail 运放（如 LM358 输出最高仅 VCC-1.5V）；或交流耦合输入端缺直流偏置通路导致输入偏置电流将节点充到轨。",
+      "eda_clues": [
+        "查运放符号反馈网络连接到 IN- 还是 IN+，以及供电电压范围与型号特性"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "静态下测量运放 IN+、IN- 与 OUT 电压，判断是否满足虚短（IN+≈IN-）且未触及输出摆幅上限。",
+          "expected_if_true": "IN+ 与 IN- 压差很大且 OUT 死卡在电源轨/地附近，或输出被限幅在 VCC-1.5V。",
+          "expected_if_false": "直流工作点正常，转向排查带宽、压摆率或高频振荡。"
+        }
+      ],
+      "repair": "核实输入脚位或替换为轨到轨运放，为交流耦合节点补齐直流偏置电阻。",
+      "revision": "单电源低电压系统优先选用 Rail-to-Rail I/O 运放并仿真直流工作点。",
+      "false_positive_guard": "确认输入信号是否已超出运放共模输入电压范围（可能引发相位反转 Phase Reversal）。",
+      "lab_escalation": null,
+      "verify": "修正反馈或更换轨到轨运放后，复测静态偏置与线性增益曲线在目标输入范围内无饱和削顶。"
+    },
+    {
+      "id": "PCB_UNROUTED_OR_ISLAND",
+      "name": "PCB 漏布线（未连飞线）或铺铜孤岛导致开路",
+      "domain": "pcb_layout",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "未布通",
+        "漏布线",
+        "飞线",
+        "孤岛",
+        "开路",
+        "不通",
+        "不工作",
+        "地没连上"
+      ],
+      "related_components": [
+        "PCB",
+        "NET"
+      ],
+      "mechanism": "投板前未清理 DRC 未布通飞线，或地/电源铺铜被密集走线割成孤立铜皮，导致逻辑上同网的焊盘在物理板上实际断开。",
+      "eda_clues": [
+        "check_design_consistency 报 unrouted_nets 或 possible_open_nets"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电用万用表通断档实测疑似未布通网络两端的焊盘通断。",
+          "expected_if_true": "两焊盘测得高阻开路，强支持存在漏布线或铺铜孤岛。",
+          "expected_if_false": "两焊盘低阻导通，说明内层或铺铜已连通。"
+        }
+      ],
+      "repair": "在首板两焊盘间飞线补连后复测。",
+      "revision": "打样前确保 DRC Unrouted Nets = 0，开启移除死铜并补齐缝合地过孔。",
+      "false_positive_guard": "若依赖插件排针或外部线束短接，需区分是有意设计还是漏布线。",
+      "lab_escalation": null,
+      "verify": "飞线补连或改版补通后，断电复测网络全端低阻连通，上电相关模块功能正常。"
+    },
+    {
+      "id": "PCB_DECOUPLING_FAR_MISSING",
+      "name": "去耦电容缺失、过远或回流路径过长",
+      "domain": "pcb_layout",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "纹波",
+        "去耦",
+        "不稳定",
+        "偶发重启",
+        "带载掉电",
+        "噪声大",
+        "烂板",
+        "高频尖峰"
+      ],
+      "related_components": [
+        "C",
+        "U",
+        "MCU",
+        "DCDC"
+      ],
+      "mechanism": "芯片供电脚缺少就近的高频去耦电容（如 100nF）或电容距引脚/地孔过远，寄生电感增大，芯片瞬态拉电流时引脚电压跌落并产生高频开关尖峰。",
+      "eda_clues": [
+        "check_design_consistency 报 decoupling_missing 或 decoupling_far"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用短接地弹簧探头在芯片供电脚与最近地脚间测带载纹波，再临时就近并焊一颗 100nF MLCC 对比前后峰峰值。",
+          "expected_if_true": "补焊就近去耦电容后高频尖峰或纹波显著下降，系统重启消失。",
+          "expected_if_false": "纹波无明显改善，转向排查电容偏压衰减、环路补偿或大回路布局。"
+        }
+      ],
+      "repair": "在 IC 电源与地引脚间就近飞焊 100nF（0402/0603）陶瓷电容验证。",
+      "revision": "下版将去耦电容同层紧贴 IC 电源脚摆放，电源先经电容再进引脚，地端就近双过孔下地平面。",
+      "false_positive_guard": "必须保证前后对照的探头接地方式、带宽与负载条件完全一致。",
+      "lab_escalation": null,
+      "verify": "就近补焊去耦电容后，在同探头与同负载条件下复测芯片电源脚峰峰值纹波显著收敛且带载稳定无重启。"
+    },
+    {
+      "id": "PCB_NARROW_POWER_IR_DROP",
+      "name": "主电源/地走线过细或过孔载流不足导致 IR 压降与发热",
+      "domain": "pcb_layout",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "走线过细",
+        "压降",
+        "带载掉电",
+        "带载重启",
+        "走线发烫",
+        "远端电压低",
+        "大电流"
+      ],
+      "related_components": [
+        "POWER",
+        "DCDC",
+        "LDO",
+        "MOTOR",
+        "LED"
+      ],
+      "mechanism": "大电流供电或回流路径采用过细走线（如 6~10mil）或单个小过孔换层，直流阻抗过高引起显著 IR 压降（空载正常、带载电压塌陷）及走线温升。",
+      "eda_clues": [
+        "check_design_consistency 报 narrow_power_traces 或 trace_net_topology 显示单过孔换层"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "满载下同时测量电源输出端与远端负载芯片引脚处的电压差，并用温枪/热成像检查主干走线温升。",
+          "expected_if_true": "电源端电压正常但负载端明显偏低（压差 >100mV）或窄走线/过孔发热，并联粗导线后恢复。",
+          "expected_if_false": "电源端与负载端电压同步跌落，说明瓶颈在电源芯片带载能力或输入电源限流。"
+        }
+      ],
+      "repair": "刮开阻焊加锡增厚走线或并联较粗硅胶线验证。",
+      "revision": "按 IPC-2152 载流表加宽电源走线或改用电源铺铜，换层使用多过孔阵列。",
+      "false_positive_guard": "若细线段仅用于电压采样或轻载使能支路，则不属于载流瓶颈。",
+      "lab_escalation": null,
+      "verify": "加粗供电路径或改版铺铜后，满载复测电源端到负载端压差显著减小（满足设计裕量）且走线温升正常。"
+    },
+    {
+      "id": "PCB_SPLIT_GROUND_RETURN",
+      "name": "大电流开关回路/高速信号跨地分割与共阻抗地弹耦合",
+      "domain": "pcb_layout",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "地弹",
+        "共地干扰",
+        "ADC跳动",
+        "跨分割",
+        "纹波串扰",
+        "电机一转就死机",
+        "继电器复位",
+        "参考地缺失"
+      ],
+      "related_components": [
+        "GND",
+        "AGND",
+        "PGND",
+        "ADC",
+        "DCDC",
+        "MOTOR"
+      ],
+      "mechanism": "高速信号或功率开关回路跨越地平面缝隙（无连续回流路径），或大电流功率地（PGND）流经敏感模拟/MCU 地路径，在共用地阻抗上产生地弹噪声导致采样漂移或 MCU 复位。",
+      "eda_clues": [
+        "trace_net_topology 报 has_ground_reference=false 或换层过孔最近地孔过远"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在确认系统为低压单点共地的前提下，将示波器探头地夹在电源地、探针点在 MCU/ADC 参考地（地对地测量，严禁跨非隔离高压/浮地直接共地夹测），在开启大功率负载时观察两地间瞬态压差。",
+          "expected_if_true": "负载切换瞬间两地间出现显著尖峰或抬升，强支持存在地弹或回流路径阻抗过高问题。",
+          "expected_if_false": "两地间压差极小，转向排查空间辐射耦合或电源轨跌落。"
+        }
+      ],
+      "repair": "用短粗铜带/跳线在关键回流点就近桥接补强地路径，或断开大功率地走星型单点汇流验证。",
+      "revision": "保持完整主参考地平面，功率回路最小化，AGND/PGND 在单点（如电源地焊盘）合理汇接。",
+      "false_positive_guard": "盲目把地平面切得支离破碎往往比完整共地更糟，需核查实际电流回路。",
+      "lab_escalation": null,
+      "verify": "补强回流地路径后，在大功率负载切换瞬间复测两地瞬态压差收敛，ADC 采样与 MCU 运行稳定无复位。"
+    },
+    {
+      "id": "PCB_XTAL_ROUTING_BOTTOM_SHORT",
+      "name": "晶振底部走线/金属壳短路或晶振布局寄生电容过大",
+      "domain": "pcb_layout",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "晶振",
+        "不起振",
+        "停振",
+        "时钟异常",
+        "金属壳",
+        "外壳短路",
+        "RTC不走",
+        "频率偏"
+      ],
+      "related_components": [
+        "Y",
+        "X",
+        "XTAL",
+        "OSC",
+        "MCU"
+      ],
+      "mechanism": "金属外壳无源晶振底部同层走线被压破阻焊层造成短路，或晶振远离 MCU、走线过长且内层未挖空/包地不当引入过大杂散电容导致无法起振或频偏。",
+      "eda_clues": [
+        "用 trace_net_topology 查晶振网络线长与同层邻近网络"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电测晶振金属外壳与晶振两脚及底部过线间的阻值；上电用 10X 探头测晶振输出脚（OSC_OUT）波形。",
+          "expected_if_true": "外壳与下方信号线低阻导通，或垫起晶振绝缘后立即正常起振。",
+          "expected_if_false": "无外壳短路，进一步排查负载电容匹配与负性阻抗裕量。"
+        }
+      ],
+      "repair": "在晶振底部加贴高温绝缘胶带（Kapton）垫高重焊验证。",
+      "revision": "晶振紧贴芯片摆放，投影区同层严禁走线，周围做完整包地并良好接地外壳。",
+      "false_positive_guard": "测晶振必须用 10X 低电容探头（<15pF）点测 OSC_OUT，避免 1X 探头把晶振拉停。",
+      "lab_escalation": null,
+      "verify": "绝缘垫高或改版禁布后，10X 探头测 OSC_OUT 或 MCO 时钟稳定起振且外壳对周边走线完全绝缘。"
+    },
+    {
+      "id": "PCB_THERMAL_PAD_INSUFFICIENT",
+      "name": "功率器件散热焊盘过孔不足或阻焊盖死导致热保护循环重启",
+      "domain": "pcb_layout",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "开机正常几分钟重启",
+        "热保护",
+        "过温",
+        "发烫重启",
+        "LDO烫",
+        "QFN散热",
+        "间歇掉电"
+      ],
+      "related_components": [
+        "LDO",
+        "DCDC",
+        "QFN",
+        "MOSFET",
+        "LED_DRIVER"
+      ],
+      "mechanism": "LDO、DC-DC 或功率驱动芯片底部 Exposed Pad 缺少散热过孔阵列、铜皮面积过小，或背面散热焊盘被绿油盖死未贴合散热片，结温在运行数分钟后触及热关断阈值（TSD），冷却后自动恢复形成周期重启。",
+      "eda_clues": [
+        "核对高功耗 IC 封装散热焊盘铺铜面积、散热过孔数量及实算功耗：LDO 按 P≈(Vin-Vout)*I，DC-DC 按 Ploss≈Pout*(1/η - 1)"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "运行至故障出现时用红外热成像/热电偶测芯片封装表面壳温（注意结温通常高于壳温，热关断由结温 TSD 触发），并用风扇/冷喷降温观察是否恢复稳定。",
+          "expected_if_true": "芯片壳温显著升高（常达 85~110℃ 以上）时输出关断，强制风冷后可持续稳定工作，高度指向过温热保护。",
+          "expected_if_false": "芯片温升很低（<50℃）仍周期重启，转查限流打嗝、看门狗或虚焊。"
+        }
+      ],
+      "repair": "临时加贴导热硅脂与铝散热片或降低输入压差/负载电流验证。",
+      "revision": "增加散热铺铜与热过孔阵列，高输入压差场景将 LDO 更换为高效率 Buck DC-DC。",
+      "false_positive_guard": "注意先排除下游轻度短路导致的异常大电流发热，再归因于散热不足。",
+      "lab_escalation": null,
+      "verify": "强化散热路径或更换高效率电源后，满载持续烤机 30 分钟以上壳温稳定在安全范围内且无热关断重启。"
+    },
+    {
+      "id": "PCB_DIFF_PAIR_SKEW_STUB",
+      "name": "高速差分对未等长、阻抗突变、缺伴随地孔或过孔残桩反射",
+      "domain": "pcb_layout",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "USB识别不了",
+        "未知USB设备",
+        "高速丢包",
+        "误码率高",
+        "以太网不稳定",
+        "MIPI花屏",
+        "DDR",
+        "差分",
+        "阻抗"
+      ],
+      "related_components": [
+        "USB",
+        "ETH",
+        "PHY",
+        "DDR",
+        "MIPI",
+        "HDMI"
+      ],
+      "mechanism": "USB/以太网/MIPI/高速串行差分对未按目标差分阻抗（如 90Ω/100Ω）控线、P/N 长度差过大导致共模转差模、换层缺少伴随地过孔，或未拆除长分支测试点产生信号反射。",
+      "eda_clues": [
+        "用 trace_net_topology 对比差分 P/N 两网线长、换层次数与最近地孔距离"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "降速测试（如 USB 强切 Full-Speed、以太网降 10M/100M 或降低时钟频率），并用高带宽示波器观察信号边沿与振铃。",
+          "expected_if_true": "降速后通信立即稳定、零误码，高速下出现严重振铃或眼图闭合。",
+          "expected_if_false": "降速后依旧完全不通，转查端接电阻、接线反接或供电时钟。"
+        }
+      ],
+      "repair": "高速信号无法通过长飞线修复，仅可尝试拆除多余 ESD/测试分支电容做验证。",
+      "revision": "按板厂叠层阻抗表控线、严控 P/N 等长与同层完整参考地、换层紧邻打伴随地过孔。",
+      "false_positive_guard": "USB 2.0 Full-Speed（12Mbps）对等长容忍度较高，常见“未知设备”需先排除 1.5kΩ 上拉、48MHz 时钟精度与 D+/D- 反接。",
+      "lab_escalation": "GHz 级高速信号眼图与反射定位需高带宽示波器/TDR/VNA 验证。",
+      "verify": "改版控阻抗等长后，复测全速/高速通信稳定枚举且长时压测误码率达标。"
+    },
+    {
+      "id": "ASM_SOLDER_BRIDGE_SHORT",
+      "name": "细间距引脚连锡桥连短路（IPC-A-610 Bridging）",
+      "domain": "assembly",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "连锡",
+        "桥连",
+        "短路",
+        "发烫",
+        "烧毁",
+        "限流",
+        "0Ω",
+        "拉死",
+        "引脚粘连",
+        "QFP",
+        "QFN"
+      ],
+      "related_components": [
+        "U",
+        "QFP",
+        "QFN",
+        "CONNECTOR",
+        "USB"
+      ],
+      "mechanism": "钢网锡膏过多、细间距绿油桥缺失、贴片偏移或手工拖焊不当导致相邻焊盘/引脚间形成焊锡桥，造成电源对地短路或相邻信号互相拉扯。",
+      "eda_clues": [
+        "结合高倍板照调用 inspect_image_roi 核查细间距芯片与 Type-C 引脚区域"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "【断电优先】万用表测疑似电源轨对地及相邻引脚间阻值，并用显微镜/放大镜核查细间距引脚与 Type-C 后排引脚。",
+          "expected_if_true": "测得低阻（<10Ω）且镜下可见锡桥，清理焊锡后阻值恢复正常。",
+          "expected_if_false": "引脚间无连锡，转查芯片底部隐藏桥连、MLCC 击穿或芯片本身损坏。"
+        }
+      ],
+      "repair": "涂助焊剂用刀头烙铁或吸锡带拖除多余焊锡，清洗后断电复测阻值确认不再短路再限流上电。",
+      "revision": "优化细间距引脚钢网开孔缩比，确保阻焊桥满足板厂最小工艺要求。",
+      "false_positive_guard": "注意原理图上本就短接的相邻引脚（如多脚并联供电/地）不要误判为连锡。",
+      "lab_escalation": "QFN/BGA 底部隐藏连锡需 X-Ray 透视确认。",
+      "verify": "清理锡桥并清洗后，断电复测原短路引脚/电源轨阻值恢复正常，限流上电电流与功能均达标。"
+    },
+    {
+      "id": "ASM_COLD_INSUFFICIENT_SOLDER",
+      "name": "虚焊 / 冷焊 / 少锡不润湿（IPC-A-610 Cold / Non-Wetting）",
+      "domain": "assembly",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "虚焊",
+        "冷焊",
+        "假焊",
+        "少锡",
+        "按一下就好",
+        "轻压正常",
+        "接触不良",
+        "时好时坏",
+        "晃动"
+      ],
+      "related_components": [
+        "U",
+        "R",
+        "C",
+        "CONNECTOR",
+        "XTAL"
+      ],
+      "mechanism": "回流峰值温度不足、焊盘氧化、大铺铜缺热焊盘吸热或焊接凝固期震动，导致焊料未与焊盘/引脚形成可靠金属间化合物（IMC），呈暗哑颗粒状或微缝接触。",
+      "eda_clues": [
+        "高倍板照调用 inspect_image_roi 检查焊点润湿角与光泽"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电用万用表二极管档/通断档直接点测芯片引脚本体（而非焊盘）到相邻连通器件的通断，或用绝缘棒轻压引脚观察故障是否变化。",
+          "expected_if_true": "点测焊盘通但点测引脚本体开路，或轻压后功能瞬时恢复，补焊后彻底稳定。",
+          "expected_if_false": "引脚本体可靠导通且加压无变化，暂不支持表层可见虚焊。"
+        }
+      ],
+      "repair": "加新鲜助焊剂用烙铁/热风枪重新润湿补焊，清洗后复测。",
+      "revision": "大铜皮焊盘增加热隔离花焊盘（Thermal Relief），规范 PCB 防氧化存储与回流炉温曲线。",
+      "false_positive_guard": "万用表表笔用力下压引脚时会把虚焊引脚临时压通，测量时须极轻触碰引脚顶部。",
+      "lab_escalation": null,
+      "verify": "重新润湿补焊后，轻触与热循环测试中该引脚导通稳定，功能不再随按压变化。"
+    },
+    {
+      "id": "ASM_TOMBSTONING_SKEW",
+      "name": "片式阻容立碑（Tombstoning）、偏移或漏件 / DNP 误贴",
+      "domain": "assembly",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "漏件",
+      "symptom_keywords": [
+        "立碑",
+        "墓碑",
+        "翘起",
+        "漏件",
+        "空贴",
+        "少件",
+        "偏移",
+        "DNP",
+        "没贴"
+      ],
+      "related_components": [
+        "R",
+        "C",
+        "L",
+        "FB"
+      ],
+      "mechanism": "0402/0603 阻容两端焊盘热容不对称（一端直连大铜皮、一端连细线）导致一端先融化拉起元件形成立碑；或 BOM 标错 DNP 导致关键串联/偏置器件空贴。",
+      "eda_clues": [
+        "check_design_consistency 报 critical_dnp，并结合板照 inspect_image_roi 核查空焊盘"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "对照 BOM 与装配图目检/放大检查故障支路全部阻容焊盘，核实是否空贴、立碑或单端悬空。",
+          "expected_if_true": "发现关键支路器件空贴或一端翘起，补焊后节点电平/功能立即恢复。",
+          "expected_if_false": "器件齐全且两端润湿良好，转向排查料值错误或前级供电。"
+        }
+      ],
+      "repair": "重新扶正焊接立碑器件，或按 BOM 补焊漏贴器件。",
+      "revision": "确保小封装阻容两端焊盘尺寸与铜皮热容对称，打样前复核 BOM/CPL 中 DNP 标记。",
+      "false_positive_guard": "确认空焊盘是否为设计刻意预留的调试配置位（NC/DNP）。",
+      "lab_escalation": null,
+      "verify": "扶正重焊或补贴漏件后，核对节点电平与支路功能恢复正常且焊点两端润湿对称。"
+    },
+    {
+      "id": "ASM_WRONG_PART_VALUE",
+      "name": "贴错料 / 混料（阻容值偏差或错贴 0Ω）",
+      "domain": "assembly",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "贴错料",
+        "错料",
+        "阻值不对",
+        "容值不对",
+        "电压偏",
+        "丝印不对",
+        "10k贴成10",
+        "混料"
+      ],
+      "related_components": [
+        "R",
+        "C",
+        "L",
+        "U"
+      ],
+      "mechanism": "手工焊接拿错料盘或 SMT 上错料/BOM 坐标映射错位，使分压电阻、滤波电容、上拉电阻或晶振负载电容实际参数与原理图不符（例如 103 贴成 100）。",
+      "eda_clues": [
+        "query_components 查原理图标称值并与板照丝印/实测比对"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电读取电阻丝印（0603 及以上），或拆下关键疑点阻容用 LCR 电桥/万用表离板实测阻值/容值。",
+          "expected_if_true": "实测阻容值与原理图标称值严重不符，更换正确料值后输出/功能恢复。",
+          "expected_if_false": "离板实测料值完全符合 BOM，暂不支持错料。"
+        }
+      ],
+      "repair": "更换符合原理图标称与精度要求的器件后复测。",
+      "revision": "导出 BOM/CPL 时做位号与 LCSC 编号二次交叉校验，首件贴片执行 LCR 首检。",
+      "false_positive_guard": "在板直接测阻值/容值会受并联支路影响（读数通常偏小或偏大），判定错料须拆下单测。",
+      "lab_escalation": null,
+      "verify": "更换正确料值后，复测关键节点电压/频率/增益参数落回设计标称范围。"
+    },
+    {
+      "id": "ASM_POLARITY_ORIENTATION_REV",
+      "name": "极性元件反接或芯片方向旋转错误",
+      "domain": "assembly",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "贴反",
+        "反接",
+        "极性反",
+        "方向错",
+        "冒烟",
+        "爆裂",
+        "钽电容炸",
+        "二极管反",
+        "芯片发烫",
+        "LED不亮",
+        "1脚错"
+      ],
+      "related_components": [
+        "D",
+        "LED",
+        "C",
+        "U",
+        "TVS"
+      ],
+      "mechanism": "二极管、TVS、电解/钽电容正负极反接，或 IC 1 脚标识与丝印/CPL 旋转角偏差 90°/180°，轻则功能失效（LED/防反接二极管不导通），重则电源直接短路烧毁芯片或钽电容炸裂。",
+      "eda_clues": [
+        "调用 inspect_image_roi 放大核查 IC 1 脚圆点/缺口、二极管阴极横杠与丝印标记"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电核对所有极性器件和 IC 1 脚圆点与 PCB 丝印/封装库方向，并用二极管档测电源轨正反向压降。",
+          "expected_if_true": "器件丝印方向反接或电源轨呈现约 0.3~0.7V 低正向导通压降（二极管/TVS 反接特征）。",
+          "expected_if_false": "全部极性器件与 IC 方向正确，转向排查内部击穿。"
+        }
+      ],
+      "repair": "拆下已受过流冲击的反接器件并更换全新器件（勿复用可能已暗伤的芯片/钽电容），复测阻值后再限流上电。",
+      "revision": "嘉立创 SMT 下单时务必在 3D/贴片预览页逐颗核对极性器件与 IC 旋转角度。",
+      "false_positive_guard": "注意钽电容色带端是正极（+），而普通二极管色带端是负极（-），极易看反。",
+      "lab_escalation": null,
+      "verify": "更换全新正确方向器件后，断电复测电源轨阻值与正向压降正常，限流上电功能完全恢复。"
+    },
+    {
+      "id": "ASM_BGA_HEAD_IN_PILLOW",
+      "name": "BGA 枕头效应（Head-in-Pillow, HiP）热致间歇开路",
+      "domain": "assembly",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "BGA",
+        "枕头效应",
+        "HiP",
+        "常温正常",
+        "受热死机",
+        "热风一吹就断",
+        "冷却恢复",
+        "高温失效",
+        "内存训练失败",
+        "偶发掉线"
+      ],
+      "related_components": [
+        "BGA",
+        "SOC",
+        "FPGA",
+        "DDR",
+        "EMMC",
+        "MCU"
+      ],
+      "mechanism": "回流过程中 BGA 封装体或 PCB 翘曲，使锡球与焊盘锡膏虽然各自融化但未发生冶金融合，仅靠氧化膜分隔机械搭接（形如头枕枕头）。常温下靠接触导通，工作升温热膨胀翘曲后瞬间开路，冷却又恢复。",
+      "eda_clues": [
+        "高密度 BGA 器件外围角部焊球最易发生"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用热风枪低温局部加热疑似 BGA（约 80~100℃）观察故障是否立刻复现，再用冷喷剂降温看是否瞬时恢复。",
+          "expected_if_true": "故障随局部温变高度可重复地出现与消失，且轻微加压也可改变状态，高度指向 BGA 枕头效应或内部微裂。",
+          "expected_if_false": "局部升降温对故障无影响，暂不支持热机械接触类缺陷。"
+        }
+      ],
+      "repair": "实验室验证可尝试涂优质助焊剂按标准 BGA 曲线回流重焊或植球返修。",
+      "revision": "优化 BGA 回流预热曲线降低翘曲、严格烘烤防潮、选用高活性助焊剂并加厚板材/对称铜分布。",
+      "false_positive_guard": "需与芯片热关断（TSD）及晶振温漂停振区分：HiP 常表现为特定引脚/数据位丢线而非电源整体关断。",
+      "lab_escalation": "标准 2D X-Ray 常因上下焊锡投影重叠而漏检 HiP，确诊需倾斜角 3D X-Ray、Micro-CT 或破坏性染色撬拔（Dye-and-Pry）/切片。",
+      "verify": "规范回流/植球返修后，在热风温循（常温↔高温）与轻压测试下连续运行稳定无掉线。"
+    },
+    {
+      "id": "ASM_ENIG_BLACK_PAD",
+      "name": "沉金黑盘（ENIG Black Pad）脆性界面断裂",
+      "domain": "assembly",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "黑盘",
+        "Black Pad",
+        "沉金",
+        "ENIG",
+        "一碰就掉",
+        "跌落失效",
+        "弯折断连",
+        "焊盘剥离",
+        "脆断",
+        "整颗脱落"
+      ],
+      "related_components": [
+        "BGA",
+        "QFN",
+        "CONNECTOR",
+        "PCB"
+      ],
+      "mechanism": "ENIG（化学镀镍浸金）制板时浸金槽液过活或时间过长，过度腐蚀底层镍面形成富磷脆性氧化层（失效分析镜下呈暗黑色）。出厂电测正常，但在装壳拧螺丝、跌落或热冲击下焊点沿 Ni-P 界面瞬间齐根脆裂。",
+      "eda_clues": [
+        "仅发生在 ENIG 沉金表面处理板，常见于 BGA 外排或受力较大的接插件焊盘"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在可控条件下轻微按压/微弯板件并用边界扫描/通断监测可疑焊点；若已有脱落件，显微镜下观察裸露焊盘是否呈发暗平滑的灰黑镍面而非韧性锡撕裂面。",
+          "expected_if_true": "断口平整发灰发黑且几乎无残锡粘附，高度疑似沉金黑盘批次缺陷。",
+          "expected_if_false": "断口为粗糙拉丝状焊锡断裂或铜皮连基材撕起，属普通机械过载。"
+        }
+      ],
+      "repair": "单板难以可靠补焊（镍面已劣化润湿极差），需隔离同批次裸板并联系板厂排查工艺。",
+      "revision": "要求板厂严格管控 ENIG 磷含量与金厚，或改用 OSP / ENEPIG / 喷锡工艺。",
+      "false_positive_guard": "单颗焊盘受力拉掉也可能是焊盘过小/缺泪滴，需看断面金属形态区分。",
+      "lab_escalation": "黑盘确诊需要失效分析实验室进行撬拔试验与切片 SEM/EDX（检测界面高磷富集与泥裂纹）。",
+      "verify": "更换合格批次 PCB 贴片后，经受规范装配与温循复测无焊盘脆裂或开路复现。"
+    },
+    {
+      "id": "ASM_QFN_THERMAL_PAD_FLOAT",
+      "name": "QFN/BTC 底部散热焊盘过锡浮起或气泡空洞过高",
+      "domain": "assembly",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "QFN",
+        "底部焊盘",
+        "浮起",
+        "虚焊",
+        "散热焊盘",
+        "气泡",
+        "空洞",
+        "按压正常",
+        "引脚悬空"
+      ],
+      "related_components": [
+        "QFN",
+        "LGA",
+        "DFN",
+        "DCDC",
+        "MCU"
+      ],
+      "mechanism": "QFN 中央大面积接地散热焊盘钢网 100% 开窗导致上锡过多，回流时液态焊锡表面张力把芯片整体顶起（“漂浮”），使四周细间距引脚与焊盘脱开虚焊；或气体无法排出造成大片空洞导致过热。",
+      "eda_clues": [
+        "核查 QFN 封装中央散热焊盘尺寸及是否缺少田字格/井字格钢网分窗"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "显微镜斜视 QFN 四周引脚侧面爬锡高度，并轻测各外露引脚端头对地二极体值是否出现开路。",
+          "expected_if_true": "芯片整体偏高、四周引脚有开路且压下或吸除底部多余焊锡重焊后恢复。",
+          "expected_if_false": "四周引脚爬锡饱满且二极体值全部正常，暂不支持底部浮起。"
+        }
+      ],
+      "repair": "热风枪吹下 QFN，吸锡带清平底部焊盘，少量均匀涂锡后重新对齐回流（依赖熔融态焊锡表面张力自对中，严禁在焊锡凝固瞬间施压导致冷焊裂纹）。",
+      "revision": "QFN 中央散热焊盘钢网必须做井字形/网格分窗（开孔率约 50%~65%）以控锡并释放助焊剂气体。",
+      "false_positive_guard": "QFN 底部散热焊盘若存在未塞孔的通孔（Via-in-Pad），反而会导致锡被吸走造成散热空洞。",
+      "lab_escalation": "内部空洞率定量评估（IPC-7093）需 2D/3D X-Ray 检测。",
+      "verify": "控锡重焊 QFN 后，显微镜复检四周爬锡均匀、各脚对地二极体值正常且满载温升达标。"
+    },
+    {
+      "id": "ASM_MLCC_FLEX_CRACK",
+      "name": "MLCC 陶瓷电容机械应力微裂纹（分板/螺丝受力致隐蔽短路）",
+      "domain": "assembly",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "电容击穿",
+        "电容短路",
+        "分板",
+        "V-Cut",
+        "螺丝孔",
+        "MLCC裂纹",
+        "烧电容",
+        "掰板",
+        "用一段时间短路"
+      ],
+      "related_components": [
+        "C",
+        "MLCC",
+        "POWER"
+      ],
+      "mechanism": "大封装（0805/1206）高压/大容值陶瓷电容布局靠近板边、V-Cut 槽、邮票孔或安装螺丝孔，或手工掰板/拧螺丝弯曲 PCB，导致陶瓷体内部产生 45° 斜向微裂纹。初期正常，受潮或通电后裂纹内电极拉弧演变为低阻短路甚至烧穿 PCB。",
+      "eda_clues": [
+        "核查电源滤波大容值 MLCC 距板边/V-Cut/安装孔位置及摆放方向（长轴垂直于折弯/分板边时拉应力最大、风险最高；长轴平行于折弯边更抗裂）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电测电源轨低阻后，用限流电源（≤100mA）配合酒精挥发法/热成像定位发热电容，拆下后单测其阻值。",
+          "expected_if_true": "位于板边或螺丝孔附近的 MLCC 发热且离板呈低阻短路，拆除后电源轨阻值立即恢复。",
+          "expected_if_false": "无 MLCC 呈低阻，继续分段排查芯片或二极管击穿。"
+        }
+      ],
+      "repair": "拆除击穿电容并更换新件，检查周边受同等应力的 MLCC 并避免掰板受力。",
+      "revision": "大尺寸 MLCC 远离板边/V-Cut/螺丝孔至少 3~5mm，长轴平行于折弯/分板边（避免垂直于折弯边），关键电源轨选用柔性端子（Soft Termination）电容或双电容串联防单点短路。",
+      "false_positive_guard": "微裂纹通常藏在焊锡覆盖的陶瓷端头下方，表面肉眼极难看到。",
+      "lab_escalation": "微裂纹形态确认需将电容拆下做金相切片显微观察。",
+      "verify": "拆除并更换受损电容后，断电复测电源轨对地阻值恢复高阻，限流上电无异常发热与电流漂移。"
+    },
+    {
+      "id": "ASM_FLUX_RESIDUE_LEAKAGE",
+      "name": "助焊剂/离子残留困于低间隙器件下方引起吸潮漏电",
+      "domain": "assembly",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "其他",
+      "symptom_keywords": [
+        "助焊剂",
+        "漏电",
+        "吸潮",
+        "潮湿异常",
+        "ADC漂移",
+        "高阻节点",
+        "低功耗偏大",
+        "RTC停振",
+        "洗板就好了",
+        "白色残留"
+      ],
+      "related_components": [
+        "QFN",
+        "XTAL",
+        "OPAMP",
+        "ADC",
+        "SENSOR"
+      ],
+      "mechanism": "免洗或水洗助焊剂残留被困在 QFN、晶振、高阻运放反馈电阻或反馈网络底部未能充分挥发/洗净；吸收空气湿气后活性离子形成数百 kΩ~几十 MΩ 的寄生漏电通路，导致微弱电流测量漂移、RTC 停振、低功耗静态电流超标或门极误偏置。",
+      "eda_clues": [
+        "重点关注 32.768kHz 晶振、MΩ 级分压/运放反馈、微安级休眠回路及手工补焊区"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "对可疑高阻区域/晶振周边用无水异丙醇（IPA）或专业洗板水彻底刷洗并烘干（60~80℃），对比清洗前后漏电流、ADC 漂移或晶振起振状态。",
+          "expected_if_true": "彻底清洗烘干后漏电/漂移/停振现象立刻消失，强支持助焊剂离子污染。",
+          "expected_if_false": "反复清洗烘干后现象不变，转向排查器件本身漏电或 PCB 内层问题。"
+        }
+      ],
+      "repair": "使用无水 IPA 刷洗低间隙缝隙并低温烘烤除湿；若采用超声波清洗，须先确认板上不含 MEMS 麦克风/陀螺仪、晶振或未密封器件（此类器件严禁超声清洗）。",
+      "revision": "高阻模拟与 RTC 区域选用高绝缘免洗锡膏并严控回流挥发时间，手工返修禁止使用酸性/劣质松香焊油，必要时加涂三防漆。",
+      "false_positive_guard": "不要用普通酒精直接擦洗未密封的 MEMS 传感器、蜂鸣器、按键或连接器。",
+      "lab_escalation": "量产洁净度量化需离子色谱（IC）或 ROSE 离子污染测试。",
+      "verify": "彻底清洗烘干后，在高湿/静置对照下复测静态漏电流、ADC 零点及 RTC 走时均保持稳定。"
+    },
+    {
+      "id": "FAB_SOLDER_MASK_DAM_BLEED",
+      "name": "阻焊桥断裂引起连锡或绿油浸渗焊盘致虚焊/测试点不通",
+      "domain": "fab_reliability",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "阻焊桥",
+        "绿油",
+        "爬焊盘",
+        "测试点不通",
+        "阻焊偏位",
+        "细间距连锡",
+        "开窗"
+      ],
+      "related_components": [
+        "PCB",
+        "QFP",
+        "QFN",
+        "TP"
+      ],
+      "mechanism": "细间距引脚间绿油桥宽度小于板厂极限（约 4mil）在制板时被取消形成连窗易桥连；或阻焊对位偏移导致绿油爬上焊盘/测试点表面，阻碍润湿或使表笔扎不导通。",
+      "eda_clues": [
+        "显微镜或高清 ROI 检查焊盘边缘是否覆盖绿油"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "显微镜检查可疑焊盘边缘及测试点表面有无绿油覆盖，轻刮测试点表层后复测通断。",
+          "expected_if_true": "焊盘可见绿油侵入或刮除绿油后即刻导通。",
+          "expected_if_false": "焊盘金属洁净完整，暂不支持阻焊浸渗。"
+        }
+      ],
+      "repair": "局部小心刮除多余绿油并补焊，细间距无桥焊盘需手工仔细拖锡清理。",
+      "revision": "遵循嘉立创等板厂阻焊桥最小间距规则（建议 ≥4mil），合理设置阻焊扩展值（2~3mil）。",
+      "false_positive_guard": "部分封装刻意使用阻焊定义焊盘（SMD），需结合封装库确认是否异常。",
+      "lab_escalation": null,
+      "verify": "清理侵盘绿油并补焊后，复测焊点润湿可靠、测试点接触低阻导通。"
+    },
+    {
+      "id": "FAB_VIA_BARREL_CRACK",
+      "name": "过孔孔铜断裂（Via Barrel Cracking）热致间歇开路",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "过孔断",
+        "孔铜",
+        "换层不通",
+        "冷热交替",
+        "回流后开路",
+        "吹热风断",
+        "内层断连"
+      ],
+      "related_components": [
+        "VIA",
+        "PCB"
+      ],
+      "mechanism": "PCB 沉铜/电镀孔壁过薄或板材 Z 轴热膨胀系数（CTE）与铜失配，在回流焊或温循后过孔孔壁环形拉裂。常温下裂口闭合勉强导通，受热 Z 轴膨胀时瞬间拉断开路。",
+      "eda_clues": [
+        "trace_net_topology 显示关键网络含多处换层过孔（尤其小孔径 ≤0.2mm 或微孔）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电测单条换层走线两端阻值（毫欧/低欧档），用热风枪局部吹热疑似过孔区域观察阻值是否飙升或跳开路。",
+          "expected_if_true": "加热过孔时该网络阻值剧增甚至开路，冷却回落，飞线跨接过孔后彻底正常。",
+          "expected_if_false": "过孔在热冲击下阻值恒定低阻，暂不支持孔铜裂纹。"
+        }
+      ],
+      "repair": "在过孔两端焊盘或刮绿油露铜处用细漆包线跨接绕过坏孔。",
+      "revision": "关键信号/电源避免单一小过孔换层（采用双过孔冗余），选用高 Tg 低 Z-CTE 板材并保证孔铜厚度 ≥20µm。",
+      "false_positive_guard": "需排除过孔焊盘处冷焊或元件脚虚焊的干扰，尽量直接测过孔两侧走线裸铜。",
+      "lab_escalation": "过孔孔壁断裂最终确认需切片（Microsection）金相分析。",
+      "verify": "跨接坏孔或换合格批次板后，局部热风温循下该网络阻值始终保持低阻稳定不开路。"
+    },
+    {
+      "id": "FAB_EDGE_COPPER_SHORT",
+      "name": "板边铺铜/走线过近被 V-Cut 或铣刀切露铜导致边缘短路",
+      "domain": "fab_reliability",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "板边",
+        "V-Cut",
+        "边缘短路",
+        "露铜",
+        "切到铜皮",
+        "外壳短路",
+        "内层短路"
+      ],
+      "related_components": [
+        "PCB",
+        "GND",
+        "POWER"
+      ],
+      "mechanism": "多层板内层电源/地铜皮或外层走线距外形边框过近（<0.3~0.5mm），V-Cut 或铣外形时刀具将不同层铜箔拖丝毛刺短接，或装入金属外壳后从板边漏电短路。",
+      "eda_clues": [
+        "核对铺铜距板边安全间距是否 ≥0.3mm（V-Cut 处建议 ≥0.5mm）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "显微镜沿 PCB 四周切边检查是否存在亮铜外露或跨层金属毛刺，并对比裸板装壳前后的对地阻值。",
+          "expected_if_true": "切边可见露铜毛刺，用绝缘刀轻修毛刺或加边缘绝缘后短路消失。",
+          "expected_if_false": "切边完全干净无露铜，暂不支持板边毛刺短路。"
+        }
+      ],
+      "repair": "细砂纸/陶瓷刀轻磨清理板边金属毛刺，必要时边缘点绝缘漆保护。",
+      "revision": "全层铜皮内缩距板边至少 0.3~0.5mm（嘉立创 DFM 规范），V-Cut 边缘适当加大避让。",
+      "false_positive_guard": "邮票孔半孔工艺（Castellated Holes）本身即设计在板边露铜，勿混淆。",
+      "lab_escalation": null,
+      "verify": "修整板边毛刺并做好边缘绝缘后，复测裸板及装壳后的电源/信号对地绝缘阻值均正常。"
+    },
+    {
+      "id": "FAB_CAF_MIGRATION",
+      "name": "CAF 导电阳极丝（内层玻纤界面电化学迁移）",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "其他",
+      "symptom_keywords": [
+        "CAF",
+        "导电阳极丝",
+        "高湿漏电",
+        "潮湿短路",
+        "老化漏电",
+        "内层漏电",
+        "高压漏电",
+        "过孔间漏电"
+      ],
+      "related_components": [
+        "PCB",
+        "VIA",
+        "HIGH_VOLTAGE"
+      ],
+      "mechanism": "在直流偏压与高温高湿环境下，PCB 基材内部沿着玻璃纤维束与树脂结合微缝，从阳极向阴极电化学迁移生长含铜导电丝，引发内层相邻过孔或电源/地层间隐蔽高阻短路或间歇漏电。",
+      "eda_clues": [
+        "高压差或密集过孔间距过小且长期处于湿热偏压环境"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "拆除可疑高压/漏电网络上的全部外围元件，测量光板两网络间的绝缘电阻，并在高湿/烘烤前后对比阻值变化。",
+          "expected_if_true": "拆净所有器件后裸 PCB 两相邻过孔/网络间仍存在明显漏电（远低于 GΩ 级）且受湿度显著影响。",
+          "expected_if_false": "拆件后光板绝缘恢复正常，漏电源自表面助焊剂或某个器件。"
+        }
+      ],
+      "repair": "已发生 CAF 的单板无法修复，必须报废替换。",
+      "revision": "选用抗 CAF（Anti-CAF）高 Tg 基材，加大不同电位钻孔壁间距（尤其高压差网络）并优化钻孔工艺。",
+      "false_positive_guard": "绝大多数潮湿漏电来自板面助焊剂残留而非内层 CAF，必须先清洗烘烤排除表层污染。",
+      "lab_escalation": "CAF 确诊必须送 FA 实验室做局部热成像/EMMI 定位后破坏性切片与 SEM/EDS 铜元素面扫。",
+      "verify": "更换抗 CAF 合格批次板材并加大孔壁间距后，湿热偏压老化复测绝缘电阻持续保持高阻达标。"
+    },
+    {
+      "id": "FAB_TIN_WHISKERS",
+      "name": "锡须（Tin Whiskers）引发偶发瞬态短路（复测消失）",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "锡须",
+        "偶发短路",
+        "莫名其妙重启",
+        "瞬态短路",
+        "复测正常",
+        "细间距",
+        "屏蔽罩",
+        "纯锡"
+      ],
+      "related_components": [
+        "CONNECTOR",
+        "SHIELD",
+        "QFP",
+        "PCB"
+      ],
+      "mechanism": "纯亮锡/无铅锡镀层（常见于连接器端子、屏蔽罩或细间距引脚）在内部压应力作用下自发长出微米级单晶锡针，桥接相邻引脚引起随机短路；大电流流过时锡须会像保险丝一样气化熔断，导致上台检测时故障“神秘消失”。",
+      "eda_clues": [
+        "高频出现于存放较久或经历温循的纯锡镀层器件/连接器密集引脚间"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在强斜射光下用高倍体视显微镜（≥40X）仔细扫描细间距引脚、连接器尾部和屏蔽罩边缘是否有发亮丝状结晶。",
+          "expected_if_true": "斜光下可见头发丝状金属针跨接引脚。",
+          "expected_if_false": "高倍斜光下表面洁净无金属丝，转向排查其他偶发因素。"
+        }
+      ],
+      "repair": "物理清除锡须并彻底清洗，高可靠场景需更换合格镀层批次器件。",
+      "revision": "避免纯亮锡镀层，采用镍底层+雾锡、ENIG 或喷锡，关键高压/高可靠区域涂覆三防漆抑制生长。",
+      "false_positive_guard": "普通棉签纤维、灰尘绒毛在显微镜下易与锡须混淆，锡须呈刚性反光金属针状。",
+      "lab_escalation": "微米级锡须确诊与成因分析需高倍 SEM 扫描电镜观察。",
+      "verify": "更换合规镀层批次器件并清理防护后，高倍斜光复检无金属丝且长时烤机无瞬态短路。"
+    },
+    {
+      "id": "FAB_DELAMINATION_POPCORN",
+      "name": "板材/芯片受潮分层、起泡与爆米花效应",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "分层",
+        "起泡",
+        "白斑",
+        "爆米花",
+        "受潮",
+        "未烘烤",
+        "鼓包",
+        "内层断线"
+      ],
+      "related_components": [
+        "PCB",
+        "BGA",
+        "QFP",
+        "IC"
+      ],
+      "mechanism": "PCB 或 MSD 潮敏芯片长期裸露吸湿，未经烘烤直接过无铅高温回流炉，内部水汽瞬间汽化膨胀引发板材层间起泡分层或芯片塑封体内裂（爆米花效应），拉断键合线或内层微孔。",
+      "eda_clues": [
+        "板面可见白斑/起泡鼓包或回流后大封装芯片批量莫名开路"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "强光侧照检查 PCB 表面有无局部鼓包、白斑（Measling/Crazing）及芯片塑封体微裂，核查贴片前是否按 MSL 等级烘烤。",
+          "expected_if_true": "板面或封装可见鼓包/裂纹，且同批未烘烤料件多片出现异常开路。",
+          "expected_if_false": "外观平整且物料已规范真空除湿，暂不支持爆米花分层。"
+        }
+      ],
+      "repair": "分层板与爆米花芯片不可返修，须更换新板/新料并对剩余库存按 MSL 标准烘烤。",
+      "revision": "严格执行 PCB 与潮敏元件（MSD）开封后车间寿命管理，并按 IPC/JEDEC J-STD-033 与器件 MSL 等级及载带/包装耐温规格执行烘烤（切勿一刀切 125℃）。",
+      "false_positive_guard": "轻度局部表层白点不一定立即导致电气失效，需结合通断与可靠性评估。",
+      "lab_escalation": "芯片内部分层与键合线拉断确诊需超声扫描显微镜（C-SAM / SAT）或开封/切片。",
+      "verify": "更换合格新板/按 MSL 烘烤新料重新贴片后，回流外观无鼓包白斑且全功能电测通过。"
+    },
+    {
+      "id": "FAB_ACID_TRAP_COPPER_SLIVER",
+      "name": "蚀刻残铜丝（Copper Sliver）微短路或锐角酸阱断线",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "残铜",
+        "铜丝",
+        "蚀刻不净",
+        "微短路",
+        "酸阱",
+        "锐角走线",
+        "裸板短路",
+        "光板不通"
+      ],
+      "related_components": [
+        "PCB"
+      ],
+      "mechanism": "板厂蚀刻液控制异常或设计存在极窄铜皮碎片/小于 90° 锐角走线（Acid Trap），导致残余细铜丝搭接相邻走线造成裸板微短路，或蚀刻液积聚在锐角处过蚀致使细走线断裂。",
+      "eda_clues": [
+        "核查走线是否存在尖锐夹角或极窄孤立铜条"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "取同批次未贴片光板（或拆净该网络器件后）用万用表测故障网络通断及对邻近网络的绝缘阻值。",
+          "expected_if_true": "未贴片光板即存在异常导通或开路，强支持为 PCB 裸板制板缺陷。",
+          "expected_if_false": "光板通断与绝缘全正常，问题在贴片焊接或器件。"
+        }
+      ],
+      "repair": "外层可见铜丝可用手术刀轻挑断开，内层裸板缺陷只能飞线绕行或换板。",
+      "revision": "杜绝锐角走线与窄铜条，下单时开启板厂 100% 飞针测试（Flying Probe）。",
+      "false_positive_guard": "优先对比 2 块以上同批裸板，避免把单板贴片微锡珠误判为制板残铜。",
+      "lab_escalation": "内层蚀刻残铜与断线确认需 X-Ray 或金相切片。",
+      "verify": "清理外层残铜或改用飞针全测合格板后，复测网络通断及相邻绝缘均符合规范。"
+    },
+    {
+      "id": "PHY_MLCC_DC_BIAS_DERATING",
+      "name": "MLCC 直流偏压特性导致有效容值暴跌（DC Bias Derating）",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "MLCC",
+        "偏压",
+        "直流偏压",
+        "纹波大",
+        "10uF",
+        "22uF",
+        "0402",
+        "0603",
+        "X5R",
+        "X7R",
+        "电容不够",
+        "瞬态掉电",
+        "陶瓷电容"
+      ],
+      "related_components": [
+        "C",
+        "MLCC",
+        "DCDC",
+        "LDO"
+      ],
+      "mechanism": "高介电常数 Class II 陶瓷电容（X5R/X7R/Y5V）在施加直流偏压时有效容值剧烈衰减，封装越小、耐压越接近工作电压衰减越狠（如 10µF/6.3V 0402 在 3.3V~5V 偏压下实效容量可暴跌 60%~85%），导致电源输出纹波远超计算值或负载阶跃时掉电复位。",
+      "eda_clues": [
+        "用 query_components 查电源输出电容的封装（0402/0603）与额定耐压值"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "保持原电路不变，在输出电容上临时并联一颗同容值大封装（1206/高耐压）电容或低 ESR 电解/聚合物电容，对比前后同条件满载纹波与瞬态跌落。",
+          "expected_if_true": "并联后纹波峰峰值和瞬态过冲大幅回落，说明原小封装 MLCC 在工作偏压下有效容量严重不足。",
+          "expected_if_false": "大幅增加输出电容后纹波几乎不变，转向排查开关布局、探头接地或环路振荡。"
+        }
+      ],
+      "repair": "在输出端并焊大封装高耐压 MLCC（如 1206 16V/25V）或聚合物钽电容验证。",
+      "revision": "查阅 Murata/TDK 偏压曲线选型，耐压至少按工作电压 2~3 倍降额，大容值电源滤波优先用 0805/1206 封装或多颗并联。",
+      "false_positive_guard": "注意普通 LCR 表在 0V 直流偏压下测出的仍是标称 10µF，不能据此否定直流偏压衰减。",
+      "lab_escalation": null,
+      "verify": "更换大封装高耐压电容后，同条件复测满载纹波与负载阶跃跌落均回落至设计指标内。"
+    },
+    {
+      "id": "PHY_LDO_ESR_OSCILLATION",
+      "name": "LDO 输出电容 ESR 过低导致负反馈环路自激振荡",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "LDO振荡",
+        "电源震荡",
+        "自激",
+        "AMS1117",
+        "1117",
+        "正弦波纹波",
+        "高频振荡",
+        "ESR",
+        "换陶瓷电容",
+        "底噪大",
+        "模拟噪声"
+      ],
+      "related_components": [
+        "LDO",
+        "U",
+        "C",
+        "MLCC"
+      ],
+      "mechanism": "老一代 PNP/NPN 架构 LDO（如经典 AMS1117、LM1117、部分低压差稳压器）依赖输出钽/铝电解电容的 ESR 提供相位补偿零点；若全部替换为超低 ESR（<10mΩ）的 MLCC，环路相位裕量归零，LDO 在数十 kHz~数 MHz 发生等幅自激振荡。",
+      "eda_clues": [
+        "用 query_components 核对 LDO 型号（如 1117 系列）及输出端是否仅使用 MLCC 电容"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用示波器 AC 耦合（全带宽）观察 LDO 输出是否出现连续等幅高频正弦/三角振荡；在输出 MLCC 串联一颗 0.5~1Ω 电阻（或换用钽电容）后对比波形。",
+          "expected_if_true": "串联 0.5~1Ω 电阻或换钽电容后高频振荡立即消失、底噪骤降，强支持 LDO ESR 失配振荡。",
+          "expected_if_false": "串联电阻后噪声反而变大或波形为固定开关频率耦合，暂不支持 LDO 自激。"
+        }
+      ],
+      "repair": "在输出 MLCC 接地端串接 0.5~1Ω 电阻，或替换为 10µF~22µF 钽电容/铝电解电容。",
+      "revision": "严格按 LDO 数据手册 ESR 稳定区曲线选电容，或改用明确标注“Ceramic Capacitor Stable（兼容陶瓷电容）”的现代 CMOS LDO。",
+      "false_positive_guard": "部分厂商新版 1117 内部已做陶瓷电容补偿，需以实测波形和对应原厂手册为准。",
+      "lab_escalation": null,
+      "verify": "调整输出电容 ESR 或改用兼容陶瓷电容的 LDO 后，全带宽 AC 耦合复测自激正弦波彻底消失。"
+    },
+    {
+      "id": "PHY_ESD_BACKPOWER_PHANTOM",
+      "name": "跨电源域 IO 通过 ESD 钳位二极管寄生供电 / 倒灌（Phantom Power）",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "寄生供电",
+        "倒灌",
+        "断电微亮",
+        "关机还有电",
+        "残留电压",
+        "1.8V",
+        "2.5V",
+        "无法彻底复位",
+        "冷启动",
+        "电源灯微亮",
+        "反灌"
+      ],
+      "related_components": [
+        "MCU",
+        "UART",
+        "I2C",
+        "SPI",
+        "MOSFET",
+        "LDO"
+      ],
+      "mechanism": "主芯片电源（VDD）已断开，但与之相连的外部串口模块、传感器或另一供电域仍保持高电平；电流经芯片 IO 内部到 VDD 的 ESD 钳位二极管反向灌入整个断电电源轨，把 VDD 顶起至 1.5~2.8V，造成电源灯微亮、芯片半死不活无法触发上电复位（POR）或低功耗漏电。",
+      "eda_clues": [
+        "核对是否存在多个受控供电域或外接始终带电的 USB-UART/调试器直接连到 MCU IO"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断开主电源开关后测量目标芯片 VDD 对地残留电压；保持断电状态逐一拔除或断开跨电源域信号线（如 UART TX/RX、I²C、外设排线），观察 VDD 是否瞬间跌回 0V。",
+          "expected_if_true": "断开某条外部信号线后 VDD 立即归零、微亮指示灯熄灭，且重新上电恢复正常，强支持 IO 倒灌寄生供电。",
+          "expected_if_false": "断开全部信号线后 VDD 仍有残压，转查电源开关管漏电/体二极管反接或大电容放电慢。"
+        }
+      ],
+      "repair": "在倒灌信号线上串联 1kΩ~4.7kΩ 限流电阻临时削弱倒灌，或关机前软件先将对应外设引脚设为模拟输入/低电平。",
+      "revision": "跨电源域信号增加支持部分掉电隔离（Ioff）的缓冲器/电平转换器（如 SN74LVC1G/TXU 系列），或统一电源通断时序。",
+      "false_positive_guard": "测量断电残压前先给大容量滤波电容放电，避免把电容余电误判为持续倒灌。",
+      "lab_escalation": null,
+      "verify": "加装隔离缓冲或切断倒灌通路后，关断主电源复测目标 VDD 快速归零且冷/热重启 100% 正常。"
+    },
+    {
+      "id": "PHY_XTAL_NEG_RESISTANCE",
+      "name": "晶振负性阻抗裕量不足或负载电容材质/容值失配",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "晶振不起振",
+        "负阻",
+        "负性阻抗",
+        "高温停振",
+        "低温不起振",
+        "换批次不起振",
+        "十块坏两块",
+        "32.768k",
+        "负载电容",
+        "起振慢"
+      ],
+      "related_components": [
+        "Y",
+        "X",
+        "XTAL",
+        "C",
+        "MCU"
+      ],
+      "mechanism": "无源晶振起振要求振荡回路负性阻抗裕量满足 |-R| >= 3~5 × ESR。若盲目照抄 22pF 电容忽略 PCB 杂散电容、选用高 ESR 晶振、或误用 X7R 温漂电容代替 C0G/NP0，会导致常温勉强起振，而在高低温、低电压或换批次后彻底停振。",
+      "eda_clues": [
+        "用 query_components 查晶振负载电容标称值与封装/介质信息"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用 10X 探头监测 OSC_OUT 波形，并在晶振低温/高温吹风下观察起振时间与振幅；可临时减小匹配电容或换用低 CL/低 ESR 晶振与 C0G 电容对比。",
+          "expected_if_true": "高低温下振幅大幅衰减或停振，换用正确 CL 匹配的 C0G 电容后起振迅速且振幅饱满。",
+          "expected_if_false": "晶振起振波形在温变下稳定，转查固件 HSE 启动超时或电源复位。"
+        }
+      ],
+      "repair": "按公式 C1=C2=2*(CL - Cstray) 更换 C0G/NP0 材质匹配电容（Cstray 通常估 3~5pF）。",
+      "revision": "量产前实测晶振串联可变电阻求取真实负阻裕量（须 ≥5×ESR），禁用 X5R/X7R 作晶振负载电容。",
+      "false_positive_guard": "32.768kHz 低功耗晶振驱动极弱，普通示波器探头直接碰触极易拉停，建议测 MCU 时钟输出脚（MCO）间接验证。",
+      "lab_escalation": null,
+      "verify": "更换匹配容值的 C0G/NP0 电容或低 ESR 晶振后，高低温温循下复测起振迅速、波形幅值饱满稳定。"
+    },
+    {
+      "id": "PHY_I2C_BUS_LOCKUP_SDA_LOW",
+      "name": "I²C 总线状态机死锁（SDA 被从机永久拉低，软复位无效）",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "I2C锁死",
+        "I2C死锁",
+        "SDA常低",
+        "SDA被拉低",
+        "总线忙",
+        "BUSY",
+        "软复位无效",
+        "拔电才好",
+        "传感器挂死"
+      ],
+      "related_components": [
+        "I2C",
+        "MCU",
+        "SENSOR",
+        "EEPROM"
+      ],
+      "mechanism": "MCU 在读取 I²C 从机数据或 ACK 的中途发生看门狗复位、仿真器断点暂停或瞬态重启，主机释放了 SCL 但从机仍停留在输出低电平（0）等待后续时钟的状态，把 SDA 死死拉低；MCU 重启后检测到总线 BUSY 拒绝发时钟，形成死锁，只有彻底断电才能解开。",
+      "eda_clues": [
+        "trace_net_topology 查 SDA/SCL 上挂接的从机是否缺少硬件复位脚或独立掉电开关"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "故障卡死时用示波器/万用表测 SCL 与 SDA 静态电平；若 SCL 为高而 SDA 为低，尝试手动或软件用 GPIO 模拟输出 9 个 SCL 脉冲加 STOP 信号。",
+          "expected_if_true": "SCL=高、SDA=低，发送 ≤9 个 SCL 脉冲后 SDA 立刻弹回高电平且通信恢复，强支持从机总线锁死。",
+          "expected_if_false": "发完 9 个时钟后 SDA 仍死低，转查 SDA 对地物理短路或从机彻底死机/电源异常。"
+        }
+      ],
+      "repair": "在固件 I²C 初始化前增加“检测 SDA 为低 → GPIO 翻转 9 次 SCL + STOP”总线解锁例程。",
+      "revision": "为无复位脚的 I²C 从机增加可控电源开关管或带超时自解锁的 I²C 缓冲器。",
+      "false_positive_guard": "若 SCL 也被拉低，则可能是某从机处于 Clock Stretching 死机或 SCL 硬件短路。",
+      "lab_escalation": null,
+      "verify": "加入 9×SCL 解锁例程或硬件复位控制后，模拟通信中途随机复位 20 次均能自动恢复通信不卡死。"
+    },
+    {
+      "id": "PHY_WLCSP_PHOTOELECTRIC",
+      "name": "WLCSP / 裸片封装光电效应（强光/闪光灯照射致“见光死”）",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "其他",
+      "symptom_keywords": [
+        "见光死",
+        "照光",
+        "闪光灯",
+        "阳光下异常",
+        "开盖死机",
+        "盖壳正常",
+        "WLCSP",
+        "光敏",
+        "拍照重启"
+      ],
+      "related_components": [
+        "WLCSP",
+        "CSP",
+        "BGA",
+        "PMIC",
+        "MCU",
+        "DCDC"
+      ],
+      "mechanism": "WLCSP（晶圆级芯片封装）侧面和背面直接暴露硅片，无黑色塑封遮光；强光（尤其是富含红外的日光/氙气闪光灯/高亮 LED）在硅片 PN 结内激发光生载流子产生漏电流，导致 PMIC/复位芯片/高阻模拟电路误动作、重启或休眠电流飙升。",
+      "eda_clues": [
+        "核查 BOM 中是否存在 WLCSP / DSBGA / 玻璃封装器件及邻近高亮 LED"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用手机闪光灯或强光手电近距离照射疑似芯片，再用黑色不透光胶带完全遮盖该芯片表面及侧面，对比故障复现情况。",
+          "expected_if_true": "强光一照即复位/电流跳升，黑胶遮光后在强光下完全稳定，强支持光电效应。",
+          "expected_if_false": "光照与遮光无任何差异，暂不支持光敏效应。"
+        }
+      ],
+      "repair": "在敏感 WLCSP 芯片顶部及四周缝隙涂覆不透光黑色环氧胶（Glob-top）或贴遮光麦拉片。",
+      "revision": "避免裸露 WLCSP 正对机壳开窗或板载高亮 LED，设计不透光结构遮蔽或换用标准塑封（QFN/SOT）型号。",
+      "false_positive_guard": "确认热光源照射时不是因为温升引起的故障（可用冷光 LED 闪光灯与遮光对照区分）。",
+      "lab_escalation": null,
+      "verify": "完成遮光涂覆或结构遮蔽后，在强光/闪光灯近距离直射下复测系统持续稳定、静态电流无跳升。"
+    },
+    {
+      "id": "PHY_MLCC_PIEZO_SINGING",
+      "name": "MLCC 压电效应啸叫（滋滋声）或机械微音器效应",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "啸叫",
+        "滋滋声",
+        "板子响",
+        "唱歌",
+        "轻载响",
+        "PFM",
+        "压电",
+        "敲板子噪声",
+        "音频底噪"
+      ],
+      "related_components": [
+        "C",
+        "MLCC",
+        "DCDC",
+        "L",
+        "AUDIO"
+      ],
+      "mechanism": "铁电陶瓷（BaTiO3，X5R/X7R）具有逆压电效应。当轻载 DC-DC 进入 PFM 跳频模式或音频/PWM 信号纹波频率落入 20Hz~20kHz 听觉频段时，MLCC 周期微伸缩带动 PCB 板机械共振发出啸叫；反之，板子受敲击振动时 MLCC 会产生微伏~毫伏电压尖峰串入模拟前端。",
+      "eda_clues": [
+        "核查大容值 MLCC 与 DC-DC 轻载工作模式（PFM/Eco Mode）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用示波器测发声时的电源开关频率/纹波频谱是否落入 20Hz~20kHz；增加负载迫使 DC-DC 切回强制 PWM（高频）看声音是否消失，并用软管/绝缘棒轻触定位发声电容或电感。",
+          "expected_if_true": "重载进入高频 PWM 后啸叫消失，且纹波存在明显音频段跳频，强支持 MLCC 压电或电感磁致伸缩啸叫。",
+          "expected_if_false": "高频固定开关频率下仍有异响，检查蜂鸣器、音频功放自激或电感松动。"
+        }
+      ],
+      "repair": "将发声的大容值 MLCC 替换为钽电容/薄膜电容/柔性端子 MLCC，或在电源输出加轻微假负载避开音频 PFM 区间。",
+      "revision": "选用支持强制 PWM 模式（FPWM）的 DC-DC、在 PCB 正反面对称摆放两颗电容抵消弯曲应力、避免大电容放在 PCB 中心易共振区。",
+      "false_positive_guard": "功率电感磁致伸缩同样会发声，需用绝缘塑料棒轻压器件区分音源是电容还是电感。",
+      "lab_escalation": null,
+      "verify": "更换电容材质或切换 FPWM 模式后，轻载至重载全区间无听觉啸叫且模拟底噪达标。"
+    },
+    {
+      "id": "PHY_POWER_SEQ_LATCHUP_POR",
+      "name": "多轨上电时序错乱（闩锁）或掉电残压导致 POR 复位失效",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "上电时序",
+        "时序",
+        "热插拔死机",
+        "快速开关机死机",
+        "冷启动正常",
+        "上电概率失败",
+        "闩锁",
+        "Latch-up",
+        "POR",
+        "上电过慢"
+      ],
+      "related_components": [
+        "FPGA",
+        "SOC",
+        "MCU",
+        "PMIC",
+        "DCDC",
+        "LDO"
+      ],
+      "mechanism": "多轨器件（FPGA/DSP/高速 ADC/SoC）内核电压与 IO 电压上电顺序或压差超限引发 CMOS 寄生 SCR 闩锁（电流激增死机）；或电源上升沿过慢/回勾、快速断电重开时大电容残压未跌破内部 POR 复位阈值，导致 MCU 未彻底复位而程序跑飞。",
+      "eda_clues": [
+        "核对多路电源使能级联（PG→EN）及大电容放电通路、外部复位芯片配置"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用多通道示波器单次触发抓取各电源轨与 NRST 的完整上电/掉电过程，检查上升斜率、单调性、先后顺序及断电残压。",
+          "expected_if_true": "出现核心/IO 上电次序违背手册、上升沿明显回勾/耗时过长，或快速重开时 VDD 未跌破 0.3V 导致不启动。",
+          "expected_if_false": "各轨单调快速起升且时序完全合规，转查时钟与启动固件。"
+        }
+      ],
+      "repair": "在电源轨并联适当阻值泄放电阻加快掉电归零，或在 NRST 端增加外部电压监控复位芯片（如 SGM809/TPS3808）验证。",
+      "revision": "利用前级 Power-Good 信号串联控后级 EN 实现确定时序，关键系统加专用看门狗/POR 监控 IC。",
+      "false_positive_guard": "注意与寄生供电（倒灌）区分：POR 残压会随时间慢慢泄放归零，而倒灌残压会一直稳住不掉。",
+      "lab_escalation": null,
+      "verify": "完善上电时序与掉电泄放/POR 监控后，多通道示波器复测各轨顺序与单调性合规，快速开关机测试 100% 正常启动。"
+    },
+    {
+      "id": "PHY_MOSFET_VGS_BODY_MILLER",
+      "name": "MOSFET 欠驱动发热、体二极管方向反接或米勒直通炸管",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "MOS管发烫",
+        "MOS关不断",
+        "防反接无效",
+        "烧MOS",
+        "炸管",
+        "体二极管",
+        "Vgs",
+        "半导通",
+        "米勒效应",
+        "直通",
+        "继电器击穿"
+      ],
+      "related_components": [
+        "Q",
+        "MOSFET",
+        "DRIVER",
+        "MOTOR",
+        "RELAY"
+      ],
+      "mechanism": "3.3V GPIO 直接驱动非逻辑电平 MOSFET（Vgs(th) 高、Rds(on) 未完全导通）使管子工作在发热严重的线性区；或防反接/高边开关 D/S 接反导致体二极管常通无法关断；或半桥驱动缺死区/栅极电阻不当引起米勒电容耦合误导通直通炸管；或感性负载缺续流二极管反电动势击穿。",
+      "eda_clues": [
+        "核对 MOSFET 型号的 Vgs 导通规格、D/S 与体二极管方向，以及感性负载两端是否并联续流二极管"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "测低边/静态导通 MOSFET 的 Vgs 与 Vds 压降；测关断态负载端是否仍有比输入低约 0.7V 的压降（体二极管正向导通特征）。【安全警示】半桥/高边 Vgs 浮动在 SW 节点上，必须使用高压差分探头或光隔离探头测量，严禁用台式示波器共地无源探头同时夹上下管源极（会直接短路炸管/烧探头）。",
+          "expected_if_true": "导通时 Vds 压降大且管子滚烫（强支持欠驱动），或关断时仍有 Vin-0.7V（高度指向 D/S 反接），或隔离测量下关断波形见栅极米勒抬升尖峰。",
+          "expected_if_false": "Vgs/Vds 切换干净利落且导通压降极低，转向排查负载过流。"
+        }
+      ],
+      "repair": "更换低阈值逻辑电平 MOS（明确标明 Vgs=2.5V/3.3V 下 Rds(on)），调换反接的 D/S，或补焊续流二极管/调整栅极驱动电阻。",
+      "revision": "严禁按 Vgs(th) 选开关管（必须看标称驱动电压下的 Rds(on)），感性负载标配续流管，大功率半桥加栅极下拉与死区控制。",
+      "false_positive_guard": "注意 P-MOS 防反接与 P-MOS 电源开关的 D/S 方向容易画混，务必按体二极管截止方向逐一校验。",
+      "lab_escalation": null,
+      "verify": "更换逻辑电平 MOS、修正 D/S 或补齐续流与死区后，满载复测管体温升低、关断彻底且无异常尖峰。"
+    },
+    {
+      "id": "PHY_INDUCTOR_SATURATION",
+      "name": "功率电感饱和电流不足或高温退化引发限流打嗝/剧烈发热",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "电感饱和",
+        "电感发烫",
+        "电感烫",
+        "重载掉电",
+        "带载拉垮",
+        "打嗝",
+        "Hiccup",
+        "限流保护",
+        "输出拉不起"
+      ],
+      "related_components": [
+        "L",
+        "DCDC"
+      ],
+      "mechanism": "开关电源电感仅看标称感量而忽略饱和电流 Isat（需大于峰值电流 Ipeak 且留高温裕量），带重载时磁芯进入饱和、感量骤降，SW 电流瞬间陡增触发 DC-DC 逐周期限流或打嗝保护，同时电感与开关管剧烈发烫。",
+      "eda_clues": [
+        "用 query_components 查功率电感封装尺寸与型号规格书的 Isat / Irms"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "逐步递增负载电流，观察输出电压跌落点与 SW 节点波形（是否出现不等宽周期或打嗝停振），并用大尺寸高 Isat 电感临时替换对比。",
+          "expected_if_true": "轻载正常、超过某电流门槛突然打嗝且电感滚烫，换用高 Isat 屏蔽电感后带载能力立即达标。",
+          "expected_if_false": "换大电流电感后现象不变，转查输入电源限流、反馈环路或芯片自身温升。"
+        }
+      ],
+      "repair": "更换饱和电流 Isat ≥ 1.3~1.5 倍最大峰值开关电流的屏蔽功率电感。",
+      "revision": "选型时同时核对电感在高温（85~105℃）下的 Isat 与温升电流 Irms，切忌用小型磁珠或叠层信号电感替代功率电感。",
+      "false_positive_guard": "部分工程师误把 0603/0805 叠层电感当 Buck 功率电感，此类电感几十 mA 就会饱和。",
+      "lab_escalation": null,
+      "verify": "更换高 Isat 屏蔽功率电感后，满载及高温下复测 SW 波形等宽稳定、无打嗝掉电且电感温升可控。"
+    },
+    {
+      "id": "PHY_ESD_EOS_LATENT_DAMAGE",
+      "name": "ESD 静电 / EOS 过电应力暗伤（芯片半死不活、单脚漏电）",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "暗伤",
+        "静电",
+        "ESD",
+        "EOS",
+        "烙铁漏电",
+        "功耗变大",
+        "单脚漏电",
+        "插拔坏",
+        "跑几小时死",
+        "二极体值异常"
+      ],
+      "related_components": [
+        "U",
+        "MCU",
+        "INTERFACE",
+        "USB",
+        "RS485",
+        "CAN"
+      ],
+      "mechanism": "贴片/手工焊烙铁未接地漏电、热插拔接口浪涌或干燥环境人体静电击伤芯片内部 ESD 结构或栅氧层，未立即彻底烧毁但造成局部微击穿——表现为静态功耗异常升高、个别 IO 拉不动或偏置、ADC 漂移，或工作数小时后彻底失效。",
+      "eda_clues": [
+        "外部接口（USB/RS485/按键/天线）缺少 TVS 保护或曾有带电插拔/无防静电手工焊经历"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电用万用表二极管档，将故障板接口引脚对地二极体值（红表笔接地、黑表笔测脚）与一块已知好板逐脚对比；同时测量空载静态电流。",
+          "expected_if_true": "个别引脚对地压降明显偏离好板（正常约 0.4~0.7V，暗伤常见 0.1~0.3V 或开路）或芯片空载电流远超手册值，更换芯片后彻底恢复。",
+          "expected_if_false": "所有引脚二极体值与好板完全一致且静态功耗正常，转向排查软硬逻辑。"
+        }
+      ],
+      "repair": "更换受损 IC，并检测手工烙铁头对大地漏电压（须 <2V）及防静电接地。",
+      "revision": "所有外露接口就近放置低容值 TVS/ESD 保护管并良好接机壳/保护地，禁止无保护热插拔。",
+      "false_positive_guard": "对比好板时必须保证万用表型号、量程和表笔极性完全一致。",
+      "lab_escalation": "晶圆级微击穿热点定位需实验室曲线追踪仪（Curve Tracer）、OBIRCH/EMMI 微光显微镜与去帽（Decap）显微检查。",
+      "verify": "更换新 IC 并补齐接口 TVS 与防静电接地后，复测各脚二极体值与好板一致、空载静态电流正常且长时运行稳定。"
+    },
+    {
+      "id": "FW_UART_BAUD_CLOCK_TREE",
+      "name": "固件 UART 波特率失配或时钟树（HSE/PLL）与实际晶振频率不符",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "乱码",
+        "波特率",
+        "9600",
+        "115200",
+        "HSE",
+        "晶振频率",
+        "时钟树",
+        "串口错字",
+        "8MHz",
+        "25MHz"
+      ],
+      "related_components": [
+        "MCU",
+        "UART",
+        "XTAL"
+      ],
+      "mechanism": "收发双方串口波特率/帧格式不一致，或固件宏定义的外部晶振频率（如 HSE_VALUE=8MHz）与板上实际焊接的晶振（如 12MHz/25MHz）不符，导致实际系统时钟与波特率成比例偏移。",
+      "eda_clues": [
+        "对比 analyze_waveform 算出的实测波特率与 parse_firmware_config 提取的波特率及 RCC 时钟宏"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用逻辑分析仪/示波器测发送 0x55 帧的最短位宽反推真实波特率，并与固件配置及板上晶振丝印频率核对。",
+          "expected_if_true": "实测波特率与设定值呈固定比例偏差（如差 8/12 或 8/25 倍），修正时钟树或接收端速率后复测连续收到 0x55。",
+          "expected_if_false": "实测波特率误差在 2% 以内，转查校验位/停止位、电平反相（RS232 vs TTL）或共地。"
+        }
+      ],
+      "repair": "同步修改固件 HSE 频率定义/PLL 分频或统一接收端串口参数并复测。",
+      "revision": "在原理图与固件头文件显式同步晶振频率与默认串口参数常量。",
+      "false_positive_guard": "若仅使用内部 RC 振荡器（HSI），高低温下频偏超过 ±2%~3% 也会引起高波特率 UART 偶发乱码。",
+      "lab_escalation": null,
+      "verify": "统一晶振时钟树或串口波特率后，复测连续收发标准测试帧（如 0x55）零误码且位宽误差 <2%。"
+    },
+    {
+      "id": "FW_GPIO_AF_OD_PP_CONFLICT",
+      "name": "固件 GPIO 复用功能冲突或开漏/推挽模式配置错误",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "复用冲突",
+        "引脚配置",
+        "AF",
+        "推挽",
+        "开漏",
+        "无波形",
+        "引脚没反应",
+        "外设时钟未开",
+        "重映射"
+      ],
+      "related_components": [
+        "MCU",
+        "GPIO"
+      ],
+      "mechanism": "代码配置的引脚复用编号（AF）与原理图实际连线不符、忘记开启对应 GPIO/外设 RCC 时钟、或将 I²C/单总线误配为推挽输出造成总线冲突，或将推挽输出误配为开漏却无外部上拉导致输出常低。",
+      "eda_clues": [
+        "parse_firmware_config 报 pins 复用冲突（conflicts）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "先确认当前固件可重新编译/烧录（必要时备份原 Flash 及校准数据），再刷入极简裸机翻转测试代码并用示波器观察物理引脚波形。",
+          "expected_if_true": "极简翻转代码能正常输出方波，而业务固件下该引脚无变化或电平异常，高度指向固件复用/初始化配置错误。",
+          "expected_if_false": "极简翻转代码下引脚仍无波形，转查硬件短路、虚焊、供电或芯片未启动。"
+        }
+      ],
+      "repair": "对照数据手册 Alternate Function 表修正 AF 映射、上下拉、开漏/推挽配置及 RCC 时钟使能。",
+      "revision": "用 CubeMX/引脚表与原理图网名建立自动核对清单。",
+      "false_positive_guard": "STM32 等芯片部分引脚默认被 JTAG/SWD 占用（如 PB3/PB4/PA15），作普通 GPIO 前须先禁用 JTAG 重映射。",
+      "lab_escalation": null,
+      "verify": "修正固件复用/模式配置后，用示波器复测目标外设波形幅值与时序完全符合预期。"
+    },
+    {
+      "id": "FW_SWD_JTAG_LOCKOUT",
+      "name": "SWD/JTAG 调试下载口被锁定、低功耗关断或复位电路拖死",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "下载失败",
+        "连不上",
+        "识别不到芯片",
+        "SWD",
+        "JTAG",
+        "ST-Link",
+        "J-Link",
+        "DAP",
+        "No Target Connected",
+        "烧录不了"
+      ],
+      "related_components": [
+        "MCU",
+        "SWD",
+        "JTAG",
+        "NRST"
+      ],
+      "mechanism": "首次烧录的固件把 SWDIO/SWCLK 复用成了普通 GPIO，或上电立刻进入 Sleep/Stop/Standby 低功耗关闭了调试域；也可能是硬件上下载口缺少 VREF/VTref 检测供电、SWD 线序反、或 NRST 对地电容过大（如 10µF）拖垮调试器复位脉冲。",
+      "eda_clues": [
+        "核对 SWDIO/SWCLK/NRST/VREF 接线及 NRST 电容容值（一般建议 100nF）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "核实目标板供电与调试器 VREF 正常后，按住硬件复位键（或拉高 BOOT0 进入系统 Bootloader）并使用 Connect Under Reset 模式尝试连接。",
+          "expected_if_true": "复位下连接（Connect Under Reset）或切 BOOT0 后立即识别并擦除成功，强支持旧固件占用了 SWD 或进了低功耗。",
+          "expected_if_false": "仍无法识别，测量 VDD/VCAP/NRST 电压及 SWDIO/SWCLK 线序与通断。"
+        }
+      ],
+      "repair": "先确认原固件可重新编译/烧录且必要时完成 Flash 及校准参数备份，再使用 Connect Under Reset 全片擦除；或先排查硬件侧减小过大 NRST 电容（至 100nF）与接通 VREF。",
+      "revision": "调试接口引出完整 VCC/GND/SWDIO/SWCLK/NRST，固件中避免上电无延时即关闭调试口或立即深度休眠。",
+      "false_positive_guard": "STM32F4/H7 等芯片若漏焊 VCAP 退耦电容，内部内核稳压器无法建立也会表现为完全连不上 SWD。",
+      "lab_escalation": null,
+      "verify": "恢复调试口访问或修正 NRST/VREF 后，连续多次下载与复位调试均稳定识别目标芯片。"
+    },
+    {
+      "id": "FW_CAN_RS485_SPI_PROTOCOL",
+      "name": "CAN 缺终端/线序反、RS485 方向切换过早或 SPI 模式错位",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "CAN",
+        "120Ω",
+        "终端电阻",
+        "RS485",
+        "DE",
+        "RE",
+        "丢最后一个字节",
+        "SPI",
+        "CPOL",
+        "CPHA",
+        "读回全FF",
+        "读回全00"
+      ],
+      "related_components": [
+        "CAN",
+        "RS485",
+        "SPI",
+        "MCU"
+      ],
+      "mechanism": "CAN 总线两端缺少 120Ω 终端电阻导致显性/隐性切换反射或 CANH/CANL 反接；RS485 发送完写缓冲（TXE）而非移位寄存器空（TC）就切回接收，截断最后一字节；SPI 主从 CPOL/CPHA 相位错位或 CS 片选时序/极性错误导致读回全 0x00/0xFF 或数据整体移位 1 bit。",
+      "eda_clues": [
+        "核对 CAN 收发器总线端接电阻与 RS485 DE/RE 控制逻辑及偏置电阻"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电测 CANH-CANL 间阻值（双端接应约 60Ω，单端约 120Ω）；用逻辑分析仪同屏抓 SPI 4 线或 RS485 TXD 与 DE 切换边沿对照。",
+          "expected_if_true": "CAN 终端开路、RS485 的 DE 在末字节停止位前已拉低，或 SPI 采样边沿与从机手册不符。",
+          "expected_if_false": "物理端接与边沿时序全部合规，转查收发器供电与共地。"
+        }
+      ],
+      "repair": "CAN 两端补焊 120Ω 电阻；RS485 改为等待发送完成标志（TC）后再切 DE；修正 SPI CPOL/CPHA。",
+      "revision": "CAN/RS485 预留可跳线 120Ω 终端电阻位，RS485 增加上下拉失效保护偏置电阻。",
+      "false_positive_guard": "SPI 读回全 0xFF/0x00 也可能是从机未供电、CS 未拉低或 MISO 虚焊，先用示波器看从机侧 MISO 是否有动作。",
+      "lab_escalation": null,
+      "verify": "补齐终端电阻或修正收发切换/SPI 模式后，逻辑分析仪与长时收发压测均零丢包、零截断。"
+    },
+    {
+      "id": "FW_WATCHDOG_BROWNOUT_LOOP",
+      "name": "看门狗（WDT）或欠压复位（BOR）周期重启被误判为硬件掉电",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "周期重启",
+        "固定间隔重启",
+        "看门狗",
+        "WDT",
+        "IWDG",
+        "BOR",
+        "反复复位",
+        "卡死重启"
+      ],
+      "related_components": [
+        "MCU",
+        "WDT"
+      ],
+      "mechanism": "固件开启独立看门狗但因某外设死等未喂狗，或系统欠压检测（BOR）阈值高于带载瞬态谷值，导致芯片每隔固定毫秒/秒数复位，表面看起来酷似电源打嗝或热保护。",
+      "eda_clues": [
+        "查看 NRST 波形周期及电源轨在复位前是否有跌落"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "双通道示波器同时抓取 VDD 与 NRST 波形，并读取 MCU 上电后的复位标志寄存器（RCC_CSR / Reset Reason）。",
+          "expected_if_true": "VDD 平稳无跌落但 NRST 出现固定周期脉冲，且复位标志指向 IWDG/WWDG/BOR。",
+          "expected_if_false": "VDD 先于 NRST 塌陷，根因在电源供电而非看门狗。"
+        }
+      ],
+      "repair": "定位死等阻塞分支（常为等待晶振/I2C/Flash 标志）或合理调校 BOR 阈值与储能电容。",
+      "revision": "启动日志打印芯片复位原因寄存器，便于首板一眼区分电源复位、看门狗复位与外部复位。",
+      "false_positive_guard": "STM32 等芯片的内部看门狗复位也会主动把外部 NRST 引脚拉低，别误以为是外部电路拉低了复位脚。",
+      "lab_escalation": null,
+      "verify": "修复阻塞分支或调校 BOR 与储能后，复测芯片复位原因寄存器无异常 WDT/BOR 触发且长时运行稳定。"
+    },
+    {
+      "id": "MEAS_SCOPE_GROUND_LEAD_RINGING",
+      "name": "示波器长鳄鱼夹接地环路引入虚假高频纹波与振铃（测量伪故障）",
+      "domain": "measurement_artifact",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "其他",
+      "symptom_keywords": [
+        "纹波特别大",
+        "高频尖峰",
+        "鳄鱼夹",
+        "接地环路",
+        "示波器测纹波",
+        "振铃",
+        "测量误差",
+        "探头"
+      ],
+      "related_components": [
+        "PROBE",
+        "DCDC",
+        "POWER"
+      ],
+      "mechanism": "使用 10~15cm 长鳄鱼夹地线测量开关电源输出纹波时，地线与探针构成大面积环形天线，拾取电感/SW 空间辐射磁场并在环路电感上激起剧烈高频尖峰，使原本 20mV 的电源被测成 100~300mV。",
+      "eda_clues": [
+        "纹波超标但系统实际运行完全稳定，或波形中主要是开关沿处的极窄高频振铃"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "执行严格单变量对照：先保持示波器带宽与电路工况完全不变，仅将长鳄鱼夹更换为短接地弹簧（或同轴直连）在输出电容两端重测，并做探针短接自身地线的本底辐射对照；随后再单独开启 20MHz 带宽限制评估有效纹波。",
+          "expected_if_true": "仅改短接地弹簧后尖峰/纹波即大幅回落，或探针短接地线悬在电感上方即拾取同等尖峰，高度指向测量接地环路引入的伪故障。",
+          "expected_if_false": "短接地弹簧且 20MHz 限宽下纹波依旧超标，支持存在真实电源纹波问题。"
+        }
+      ],
+      "repair": "规范纹波测量方法，无需盲目改板。",
+      "revision": "在关键电源输出电容旁设计紧凑的同轴/弹簧探针双测试焊盘。",
+      "false_positive_guard": "比较两组纹波前必须统一探头倍率、接地方式、带宽（20MHz）、耦合（AC）与采样率。",
+      "lab_escalation": null,
+      "verify": "统一采用短接地弹簧并在明确带宽条件下复测，确认真实电源纹波符合设计规格并留存基线波形。"
+    },
+    {
+      "id": "MEAS_PROBE_LOAD_STOPS_XTAL",
+      "name": "1X 示波器探头寄生电容把晶振拉停振（或把临界晶振点起振）",
+      "domain": "measurement_artifact",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "其他",
+      "symptom_keywords": [
+        "探头一点就不振",
+        "测晶振停振",
+        "一碰探头就好",
+        "1X探头",
+        "测不到晶振",
+        "拿开探头正常"
+      ],
+      "related_components": [
+        "PROBE",
+        "XTAL",
+        "OSC"
+      ],
+      "mechanism": "示波器探头拨在 1X 档时输入电容高达 80~150pF（10X 档通常为 10~15pF），直接点测晶振输入脚（OSC_IN）会严重破坏负载电容平衡甚至拉停振荡；反过来，若板载负载电容漏焊或过小，探头寄生电容反而会临时“帮它起振”。",
+      "eda_clues": [
+        "现象随探头接触与离开发生反转"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "将探头切换至 10X 档（或使用有源低电容探头）仅点测晶振输出脚（OSC_OUT），或改测 MCU 时钟分频输出脚（MCO）观察波形。",
+          "expected_if_true": "10X 测 OSC_OUT 或测 MCO 正常有稳定时钟，而 1X 碰 OSC_IN 即停振，强支持为探头负载效应。",
+          "expected_if_false": "仅测 MCO 依旧无时钟，强支持晶振确实未起振。"
+        }
+      ],
+      "repair": "若一碰探头反而起振，说明原电路负载电容过小或漏焊，须核查并补齐匹配电容。",
+      "revision": "为关键时钟在 MCU 侧预留 MCO/缓冲输出测试点。",
+      "false_positive_guard": "32.768kHz RTC 晶振即使 10X 探头也容易拉停，严禁直接以点测无波形断定 RTC 坏。",
+      "lab_escalation": null,
+      "verify": "改用 10X 测 OSC_OUT 或测 MCO 复测时钟频率与幅值稳定，不因测量动作引发停振。"
+    },
+    {
+      "id": "MEAS_NON_ISOLATED_GROUND_LOOP",
+      "name": "非隔离电源地环路短路炸探头，或带电/余电误判阻值短路",
+      "domain": "measurement_artifact",
+      "tier": "common",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "接示波器就跳闸",
+        "示波器打火",
+        "烧探头",
+        "刚断电测短路",
+        "大电容误判",
+        "非隔离",
+        "地环路"
+      ],
+      "related_components": [
+        "PROBE",
+        "POWER",
+        "C"
+      ],
+      "mechanism": "台式示波器 BNC 外壳直连大地（PE），若夹到非隔离电源（如阻容降压/AC-DC 热地）或非地参考点上，会直接通过大地形成大电流短路打火；另外万用表在板带电或大电容未放电完毕时测电阻，会短暂蜂鸣显示低阻造成假短路误判。",
+      "eda_clues": [
+        "涉及市电非隔离供电、浮地测量或大容量滤波电容刚断电即测阻值"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "【安全警示】先核查被测参考点与大地是否隔离（非隔离高压严禁直接夹台式示波器地夹）；测阻值前彻底断电，高压/大储能母线电容必须通过合适功率的泄放电阻放电（严禁直接金属短接拉弧），并用万用表电压档实测确认电压归零后，再正反表笔各测一次阻值观察充电趋势。",
+          "expected_if_true": "确认归零放电后，阻值随万用表表笔充电从低阻稳步爬升至 kΩ 以上，说明先前读数大概率是余电或大电容充电假象。",
+          "expected_if_false": "确认彻底无残压后，正反表笔仍稳定停在 <10Ω 不上升，支持存在真实低阻短路。"
+        }
+      ],
+      "repair": "非隔离/浮地测量必须使用高压差分探头或隔离电源，绝不可剪断示波器三脚插头地线冒险浮地。",
+      "revision": "在高压或非隔离板上用醒目丝印标出热地（HOT GND）与危险隔离边界。",
+      "false_positive_guard": "超大容值固态电容阵列（数千 µF）在普通万用表电阻档下可能蜂鸣数秒后才抬升，须耐心等读数稳定。",
+      "lab_escalation": null,
+      "verify": "采用隔离/差分探头或确认彻底无残压后规范复测，获得可重复的真实波形与阻值基线。"
+    },
+    {
+      "id": "FAB_SURFACE_ECM_DENDRITE",
+      "name": "板面电化学迁移 / 金属枝晶短路（Surface ECM / Dendrite）",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "电化学迁移",
+        "ECM",
+        "枝晶",
+        "Dendrite",
+        "潮湿短路",
+        "冷凝",
+        "表面结晶",
+        "发白",
+        "绿锈",
+        "洗板恢复"
+      ],
+      "related_components": [
+        "PCB",
+        "CONNECTOR",
+        "POWER",
+        "QFP"
+      ],
+      "mechanism": "在潮湿/冷凝水膜、直流电位差与板面残留离子污染（助焊剂/汗渍/盐雾）共同作用下，阳极金属（铜/锡/银）溶解并沿板面从阴极向阳极生长树枝状金属枝晶，造成表面高阻漏电甚至低阻短路（与内层玻纤界面的 CAF 及无湿纯锡压应力生长的锡须不同）。",
+      "eda_clues": [
+        "不同电位焊盘/细间距引脚处于潮湿工况、未涂三防漆或板面有返修助焊剂残留"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "显微镜检查相邻异电位焊盘表面有无羽毛状/树枝状金属析出或白绿盐渍；用无水 IPA/去离子水清洗并低温烘干后对比绝缘阻值。",
+          "expected_if_true": "镜下可见表面枝晶/结晶物，且清洗烘干后绝缘阻值显著回升，强支持板面电化学迁移（ECM）。",
+          "expected_if_false": "清洗烘干后漏电依旧且表面洁净，需转向排查器件漏电或内层 CAF。"
+        }
+      ],
+      "repair": "彻底清洗去除枝晶与离子残留并充分烘干，潮湿工况补涂三防漆。",
+      "revision": "加大异电位表面爬电距离、选用低卤高绝缘助焊剂、严控洗板洁净度并在户外/高湿产品涂覆三防漆。",
+      "verify": "清洗烘干并涂覆防护后，在湿热对照条件下复测相邻网络绝缘电阻持续保持高阻稳定。",
+      "false_positive_guard": "需区分三者：ECM 长在板面且依赖潮湿+偏压+离子；CAF 长在内层玻纤界面；锡须由纯锡内应力自发长出且不依赖潮湿偏压。",
+      "lab_escalation": "枝晶元素成分（Sn/Cu/Ag/Pb）与污染源追溯需 SEM-EDS 及离子色谱（IC）分析。"
+    },
+    {
+      "id": "PCB_RF_ANTENNA_DETUNE_KEEPOUT",
+      "name": "板载 Wi-Fi/BLE/RF 天线净空区未挖空或失谐导致信号极弱",
+      "domain": "pcb_layout",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "天线",
+        "Wi-Fi信号差",
+        "WiFi连不上",
+        "蓝牙距离短",
+        "BLE断连",
+        "RSSI低",
+        "净空区",
+        "RF",
+        "射频",
+        "50欧姆",
+        "匹配网络"
+      ],
+      "related_components": [
+        "ANT",
+        "RF",
+        "ESP32",
+        "BLE",
+        "WIFI",
+        "LORA"
+      ],
+      "mechanism": "PCB 倒 F 天线/蛇形天线/陶瓷天线正下方各层未按手册要求做全层净空挖空、天线贴近电池/金属外壳/大铜皮，或 50Ω 微带馈线未控阻抗且缺少 π 型匹配网络，导致天线中心频点严重偏离与回波损耗恶化，表现为贴脸才连得上、隔两米断连。",
+      "eda_clues": [
+        "核查射频模组天线投影区域全层是否禁铺铜/禁走线，及馈线是否预留 π 型匹配焊盘"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "将板子移出金属外壳并远离桌面金属物测试 RSSI，对比同模组官方开发板在同距离下的信号强度；检查天线净空区下方内层/底层是否有铜皮或电池覆盖。",
+          "expected_if_true": "同距离 RSSI 比参考板低 15~30dB 以上，且移离外壳/屏蔽物后明显改善，或设计上天线区存在铺铜遮挡。",
+          "expected_if_false": "RSSI 正常但仍频繁断连，转向排查射频发射脉冲供电塌陷或固件低功耗参数。"
+        }
+      ],
+      "repair": "首板若因馈线失配或净空不足，可尝试改接外置 IPEX/SMA 天线验证射频芯片本身是否正常。",
+      "revision": "严格按模组手册在天线投影区所有层设置 Keepout 全层挖空，按板厂叠层控 50Ω 共面波导并预留 π 型匹配元件位。",
+      "verify": "改版或调匹配后，在固定距离复测 RSSI 与丢包率达到参考板同等水平，有条件时测 S11 回波损耗 ≤ -10dB。",
+      "false_positive_guard": "部分模块出厂默认切换到了外置 IPEX 座位而非板载天线（由一颗 0Ω 电阻选通），务必先核对选通电阻位置。",
+      "lab_escalation": "天线谐振频点与阻抗匹配定量调试需矢量网络分析仪（VNA）及暗室 OTA 测试。"
+    },
+    {
+      "id": "PHY_RF_TX_PEAK_CURRENT_BROWNOUT",
+      "name": "Wi-Fi / 4G / LoRa 射频发射瞬间脉冲电流引起供电塌陷重启",
+      "domain": "device_physics",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "连WiFi就重启",
+        "发数据重启",
+        "发射重启",
+        "4G模组重启",
+        "ESP32重启",
+        "Brownout",
+        "峰值电流",
+        "联网掉电",
+        "射频掉电"
+      ],
+      "related_components": [
+        "ESP32",
+        "WIFI",
+        "4G",
+        "LORA",
+        "LDO",
+        "DCDC",
+        "C"
+      ],
+      "mechanism": "无线模组在扫描/校准/发射瞬间会产生持续数百微秒至数毫秒的 300mA~2A 脉冲电流（例如 ESP32 峰值 >500mA、4G Cat.1/GSM 峰值可达 1.5~2A）。若前级 LDO 限流不足、供电走线过细或模组引脚旁缺少大容量低 ESR 储能电容，VDD 瞬间跌破欠压阈值触发 Brown-out 重启。",
+      "eda_clues": [
+        "核查无线模组供电芯片最大输出电流、电源线宽及模组 VCC 引脚旁是否紧贴放置 100µF~470µF 储能电容"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用示波器设置下降沿触发（阈值略低于标称电压如 2.9V/3.4V）抓取无线模组联网/发射瞬间的 VCC 引脚波形；同时在模组 VCC-GND 引脚紧贴并焊一颗低 ESR 220µF~470µF 储能电容对照。",
+          "expected_if_true": "发射瞬间示波器捕到明显毫秒级电压深坑，并焊就近大容量低 ESR 电容或改用高电流外接电源后重启消失。",
+          "expected_if_false": "发射瞬间模组引脚电压平稳无跌落，转向排查固件协议栈溢出或看门狗。"
+        }
+      ],
+      "repair": "在模组电源引脚就近并焊低 ESR 钽电容/固态电解电容（如 220µF~470µF）并加粗电源跳线验证。",
+      "revision": "按射频峰值电流而非平均电流选型电源芯片（如 4G 模组配 ≥2A/3A Buck），模组电源脚紧贴配置大容值低 ESR 储能电容 + 高频小电容阵列。",
+      "verify": "在满功率连续发射/入网测试中，示波器复测模组 VCC 最低谷值高于欠压阈值且连续运行无 Brown-out 复位。",
+      "false_positive_guard": "仅看万用表平均电压/电流完全看不到毫秒级跌落，必须用示波器单次下降沿触发抓取。",
+      "lab_escalation": null
+    },
+    {
+      "id": "SCH_HOTPLUG_INRUSH_OVERVOLTAGE",
+      "name": "长供电线热插拔寄生电感 + MLCC 谐振过压尖峰击穿输入芯片",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "热插拔烧芯片",
+        "一插电就烧",
+        "拔插烧",
+        "输入击穿",
+        "过压尖峰",
+        "24V烧板",
+        "12V烧板",
+        "插电源炸",
+        "热插拔"
+      ],
+      "related_components": [
+        "DCDC",
+        "LDO",
+        "TVS",
+        "C",
+        "MLCC",
+        "POWER"
+      ],
+      "mechanism": "长电源线具有数微亨级寄生电感，带电热插拔瞬间与板端超低 ESR 的 MLCC 输入电容构成高 Q 值 LC 串联谐振回路，在输入端激起接近 2 倍输入电压的瞬态过冲（如 24V 电源热插拔瞬间尖峰可达 40~48V），直接击穿耐压裕量不足的 DC-DC/LDO。",
+      "eda_clues": [
+        "12V/24V/48V 输入端仅使用纯 MLCC 而无铝电解阻尼电容、TVS 或软启动限流电路"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "【安全优先】用高压/10X 示波器探头单次上升沿触发（触发电平设为 1.2×Vin），在拆掉易损后级或限压保护下抓取热插拔瞬间的 VIN 过冲峰值。",
+          "expected_if_true": "热插拔瞬间 VIN 出现远超标称电压（可达 1.6~2×Vin）的衰减振铃过冲，并焊一颗铝电解电容或 TVS 后尖峰明显削平。",
+          "expected_if_false": "VIN 上升平缓无明显过冲，转向排查电源反接、适配器输出漂移或感性负载反灌。"
+        }
+      ],
+      "repair": "在电源入口并联一颗较高 ESR 铝电解电容（如 47µF~100µF 起到 LC 阻尼作用）与合适钳位电压的 TVS 管。",
+      "revision": "12V 以上输入口标配 TVS 瞬态抑制二极管 + 电解阻尼电容（或专用电子保险丝/软启动电路），且 DC-DC 耐压保留 ≥1.5 倍裕量。",
+      "verify": "在最恶劣长线满压条件下重复热插拔测试 20 次，示波器复测 VIN 峰值严格低于全部输入器件绝对最大耐压。",
+      "false_positive_guard": "需区分热插拔过冲与普通电源极性反接，过冲多发生在接通瞬间且常伴随芯片 VIN 引脚击穿对地短路。",
+      "lab_escalation": null
+    },
+    {
+      "id": "SCH_REVERSE_POLARITY_TVS_PPTC",
+      "name": "输入保护器件选型失配（TVS 漏电发烫 / PPTC 误保护或压降过大）",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "TVS发烫",
+        "保险丝发烫",
+        "PPTC",
+        "自恢复保险丝",
+        "保护误动作",
+        "输入压降大",
+        "高温断电",
+        "漏电发热"
+      ],
+      "related_components": [
+        "TVS",
+        "FUSE",
+        "PPTC",
+        "D",
+        "POWER"
+      ],
+      "mechanism": "TVS 管截止电压 VRWM 低于最高工作电压（例如 5V 轨用了 VRWM=3.3V 或接近 5V 临界击穿管）导致常态雪崩漏电发烫；或自恢复保险丝（PPTC）保持电流 Ihold 未做高温降额（高温下保持电流减半）且跳变后内阻升高，引发正常负载下误断电或大压降。",
+      "eda_clues": [
+        "核对输入口 TVS 的 VRWM 与系统最高输入电压、PPTC 的 Ihold 及高温降额曲线"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "测保护器件两端电压降与温升；对比拆下 TVS 或短接 PPTC（在限流电源保护下）前后的输入电流与带载电压。",
+          "expected_if_true": "TVS 在正常电压下即发烫且拆下后静态电流骤降，或 PPTC 两端压降随温升急剧增大直至切断负载。",
+          "expected_if_false": "保护器件温升与压降极小，转向排查后级过流或稳压芯片故障。"
+        }
+      ],
+      "repair": "更换 VRWM 高于最高输入电压 10%~15% 的 TVS，或按最高环境温度重新选型更大保持电流的 PPTC/一次性保险丝。",
+      "revision": "明确标注电源入口最大稳态电压与最高环温，PPTC 按工作温度降额选型并关注其冷态/动作后最大电阻。",
+      "verify": "在最高输入电压与最高环温满载条件下复测，保护器件温升轻微、压降达标且持续稳定不误保护。",
+      "false_positive_guard": "PPTC 经历一次大电流短路保护后，冷却回位阻值仍可能比出厂高 1.5~2 倍，连续调试短路后应更换新件。",
+      "lab_escalation": null
+    },
+    {
+      "id": "PHY_BATTERY_BMS_CHARGER_LOCK",
+      "name": "锂电池充电管理报错不充电（NTC 异常 / 保护板过放锁死 / 路径管理压降）",
+      "domain": "device_physics",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "不充电",
+        "充不进电",
+        "充电灯闪烁",
+        "锂电池",
+        "BMS",
+        "TP4056",
+        "NTC",
+        "电池0V",
+        "过放保护",
+        "边充边放"
+      ],
+      "related_components": [
+        "CHARGER",
+        "BMS",
+        "BATTERY",
+        "NTC",
+        "PMIC"
+      ],
+      "mechanism": "充电芯片 TEMP/NTC 引脚悬空或未接匹配 B 值/阻值的 10kΩ 分压网络触发高低温保护停充；或新装锂电池保护板处于过放/运输锁死状态（端电压为 0V）需充电激活；或无独立电源路径管理（Power Path）边充边放时系统负载电流分流导致充电芯片无法正确判满（反复充电或误截止）。",
+      "eda_clues": [
+        "查充电 IC 的 TEMP/TS/NTC 脚分压电阻、PROG 充电电流设定电阻及电池座极性"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "测电池包离板开路电压、充电芯片 VIN/VBAT/TEMP(NTC)/PROG 引脚电压及充电状态指示脚（CHRG/STDBY）状态。",
+          "expected_if_true": "TEMP 脚电压超出手册允许窗口（常为 45%~80% VIN）、电池开路为 0V 锁死，或 PROG 脚电压异常停在涓流档。",
+          "expected_if_false": "充电引脚偏置全部正常但仍无电流，转向排查充电芯片虚焊、输入限流或电感/MOS 故障。"
+        }
+      ],
+      "repair": "按手册为 TEMP/NTC 补齐标准 10kΩ 分压电阻（或接真 NTC），用合规限流充电激活 0V 保护板后复测。",
+      "revision": "明确设计 NTC 分压网络与电池反接保护，边充边放场景选用带 Power Path 路径管理的充电芯片（如 BQ2407x/BQ256xx）。",
+      "verify": "接真实电池复测恒流/恒压充电电流、指示灯状态及满电截止行为均符合芯片手册规范。",
+      "false_positive_guard": "部分锂电池排线红黑正负极在不同厂家（如 JST-PH 2.0）定义完全相反，插电池前务必先核对实测极性！",
+      "lab_escalation": null
+    },
+    {
+      "id": "PHY_ADC_SOURCE_IMPEDANCE_NOISE",
+      "name": "高源阻抗直连 SAR ADC 导致采样保持充不满（读数偏低与多通道串扰）",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "ADC偏低",
+        "采样不准",
+        "通道串扰",
+        "分压采样",
+        "MΩ分压",
+        "采样时间",
+        "SAR ADC",
+        "读数跟着变",
+        "电池电压测不准"
+      ],
+      "related_components": [
+        "ADC",
+        "MCU",
+        "R",
+        "C",
+        "OPAMP"
+      ],
+      "mechanism": "为省静态功耗使用数百 kΩ~MΩ 级高阻分压电阻直接接入 MCU 内部 SAR ADC，而 ADC 采样开关导通时间极短，内部采样保持电容（Csamp）无法在窗口内经高源阻抗充满，造成实测电压系统性偏低，且多通道轮询切换时上一通道残余电荷串扰到下一通道。",
+      "eda_clues": [
+        "查 ADC 输入分压电阻阻值是否 >10kΩ~50kΩ 且缺少输入缓冲运放或足够大的滤波储能电容"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "保持硬件不变，在固件中将 ADC 采样周期（Sampling Time）拉长至最大，或在 ADC 引脚对地并联一颗 100nF C0G/X7R 电容对比前后读数及通道间串扰变化。",
+          "expected_if_true": "拉长采样时间或并接 100nF 电容后读数立刻向万用表真值收敛、多通道串扰大幅减弱，强支持源阻抗过高。",
+          "expected_if_false": "读数偏移与采样时间无关，转向排查 VREF 电压偏差、ADC 校准或漏电。"
+        }
+      ],
+      "repair": "在 ADC 输入脚对地并焊 10nF~100nF 储能电容（降低单次采样电荷抽取压降），同时固件拉长采样周期并降低轮询速率。",
+      "revision": "高阻分压进 ADC 前加低功耗轨到轨电压跟随器（运放缓冲），或改用低阻分压配合 MOS 开关受控采样。",
+      "verify": "在多通道全量程切换测试下，ADC 读数与高精度万用表对比误差落入设计精度指标，无通道串扰。",
+      "false_positive_guard": "加 100nF 电容虽可改善单次静态采样，但会形成低通 RC 限制动态信号带宽，高速信号采样必须改用运放缓冲。",
+      "lab_escalation": null
+    },
+    {
+      "id": "PHY_VREF_AVDD_NOISE_DRIFT",
+      "name": "模拟基准（VREF/AVDD）未独立滤波或直连数字电源导致采样跳动温漂",
+      "domain": "device_physics",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "ADC跳动",
+        "基准漂移",
+        "VREF",
+        "AVDD",
+        "VDDA",
+        "读数不稳定",
+        "亮灯ADC变",
+        "温漂",
+        "模拟底噪"
+      ],
+      "related_components": [
+        "ADC",
+        "DAC",
+        "VREF",
+        "MCU",
+        "FB"
+      ],
+      "mechanism": "MCU 的 VDDA/VREF+ 直接并入噪声大的数字 3V3（缺少磁珠/RC 独立滤波或独立低漂移基准源），当数字外设/LED/Wi-Fi 开关引起 3V3 轻微跌落数十毫伏时，所有以 3V3 为基准的 ADC 读数同步反向跳动或随温度漂移。",
+      "eda_clues": [
+        "查 VDDA/VREF+ 网络是否直接短接普通数字 3V3 而无滤波网络或外部基准芯片"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "开启/关闭板上大电流数字外设（如背光、LED、射频），同时用四位半以上万用表监测 VDDA/VREF+ 电压与 ADC 原始码值是否呈严格反比例同步跳变。",
+          "expected_if_true": "数字负载切换时 VREF+ 波动且 ADC 读数同步反向漂移，外接稳压基准源到 VREF+ 后读数立即稳定。",
+          "expected_if_false": "VREF+ 极度稳定但读数仍乱跳，转向排查模拟前端干扰、地弹或输入源噪声。"
+        }
+      ],
+      "repair": "在 VDDA/VREF+ 入口串接磁珠/10Ω 电阻并补焊就近 1µF+100nF 电容，或用外部参考基准（如 REF3030/TL431）验证。",
+      "revision": "高精度模拟系统采用独立低噪声 LDO 或低温漂基准源供 VREF+，VDDA 经独立 π 型滤波并单点参考模拟地。",
+      "verify": "在数字负载全开/全关切换与高低温测试下，复测 VREF+ 波动与 ADC 零点/满度漂移均满足设计指标。",
+      "false_positive_guard": "若被测传感器本身是比例输出型（Ratiometric，如惠斯通电桥/电位器直接由 VREF 供电），共用同一 VREF 反而会抵消电源漂移。",
+      "lab_escalation": null
+    },
+    {
+      "id": "PHY_INDUCTIVE_RELAY_MOTOR_EMI",
+      "name": "继电器/电磁阀/电机感性负载通断反电动势与电弧干扰致系统复位花屏",
+      "domain": "device_physics",
+      "tier": "common",
+      "board_class": "A_shoddy",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "继电器复位",
+        "继电器死机",
+        "电机干扰",
+        "电磁阀重启",
+        "花屏",
+        "死机",
+        "EMI",
+        "浪涌",
+        "电弧",
+        "反电动势",
+        "续流二极管"
+      ],
+      "related_components": [
+        "RELAY",
+        "MOTOR",
+        "SOLENOID",
+        "D",
+        "MCU",
+        "LCD"
+      ],
+      "mechanism": "继电器线圈或感性负载关断瞬间缺少续流二极管产生数百伏反电动势，或继电器触点切换交流/大电流感性负载产生强烈电弧高频电磁辐射（EFT 群脉冲），经空间或共电源/共地耦合进 MCU 复位脚、晶振或屏幕排线，导致一动作就死机、重启或花屏。",
+      "eda_clues": [
+        "查继电器线圈两端有无续流二极管、触点两端有无 RC 吸收/压敏电阻，以及强电/电机走线是否紧贴 MCU/晶振/屏幕排线"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断开继电器触点所接外部负载仅空载吸合线圈，对比“线圈通断”与“触点带载通断”哪个工况触发死机/复位，并用示波器监控 NRST 与 3V3 尖峰。",
+          "expected_if_true": "空载吸合即死机高度指向线圈缺续流或共电源跌落；仅带外部负载切换才死机则高度指向触点电弧 EMI 耦合。",
+          "expected_if_false": "继电器全程动作系统无异常，转向排查其他干扰源。"
+        }
+      ],
+      "repair": "线圈两端紧贴补焊续流二极管（如 1N4148/SS14），触点两端加装 RC 吸收网络（Snubber）或压敏电阻，MCU 复位脚就近加 100nF 电容与强上拉。",
+      "revision": "强电继电器/电机驱动区与弱电控制区物理隔离（光耦隔离 + 独立电源/地分区），屏幕与总线短走线并加共模扼流圈/TVS。",
+      "verify": "在满载感性负载下连续开关继电器/启停电机 100 次以上，复测系统零复位、零花屏且通信不丢包。",
+      "false_positive_guard": "直流大感性线圈单加普通二极管虽可钳位反压，但会略微延长继电器释放时间；快释放场景可采用“二极管 + 齐纳管”串联吸收。",
+      "lab_escalation": "系统级 EFT 群脉冲与辐射发射定量摸底需 EMC 实验室群脉冲发生器与暗室扫描。"
+    },
+    {
+      "id": "FW_FLASH_SD_POWER_LOSS_CORRUPT",
+      "name": "SPI Flash / SD 卡 / eMMC 缺上拉、电平域错或掉电写损坏致挂载失败",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "SD卡挂载失败",
+        "TF卡识别不到",
+        "Flash读不到",
+        "读ID失败",
+        "0xFFFFFF",
+        "0x000000",
+        "文件系统损坏",
+        "掉电丢数据",
+        "EMMC",
+        "QSPI"
+      ],
+      "related_components": [
+        "FLASH",
+        "SD",
+        "EMMC",
+        "SPI",
+        "MCU"
+      ],
+      "mechanism": "SDIO/TF 卡 CMD 与 DAT0~DAT3 缺少 10kΩ~47kΩ 上拉电阻、SPI Flash 的 HOLD#/WP# 脚悬空导致芯片处于挂起状态、总线时钟过高边沿畸变，或写操作中途突然断电未保护导致文件系统/扇区损坏，重启后无法挂载。",
+      "eda_clues": [
+        "核对 SPI Flash 的 WP#/HOLD# 是否明确上拉、SD 卡槽 CMD/DAT 线是否具备上拉及卡槽供电退耦"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "先用逻辑分析仪/示波器低速（如 ≤1MHz）读取 Flash JEDEC ID 或 SD 卡 CMD0/CMD8 响应，并实测 WP#/HOLD#/CS 与卡槽供电电压。",
+          "expected_if_true": "WP#/HOLD# 悬空偏低导致读回全 FF/00，或降速/补焊 SD 上拉后立刻成功读到芯片 ID 与初始化响应。",
+          "expected_if_false": "硬件能稳定读出 JEDEC ID/扇区但挂载报错，高度指向掉电导致的文件系统或数据损坏。"
+        }
+      ],
+      "repair": "将悬空的 WP#/HOLD# 补焊 10kΩ 上拉至 VDD，SD 卡数据/命令线补齐上拉，损坏介质重新格式化并用低速时钟验证。",
+      "revision": "规范配置存储芯片控制脚上拉与就近退耦，关键掉电写场景采用日志型/抗掉电文件系统（如 LittleFS）并增加掉电预警检测。",
+      "verify": "在目标工作频率下连续读写校验 10MB 以上数据且模拟多次断电重启后均能正常挂载与读回校验无误。",
+      "false_positive_guard": "SPI Flash 若之前被切入 QPI/4 字节地址模式而 MCU 软复位未发 Reset 序列，也会表现为读 ID 失败（需先发 0x66+0x99 软件复位或彻底断电）。",
+      "lab_escalation": null
+    },
+    {
+      "id": "SCH_USB_ENUM_DP_DM_PULL_ESD",
+      "name": "USB 2.0 枚举失败（未知 USB 设备：D+/D- 反接、缺上拉、时钟超差或高容 ESD）",
+      "domain": "schematic",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "未知USB设备",
+        "无法识别USB",
+        "描述符请求失败",
+        "USB枚举失败",
+        "D+",
+        "D-",
+        "1.5k上拉",
+        "48MHz",
+        "USB不识别"
+      ],
+      "related_components": [
+        "USB",
+        "MCU",
+        "ESD",
+        "TVS",
+        "XTAL"
+      ],
+      "mechanism": "USB 2.0 Full-Speed（12Mbps）要求 D+ 具备 1.5kΩ 上拉到 3.3V（部分 MCU 内置、老型号如 STM32F103 需外置）、48MHz USB 时钟精度须优于 ±0.25%（仅用内部 HSI 常超差）、D+/D- 不能接反，且保护用 ESD 管寄生电容过高（如误用几十 pF 电源 TVS）会严重劣化高速边沿导致枚举失败。",
+      "eda_clues": [
+        "查 D+/D- 线序、1.5kΩ 上拉电阻、串联匹配电阻（部分需 22Ω）及 ESD 器件结电容规格"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "插上电脑后测量 D+ 与 D- 静态电压（全速设备插上瞬间 D+ 应拉高至 ~3.0~3.3V、D- 为 0V），核对 48MHz 时钟源是否来自外部 HSE，并可临时拆掉 D+/D- 上可疑 TVS/ESD 管对比是否能正常枚举。",
+          "expected_if_true": "D+ 未被拉高（缺 1.5kΩ 上拉或 D+/D- 接反），或拆掉高容值 TVS / 切换外部 HSE 时钟后电脑立即识别出设备。",
+          "expected_if_false": "D+ 正常拉高且时钟合规仍报描述符请求失败，转向排查固件 USB 描述符、堆栈不足或供电跌落。"
+        }
+      ],
+      "repair": "按芯片要求补焊 D+ 1.5kΩ 上拉、交叉修正接反的 D+/D-、改用超低结电容 USB 专用 ESD（<1pF 如 USBLC6-2SC6）并启用外部晶振时钟。",
+      "revision": "USB D+/D- 按 90Ω 差分控线、选用专用于高速接口的 <1pF ESD 阵列并在原理图确认 MCU 是否内置 1.5kΩ 上拉。",
+      "verify": "在多台主机与不同线缆上反复热插拔 10 次均秒速枚举成功，持续传输数据无断连或报错。",
+      "false_positive_guard": "不少 USB-C 数据线是纯充电线（内部根本没连 D+/D- 芯线），排查 USB 枚举失败前务必先换一根已知可传数据的线！",
+      "lab_escalation": null
+    },
+    {
+      "id": "ASM_CONNECTOR_FPC_FRETTING",
+      "name": "FPC 排线/接插件翻面错位、未插到底或触点氧化微动腐蚀",
+      "domain": "assembly",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "虚焊",
+      "symptom_keywords": [
+        "FPC",
+        "排线",
+        "接插件",
+        "插反",
+        "上下接反",
+        "屏幕不亮",
+        "摄像头不通",
+        "接触不良",
+        "氧化",
+        "微动腐蚀"
+      ],
+      "related_components": [
+        "CONNECTOR",
+        "FPC",
+        "J",
+        "LCD",
+        "CAMERA"
+      ],
+      "mechanism": "FPC 座子选错了上接/下接（Top/Bottom Contact）或排线同向/反向（A/B 型）导致 1 脚到 N 脚全部镜像倒序；或翻盖式 FPC 座未完全锁紧；或镀锡廉价接插件在振动环境中发生微动氧化腐蚀（Fretting Corrosion）导致接触电阻飙升与间歇断连。",
+      "eda_clues": [
+        "核对 FPC 座子手册 1 脚方向、上下触点类型与排线金手指朝向"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "断电对照座子与排线 1 脚定义，用万用表通断档从排线远端测量关键电源/地脚是否与主板对应网络导通，并检查座子触点是否发黑/弹性疲劳。",
+          "expected_if_true": "1 脚与 N 脚完全镜像反接，或拔插清洁/压紧锁扣后导通电阻显著下降、外设恢复点亮。",
+          "expected_if_false": "排线两端逐脚低阻导通且顺序正确，转向排查外设驱动时序或供电。"
+        }
+      ],
+      "repair": "更换同向/反向匹配排线或清洁氧化触点，受损/弹性失效的 FPC 座须整体更换。",
+      "revision": "在 PCB 丝印明确标出 FPC 1 脚编号与“金手指朝上/朝下”提示，振动或高插拔场景选用镀金接插件（避免锡-金混配加速电偶腐蚀）。",
+      "verify": "重新锁紧排线后复测各路供电与信号低阻导通，轻晃线束无闪烁或断连。",
+      "false_positive_guard": "锡镀层公头与金镀层母座混配在温湿振动下极易加速微动腐蚀，即使初期导通正常也会在数周后失效。",
+      "lab_escalation": "接插件接触面微动氧化层与镀层磨损分析需实验室 SEM-EDS 验证。"
+    },
+    {
+      "id": "PHY_ALUMINUM_CAP_DRYOUT_ESR",
+      "name": "铝电解电容高温干涸或低温 ESR 飙升导致纹波剧增/低温不开机",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "其他",
+      "symptom_keywords": [
+        "电解电容",
+        "鼓包",
+        "干涸",
+        "低温不开机",
+        "低温重启",
+        "冬天不启动",
+        "老化纹波大",
+        "ESR升高"
+      ],
+      "related_components": [
+        "C",
+        "DCDC",
+        "POWER"
+      ],
+      "mechanism": "液态铝电解电容长期处于高温/大纹波电流工况会电解液干涸（容值骤降、ESR 飙升数倍至数十倍），或普通液态铝电解在 -20℃~-40℃ 低温下电解液黏度剧增、ESR 飙升 10 倍以上，导致开关电源环路失稳、输出纹波爆表或低温无法启动。",
+      "eda_clues": [
+        "检查高温器件旁是否摆放 85℃ 普通液态电解电容，或产品需在低温工况工作"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "检查电解电容顶部防爆阀是否鼓包/漏液；用冷喷或温箱对比常温与低温下电源输出纹波，或拆下用 LCR 表在 100kHz 下测 ESR 与容值。",
+          "expected_if_true": "电容 ESR 远超规格书上限或低温下纹波暴增导致掉电，并联/更换低 ESR 固态聚合物电容后彻底恢复。",
+          "expected_if_false": "ESR 与容值在全温区均合规，转向排查其他器件低温特性（如晶振/电池）。"
+        }
+      ],
+      "repair": "更换 105℃ 长寿命低 ESR 电解电容或固态导电聚合物电容（如铝聚合物/钽聚合物）。",
+      "revision": "宽温（-40℃~+85℃）与开关电源滤波优先选用固态聚合物电容或高耐压 MLCC 组合，电解电容远离功率热源。",
+      "verify": "在目标高低温极限条件下复测冷启动与满载纹波均达标稳定。",
+      "false_positive_guard": "普通万用表电容档只在极低频率下测容量，干涸初期可能容量尚可但 100kHz ESR 已恶化十倍，需测高频 ESR 或实测替换验证。",
+      "lab_escalation": null
+    },
+    {
+      "id": "PHY_OPTOCOUPLER_CTR_AGING",
+      "name": "光耦电流传输比（CTR）裕量不足、速度过慢或衰减导致隔离通信丢脉冲",
+      "domain": "device_physics",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "设计缺陷",
+      "symptom_keywords": [
+        "光耦",
+        "隔离通信",
+        "CTR",
+        "边沿太慢",
+        "PC817",
+        "丢脉冲",
+        "串口隔离乱码",
+        "高温失灵",
+        "脉冲畸变"
+      ],
+      "related_components": [
+        "OPTO",
+        "U",
+        "ISOLATOR"
+      ],
+      "mechanism": "普通低速晶体管光耦（如 PC817）开关时间达数微秒至数十微秒，误用于几十 kbps 以上串口/PWM 会造成严重脉宽畸变；此外光耦 CTR 离散度大且随温度与老化衰减 30%~50%，若限流电阻偏大或上拉阻值过小，输出无法拉到有效低电平。",
+      "eda_clues": [
+        "查光耦型号带宽规格、输入 LED 驱动电流 IF 及输出端上拉电阻阻值"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "分别用示波器观察光耦输入端与输出端波形的上升/下降时间及高/低电平，并按实测 IF 与上拉电流核对最小 CTR 裕量（建议保留 ≥2 倍裕量）。",
+          "expected_if_true": "输出波形呈严重三角波/拖尾、低电平拉不下去或脉宽严重失真，降低通信速率或加大 IF/增大上拉电阻后波形恢复正常。",
+          "expected_if_false": "光耦输出方波陡峭、电平完全达标，转向排查隔离侧电源或协议配置。"
+        }
+      ],
+      "repair": "在 LED 额定电流内适当减小输入限流电阻或增大输出上拉电阻；高速通信须更换高速光耦（如 6N137）或数字隔离器。",
+      "revision": "数字通信隔离（>9600bps）优先选用高速光耦或电容/磁耦数字隔离器（如 ADuM/NSi/CA-IS 系列），并按最差最小 CTR 与老化系数留足 2 倍裕量。",
+      "verify": "在目标最高波特率及高温下复测隔离输出波形边沿清晰、高低电平合规且长时通信零误码。",
+      "false_positive_guard": "测量光耦隔离两侧波形时，严禁用同一台示波器的两个共地无源探头同时夹原边地与副边地，否则会直接击穿隔离或短路！",
+      "lab_escalation": null
+    },
+    {
+      "id": "FAB_BGA_PAD_CRATERING",
+      "name": "BGA 焊盘坑裂（Pad Cratering：无铅脆性基材树脂撕裂）",
+      "domain": "fab_reliability",
+      "tier": "niche",
+      "board_class": "B_broken",
+      "category": "其他",
+      "symptom_keywords": [
+        "焊盘坑裂",
+        "Pad Cratering",
+        "跌落开路",
+        "拧螺丝开路",
+        "ICT测试坏",
+        "分板坏",
+        "BGA角部断连",
+        "无铅脆裂"
+      ],
+      "related_components": [
+        "BGA",
+        "SOC",
+        "FPGA",
+        "PCB"
+      ],
+      "mechanism": "无铅焊料刚度高且高 Tg/无卤基材树脂偏脆，在分板、ICT 针床下压、装壳拧螺丝或跌落弯曲时，应力集中于 BGA 四角焊盘，将焊盘下方铜皮连同树脂基材一起拉出杯状微裂纹，扯断连接焊盘的细走线，呈现静态难察觉、受力即开路的隐蔽故障。",
+      "eda_clues": [
+        "大尺寸 BGA 靠近板边、安装螺丝孔或缺少角部非功能焊盘加固/底部填充（Underfill）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "记录装壳拧螺丝/微弯板前后的角部信号通断或边界扫描结果，并排查 BGA 四角邻近走线是否随轻微机械应力出现阻值跳变。",
+          "expected_if_true": "故障集中在 BGA 四角网络且高度与装配弯曲/跌落事件相关，常规补焊回流难以根治。",
+          "expected_if_false": "故障对机械应力不敏感且受温度主导，转向排查枕头效应（HiP）或芯片热保护。"
+        }
+      ],
+      "repair": "单板若仅表层微裂难靠普通回流可靠修复，需排查装配夹具应力并更换无损单板。",
+      "revision": "BGA 远离安装孔/分板边并增加加强筋，角部焊盘加泪滴与适当改用阻焊限定焊盘（SMD），高跌落需求采用底部填充胶（Underfill）。",
+      "verify": "优化结构支撑与工艺后，样板通过跌落/装配应变测试（应变仪监测 <500µε）且功能全检通过。",
+      "false_positive_guard": "Pad Cratering 发生在铜焊盘下方的树脂内部，2D/3D X-Ray 通常完全看不到树脂裂纹，极易被误判为正常。",
+      "lab_escalation": "Pad Cratering 确诊必须送 FA 实验室执行染色撬拔（Dye-and-Pry）或角部微切片显微观察。"
+    },
+    {
+      "id": "MEAS_ALIASING_OR_BURDEN_VOLTAGE",
+      "name": "示波器欠采样混叠假波形（Aliasing）或万用表测流内阻压降（Burden Voltage）",
+      "domain": "measurement_artifact",
+      "tier": "niche",
+      "board_class": "A_shoddy",
+      "category": "其他",
+      "symptom_keywords": [
+        "混叠",
+        "假波形",
+        "采样率",
+        "串万用表不开机",
+        "测电流重启",
+        "测电流掉电",
+        "Burden Voltage",
+        "mA档压降",
+        "假低频"
+      ],
+      "related_components": [
+        "PROBE",
+        "MULTIMETER",
+        "POWER",
+        "MCU"
+      ],
+      "mechanism": "两类常见仪器误导：① 示波器时基拉得过长导致实际采样率低于奈奎斯特频率，高频开关纹波/时钟被混叠成莫名其妙的“低频慢振荡”；② 串接万用表 µA/mA 档测低功耗/物联网板电流时，表内大取样电阻（几 Ω 至上百 Ω）在板子上电或射频脉冲拉流瞬间产生数百 mV~数 V 压降（Burden Voltage），直接把正常板子拖到欠压重启。",
+      "eda_clues": [
+        "仅在串接万用表测电流时不开机/重启，或示波器缩放时基后波形频率跟着突变"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "若怀疑假波形：缩短示波器水平时基并开启高采样率/峰值检测模式，观察波形频率是否随之突变；若怀疑测流掉电：对比串入 µA/mA 档、切至 10A 低阻档以及直接短接表笔后板子是否立刻正常启动。",
+          "expected_if_true": "改变时基后“低频波形”频率突变（混叠），或撤掉万用表 µA/mA 档 / 改用 10A 档或毫欧分流器后板子立刻恢复正常（压降效应）。",
+          "expected_if_false": "高采样率下波形真实稳定，且撤掉万用表后板子依旧掉电，确认为真实电路问题。"
+        }
+      ],
+      "repair": "测带脉冲电流的低功耗板须使用专用低内阻电流分析仪（如 Nordic PPK2）、毫欧分流电阻+差分放大器，或先短接跨接表笔待启动完成后再断开切入测静态电流。",
+      "revision": "在电源主干预留标准测流跳线针，方便使用低阻分流器或专业功耗分析仪测试。",
+      "verify": "改用高采样率/峰值检测及低内阻测流方式复测，波形频率随缩放保持一致且被测板供电稳定不重启。",
+      "false_positive_guard": "低功耗 MCU 休眠时电流仅微安级，但在唤醒瞬间拉几十毫安，用 µA 档直接串联几乎必然因 Burden Voltage 造成反复重启。",
+      "lab_escalation": null
+    }
+  ]
+}

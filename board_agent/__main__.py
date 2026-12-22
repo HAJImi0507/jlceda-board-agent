@@ -18,7 +18,7 @@ def load(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def model_choice(case, facts, actions, evidence, provider_mode="dsh"):
+def model_choice(case, facts, actions, evidence, provider_mode="dsh", provider_config=None):
     """Ask the configured model to pick the most discriminating next check.
 
     The model runs through the patched driver with an explicit empty tool list,
@@ -26,7 +26,7 @@ def model_choice(case, facts, actions, evidence, provider_mode="dsh"):
     the only line of defence.
     """
     try:
-        provider = build(provider_mode)
+        provider = build(provider_mode, provider_config)
     except ProviderError as exc:
         raise ValueError(f"{exc} 或使用 --offline 复算。") from exc
     points = {k: {"pad": v["pad"], "net": v["net"]}
@@ -58,7 +58,7 @@ def model_choice(case, facts, actions, evidence, provider_mode="dsh"):
     raise ValueError("模型返回了未列入本轮的检查项")
 
 
-def diagnose(path, additions, offline, provider_mode="dsh"):
+def diagnose(path, additions, offline, provider_mode="dsh", provider_config=None):
     path = Path(path)
     case = load(path)
     kind = case["kind"]
@@ -110,7 +110,16 @@ def diagnose(path, additions, offline, provider_mode="dsh"):
                 raise ValueError(f"未知补测字段 {name}")
             if name == "retest":
                 slot = RETEST_CAPTURE[kind]
-                retest_binding = {"capture": slot, "sha256": capture_sha.get(slot),
+                declared_sha = value.get("capture_sha256") if isinstance(value, dict) else None
+                current_sha = capture_sha.get(slot)
+                if declared_sha and current_sha and declared_sha != current_sha:
+                    notes.pop("retest", None)
+                    evidence.pop("retest", None)
+                    issues["retest"] = (f"复测记录绑定的 {slot} 波形哈希与当前文件不匹配，"
+                                        "旧复测记录已作废，请用当前波形重新复测。")
+                    retest_binding = None
+                    continue
+                retest_binding = {"capture": slot, "sha256": declared_sha or current_sha,
                                   "file": input_path.name}
             notes[name] = value
             evidence[name] = {"file": input_path.name, "value": value}
@@ -136,7 +145,8 @@ def diagnose(path, additions, offline, provider_mode="dsh"):
     elif offline:
         action, reason = actions[0], "按程序默认顺序选择（离线模式）。"
     else:
-        action, reason, trace = model_choice(case, facts, actions, evidence, provider_mode)
+        action, reason, trace = model_choice(case, facts, actions, evidence, provider_mode,
+                                             provider_config=provider_config)
         engine = f"{trace.get('provider')} / {trace.get('model')}"
     return {"case": case["id"], "symptom": case["symptom"], "source": case["source"],
             "engine": engine,

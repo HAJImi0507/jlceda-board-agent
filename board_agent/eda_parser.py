@@ -39,8 +39,15 @@ POWER_NODES = re.compile(
     r"^(?:SW|LX|BOOT|VOUT|FB|EN|VIN|3V3|3V3_?.*|5V|5V0|5V_?.*|VDD|VCC|1V8|1V2|12V|24V|VBUS)$",
     re.I,
 )
+SUPPLY_RAIL_NET = re.compile(
+    r"^(?:VOUT|VIN|3V3(?:_.*)?|5V0?(?:_.*)?|VDD(?:[A-Z0-9_]*)?|VCC(?:[A-Z0-9_]*)?|AVDD|VDDA|1V8|1V2|12V|24V|VBUS)$",
+    re.I,
+)
 # Geometric hint only — never presented as a specification limit.
 DECOUPLING_HINT_MIL = 400.0
+DECOUPLING_HINT_MM = round(DECOUPLING_HINT_MIL * 0.0254, 2)
+NARROW_POWER_MIL = 12.0
+NARROW_POWER_MM = 0.30
 
 DESIGN_SUFFIXES = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2", ".esch", ".epcb",
                    ".esym", ".efoo"}
@@ -476,8 +483,20 @@ def _read_v3(raw: bytes):
         meta = block["meta"]
         domain = meta.get("docType")
         records = {}
+        def _entry_sort_key(entry):
+            ticket, order, _typ, hdr, _body = entry
+            client = hdr.get("client")
+            has_client = 1 if client is not None else 0
+            # Same ticket tie-breaker: smaller client wins (so apply larger client first).
+            if isinstance(client, (int, float)) and not isinstance(client, bool):
+                return (ticket, has_client, 0, -client, order)
+            if isinstance(client, str):
+                # Lexicographically smaller client wins -> sort descending by string codepoints.
+                return (ticket, has_client, 1, tuple(-ord(ch) for ch in client), order)
+            return (ticket, 0, 2, 0, order)
+
         for ticket, order, typ, header, body in sorted(block["entries"],
-                                                       key=lambda e: (e[0], e[1])):
+                                                       key=_entry_sort_key):
             if typ == "DELETE_DOC":
                 payload = {}
                 if body:
@@ -492,9 +511,9 @@ def _read_v3(raw: bytes):
                     deleted.add(payload.get("uuid") or payload.get("docUuid")
                                 or payload.get("documentUuid") or uuid)
                 continue
-            key = (typ, header.get("id", ""))
+            raw_id = header.get("id", "")
             if not body:
-                records.pop(key, None)
+                records.pop((typ, raw_id), None)
                 continue
             try:
                 item = json.loads(body)
@@ -502,12 +521,19 @@ def _read_v3(raw: bytes):
                 raise ParseError(f"记录 {typ} 内容无法解析：{exc}") from exc
             # An explicit null or empty string is a deletion marker, not a value.
             if item is None or item == "":
-                records.pop(key, None)
+                records.pop((typ, raw_id), None)
                 continue
             if isinstance(item, dict):
-                records[key] = item
+                key_id = raw_id
+                # V3 PAD_NET records may share component id as header.id while
+                # differentiating pads via padNum / padNumber / pin in the body.
+                if typ == "PAD_NET" and not (isinstance(raw_id, str) and raw_id.startswith("[")):
+                    pad_num = item.get("padNum") or item.get("padNumber") or item.get("pin")
+                    if pad_num not in (None, ""):
+                        key_id = f"{raw_id}::{pad_num}"
+                records[(typ, key_id)] = item
             else:
-                records.pop(key, None)
+                records.pop((typ, raw_id), None)
         out.append((domain, uuid, meta, records))
     return [d for d in out if d[1] not in deleted]
 
@@ -698,11 +724,12 @@ def parse_symbol(raw: bytes) -> tuple[str, list]:
     return uuid, result[uuid]
 
 
-def parse_footprint(raw: bytes) -> tuple[str, dict]:
-    """Return ``(uuid, {pad_id: {...}})`` for one ``.efoo`` / footprint document."""
-    pads = {}
-    uuid = ""
+def parse_footprints(raw: bytes) -> dict[str, dict]:
+    """Return ``{footprint_uuid: {pad_id: {...}}}`` for all footprints in ``raw``."""
+    out: dict[str, dict] = {}
     if _is_v2(raw):
+        pads = {}
+        uuid = ""
         for row, _, _ in _split_records(raw):
             if not isinstance(row, list) or not row:
                 continue
@@ -711,17 +738,36 @@ def parse_footprint(raw: bytes) -> tuple[str, dict]:
             elif row[0] == "PAD" and len(row) > 7:
                 pads[row[1]] = {"number": str(row[5]), "x": row[6], "y": row[7],
                                 "rotation": row[8] if len(row) > 8 else 0}
-        return uuid, pads
+        if uuid or pads:
+            out[uuid] = pads
+        return out
     for domain, doc_uuid, meta, records in _read_v3(raw):
         if domain != "FOOTPRINT":
             continue
-        uuid = doc_uuid or uuid
+        pads = {}
         for (typ, oid), item in records.items():
             if typ != "PAD":
                 continue
-            pads[oid] = {"number": str(item.get("number") or item.get("padNumber") or ""),
-                         "x": item.get("x", 0), "y": item.get("y", 0),
-                         "rotation": item.get("rotation", 0)}
+            num = item.get("number")
+            if num in (None, ""):
+                num = item.get("padNumber")
+            if num in (None, ""):
+                num = item.get("num")
+            px = item.get("x") if item.get("x") is not None else item.get("centerX", 0)
+            py = item.get("y") if item.get("y") is not None else item.get("centerY", 0)
+            rot = item.get("rotation") if item.get("rotation") is not None else (item.get("angle") or 0)
+            pads[oid] = {"number": str(num if num is not None else ""),
+                         "x": px, "y": py, "rotation": rot}
+        out[doc_uuid or ""] = pads
+    return out
+
+
+def parse_footprint(raw: bytes) -> tuple[str, dict]:
+    """Return ``(uuid, {pad_id: {...}})`` for one ``.efoo`` / footprint document."""
+    all_fps = parse_footprints(raw)
+    if not all_fps:
+        return "", {}
+    uuid, pads = next(iter(all_fps.items()))
     return uuid, pads
 
 
@@ -812,9 +858,12 @@ def build_pcb_document(domain, uuid, records_or_rows, *, identity, title="",
                 continue
             a = {**(item.get("attrs") or {}), **attrs.get(oid, {})}
             x, y = _position(item)
+            rot = item.get("rotation")
+            if rot is None:
+                rot = item.get("angle", 0)
             doc.components[oid] = Component(
                 id=oid, ref=a.get("Designator"), domain=domain, document_uuid=uuid,
-                x=x, y=y, rotation=item.get("rotation", 0) or 0,
+                x=x, y=y, rotation=rot or 0,
                 mirror=bool(item.get("isMirror")),
                 layer=doc.layers.get(str(item.get("layerId"))),
                 value=a.get("Value"), part=a.get("Manufacturer Part"),
@@ -822,14 +871,32 @@ def build_pcb_document(domain, uuid, records_or_rows, *, identity, title="",
         # Pass 2: everything that references a component.
         for (typ, oid), item in records.items():
             if typ == "PAD_NET":
-                try:
-                    key = json.loads(oid) if isinstance(oid, str) else oid
-                except json.JSONDecodeError:
-                    key = [None, oid, ""]
-                comp = doc.components.get(key[1]) if len(key) > 1 else None
-                if comp is not None:
-                    comp.pads[str(key[2])] = {"pad_id": item.get("padId"),
-                                              "net": item.get("padNet"), "xy": None}
+                comp_id, pin_num = None, ""
+                if isinstance(oid, str) and "::" in oid and not oid.startswith("["):
+                    comp_id, pin_num = oid.split("::", 1)
+                else:
+                    try:
+                        key = json.loads(oid) if isinstance(oid, str) else oid
+                    except json.JSONDecodeError:
+                        key = [None, oid, ""]
+                    if isinstance(key, list) and len(key) > 1:
+                        comp_id = key[1]
+                        pin_num = str(key[2]) if len(key) > 2 else ""
+                    else:
+                        comp_id = oid
+                comp_id = item.get("compId") or item.get("componentId") or item.get("parentId") or comp_id
+                if not pin_num:
+                    raw_pin = item.get("padNum")
+                    if raw_pin in (None, ""):
+                        raw_pin = item.get("padNumber")
+                    if raw_pin in (None, ""):
+                        raw_pin = item.get("pin")
+                    pin_num = str(raw_pin if raw_pin is not None else "")
+                comp = doc.components.get(comp_id)
+                if comp is not None and pin_num != "":
+                    net_val = item.get("padNet") or item.get("netName") or item.get("net")
+                    comp.pads[pin_num] = {"pad_id": item.get("padId") or item.get("id"),
+                                          "net": net_val, "xy": None}
             elif typ in ("LINE", "ARC") and item.get("netName"):
                 start = (item.get("startX", 0), item.get("startY", 0))
                 end = (item.get("endX", 0), item.get("endY", 0))
@@ -839,8 +906,11 @@ def build_pcb_document(domain, uuid, records_or_rows, *, identity, title="",
                                         doc.layers.get(str(item.get("layerId"))),
                                         item.get("width"), start, end, angle, length))
             elif typ == "VIA" and item.get("netName"):
+                diam = item.get("diameter")
+                if diam is None:
+                    diam = item.get("viaDiameter")
                 doc.vias.append(Via(oid, item.get("netName"), item.get("centerX", 0),
-                                    item.get("centerY", 0), item.get("diameter")))
+                                    item.get("centerY", 0), diam))
             elif typ == "POUR":
                 doc.pours.append({"id": oid, "net": item.get("netName"),
                                   "layer": doc.layers.get(str(item.get("layerId")))})
@@ -942,6 +1012,27 @@ def build_sch_document(domain, uuid, records_or_rows, *, identity, title="",
                 points_by_group[item["lineGroup"]].extend([a, b])
                 if a != b:
                     segments_by_group[item["lineGroup"]].append((a, b))
+            elif typ == "WIRE":
+                dots = item.get("dots") or item.get("points") or []
+                polys = []
+                if isinstance(dots, list) and dots:
+                    if isinstance(dots[0], list):
+                        polys = dots
+                    elif len(dots) >= 4:
+                        polys = [dots]
+                w_segs, w_pts = [], []
+                for poly in polys:
+                    if isinstance(poly, list) and len(poly) >= 2:
+                        if isinstance(poly[0], dict):
+                            pts = [(p.get("x", 0), p.get("y", 0)) for p in poly]
+                        else:
+                            pts = [(poly[i], poly[i + 1]) for i in range(0, len(poly) - 1, 2)]
+                        w_pts.extend(pts)
+                        w_segs.extend((a, b) for a, b in zip(pts, pts[1:]) if a != b)
+                w_net = item.get("net") or item.get("netName") or attrs.get(oid, {}).get("NET")
+                if w_segs or w_pts:
+                    wire_groups.append({"id": oid, "net": w_net,
+                                        "segments": w_segs, "points": w_pts})
             elif typ in ("NETLABEL", "NETPORT", "POWER"):
                 x, y = _position(item)
                 labels.append({"id": oid, "net": item.get("net") or item.get("netName")
@@ -977,14 +1068,23 @@ def _resolve_schematic_pins(doc: Document, symbols: dict):
             union.union(a, b)
         vertices.extend(group.get("points", ()))
     # Vertices that coincide within tolerance belong to the same electrical node.
+    # Inspect the 3x3 neighborhood of grid buckets so points straddling a
+    # cell boundary (e.g., 0.24 vs 0.26 at EPSILON=0.5) are still merged.
     buckets = defaultdict(list)
     for point in vertices:
-        buckets[(round(point[0] / EPSILON), round(point[1] / EPSILON))].append(point)
-    for key, points in buckets.items():
-        base = points[0]
-        for other in points[1:]:
-            if math.dist(base, other) <= EPSILON:
-                union.union(base, other)
+        buckets[(int(math.floor(point[0] / EPSILON)), int(math.floor(point[1] / EPSILON)))].append(point)
+    for (bx, by), points in list(buckets.items()):
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if (dx, dy) < (0, 0):
+                    continue
+                neighbors = buckets.get((bx + dx, by + dy))
+                if not neighbors:
+                    continue
+                for a in points:
+                    for b in neighbors:
+                        if a != b and math.dist(a, b) <= EPSILON:
+                            union.union(a, b)
     # T junctions: a vertex sitting in the interior of a segment joins both ends.
     for a, b, _ in segments:
         for point in vertices:
@@ -1030,7 +1130,9 @@ def _resolve_schematic_pins(doc: Document, symbols: dict):
     names = defaultdict(set)
     for group in doc.wires:
         if group.get("net") and group["segments"]:
-            names[union.find(group["segments"][0][0])].add(group["net"])
+            for seg_a, seg_b in group["segments"]:
+                names[union.find(seg_a)].add(group["net"])
+                names[union.find(seg_b)].add(group["net"])
     for label in doc.labels:
         if not label.get("xy") or label["xy"][0] is None:
             continue
@@ -1086,20 +1188,24 @@ def name_schematic_nets_from_pcb(ir: BoardIR):
                 if len(candidates) != 1:
                     continue
                 pcb_comp = candidates[0]
+                pin_nodes = getattr(doc, "_pin_nodes", {})
                 for number, point in comp.pin_points.items():
                     pad = pcb_comp.pads.get(number)
                     if not pad or not pad.get("net"):
                         continue
-                    root = union.find(tuple(point))
+                    node = pin_nodes.get((comp.id, number), tuple(point))
+                    root = union.find(node)
                     # Only fill nets the sheet itself never named; never override a
                     # schematic net label with a PCB net that merely happens to match.
                     if root not in names:
                         names[root] = {pad["net"]}
+            pin_nodes = getattr(doc, "_pin_nodes", {})
             for comp in doc.components.values():
                 for number, point in comp.pin_points.items():
                     if comp.pins.get(number):
                         continue
-                    found = names.get(union.find(tuple(point)))
+                    node = pin_nodes.get((comp.id, number), tuple(point))
+                    found = names.get(union.find(node))
                     if not found:
                         continue
                     if len(found) > 1:
@@ -1276,18 +1382,20 @@ def parse_document(name: str, raw: bytes, meta: dict | None = None) -> BoardIR:
                 for sym_uuid, pins in parse_symbols(raw).items():
                     ir.symbols[sym_uuid or uuid] = pins
             elif domain == "FOOTPRINT":
-                fp_uuid, pads = parse_footprint(raw)
-                ir.footprints[fp_uuid or uuid] = pads
+                for fp_uuid, pads in parse_footprints(raw).items():
+                    ir.footprints[fp_uuid or uuid] = pads
             elif domain in ("SCH", "SCH_PAGE"):
                 ir.add(build_sch_document("SCH_PAGE", uuid, records, identity=identity,
                                           title=title, symbols=ir.symbols,
                                           version=str(doc_meta.get("version", "unknown"))))
             else:
                 ir.warnings.append(f"{name} 中的 {domain} 文档未纳入诊断。")
-    # Symbols may arrive after the pages that reference them.
+    # Symbols and footprints may arrive after the pages that reference them.
     for doc in ir.documents:
         if doc.domain in ("SCH", "SCH_PAGE"):
             _resolve_schematic_pins(doc, ir.symbols)
+        elif doc.domain == "PCB" and ir.footprints:
+            _attach_pad_positions(doc, ir.footprints)
     name_schematic_nets_from_pcb(ir)
     ir.warnings.extend(ir.cross_board_warnings())
     return ir
@@ -1361,6 +1469,8 @@ def parse_files(files, meta_by_name: dict | None = None) -> BoardIR:
     for doc in pending:
         if doc.domain in ("SCH", "SCH_PAGE"):
             _resolve_schematic_pins(doc, symbols)
+        elif doc.domain == "PCB" and footprints:
+            _attach_pad_positions(doc, footprints)
         merged.add(doc)
     name_schematic_nets_from_pcb(merged)
     merged.warnings.extend(merged.cross_board_warnings())
@@ -1435,10 +1545,24 @@ def net_topology(doc: Document, net: str, ir: BoardIR | None = None) -> dict:
             via_transitions += 1
     if via_transitions == 0 and len(layers) > 1 and vias:
         via_transitions = min(len(layers) - 1, len(vias))
+    widths = [t.width for t in traces if isinstance(t.width, (int, float)) and t.width > 0]
+    min_width = round(min(widths), 3) if widths else None
+    ground_pour_layers = sorted({p.get("layer") for p in doc.pours
+                                 if p.get("net") and GROUND_NET.match(p["net"]) and p.get("layer")})
+    has_board_ground = any(p.get("net") and GROUND_NET.match(p["net"]) for p in doc.pours)
+    has_same_layer_ground = bool(set(layers) & set(ground_pour_layers)) if layers else has_board_ground
+    narrow_threshold = (NARROW_POWER_MIL if doc.units == "mil"
+                        else NARROW_POWER_MM if doc.units == "mm" else None)
+    narrow_power_trace = bool(
+        min_width is not None and narrow_threshold is not None
+        and SUPPLY_RAIL_NET.match(net) and min_width < narrow_threshold
+    )
     return {
         "net": net,
         f"straight_total_{units}": round(straight_total, 2),
         f"arc_total_{units}": round(arc_total, 2),
+        f"min_width_{units}": min_width,
+        "narrow_power_trace": narrow_power_trace,
         "line_count": len(straights),
         "arc_count": len(arcs),
         "via_count": len(vias),
@@ -1448,8 +1572,9 @@ def net_topology(doc: Document, net: str, ir: BoardIR | None = None) -> dict:
         "vias": transitions,
         "pours": pours,
         "has_pour": bool(pours),
-        "has_ground_reference": any(
-            p.get("net") and GROUND_NET.match(p["net"]) for p in doc.pours),
+        "ground_pour_layers": ground_pour_layers,
+        "has_same_layer_ground_pour": has_same_layer_ground,
+        "has_ground_reference": has_board_ground,
         "units_declared": doc.units != "unknown",
     }
 
@@ -1463,7 +1588,12 @@ def decoupling_hints(doc: Document, ir: BoardIR | None = None) -> list:
     applied at all, because a "mil" limit on an unknown unit is meaningless.
     """
     units = doc.units if doc.units != "unknown" else "unit"
-    threshold = DECOUPLING_HINT_MIL if doc.units == "mil" else None
+    if doc.units == "mil":
+        threshold = DECOUPLING_HINT_MIL
+    elif doc.units == "mm":
+        threshold = DECOUPLING_HINT_MM
+    else:
+        threshold = None
     caps = [c for c in doc.components.values()
             if (c.ref or "").upper().startswith("C") and not c.dnp]
     hints = []
@@ -1497,6 +1627,7 @@ def decoupling_hints(doc: Document, ir: BoardIR | None = None) -> list:
                 risk = "far" if best[0] > threshold else "near"
             hints.append({
                 "ic": comp.ref or comp.id, "ic_pin": pin, "net": net,
+                "is_supply_rail": bool(SUPPLY_RAIL_NET.match(net)),
                 "document_uuid": doc.uuid, "board": (doc.identity or {}).get("board_name"),
                 "nearest_cap": best[1] if best else None,
                 "nearest_cap_pin": best[2] if best else None,
@@ -1507,6 +1638,177 @@ def decoupling_hints(doc: Document, ir: BoardIR | None = None) -> list:
                         "仅统计未标 DNP 且另一端接地的电容。",
             })
     return hints
+
+
+def pcb_connectivity_hints(doc: Document) -> dict:
+    """Detect PCB nets with multiple pads that lack traces/pours or split islands.
+
+    * ``unrouted_nets``: deterministic — a non-ground net has >= 2 PCB pads,
+      zero traces, and zero pours (a classic missing ratline / unrouted net).
+    * ``possible_open_nets``: geometric clue — when pad coordinates have high
+      confidence (>= 0.5) and the net has no pour, pads do not belong to one
+      connected component of traces + vias.
+    """
+    pads_by_net: dict[str, list[dict]] = defaultdict(list)
+    for comp in doc.components.values():
+        for pin, pad in comp.pads.items():
+            net = pad.get("net")
+            if not net or GROUND_NET.match(net):
+                continue
+            pads_by_net[net].append({
+                "ref": comp.ref or comp.id, "pin": pin,
+                "xy": tuple(pad["xy"]) if pad.get("xy") else None,
+            })
+    traces_by_net: dict[str, list[Trace]] = defaultdict(list)
+    for trace in doc.traces:
+        if trace.net:
+            traces_by_net[trace.net].append(trace)
+    vias_by_net: dict[str, list[Via]] = defaultdict(list)
+    for via in doc.vias:
+        if via.net:
+            vias_by_net[via.net].append(via)
+    poured_nets = {p.get("net") for p in doc.pours if p.get("net")}
+
+    tol = 15.0 if doc.units == "mil" else (0.38 if doc.units == "mm" else 1.0)
+    unrouted = []
+    possible_open = []
+    for net, pads in sorted(pads_by_net.items()):
+        if len(pads) < 2:
+            continue
+        traces = traces_by_net.get(net, [])
+        vias = vias_by_net.get(net, [])
+        has_pour = net in poured_nets
+        if not traces and not has_pour:
+            unrouted.append({
+                "net": net,
+                "pads": [f"{p['ref']}-{p['pin']}" for p in pads[:12]],
+                "pad_count": len(pads),
+                "document_uuid": doc.uuid,
+                "board": (doc.identity or {}).get("board_name"),
+                "note": "同网络存在多个 PCB 焊盘但未检出任何走线或铺铜（疑似漏布线/未连飞线）。",
+            })
+            continue
+        if has_pour or (doc.pad_confidence is None or doc.pad_confidence < 0.5):
+            continue
+        located_pads = [p for p in pads if p["xy"] is not None]
+        if len(located_pads) < 2:
+            continue
+        uf = _Union()
+        nodes = []
+        for idx, p in enumerate(located_pads):
+            key = ("pad", idx)
+            nodes.append((key, p["xy"]))
+        for idx, t in enumerate(traces):
+            ka, kb = ("ts", idx), ("te", idx)
+            uf.union(ka, kb)
+            nodes.append((ka, t.start))
+            nodes.append((kb, t.end))
+        for idx, v in enumerate(vias):
+            kv = ("via", idx)
+            nodes.append((kv, (v.x, v.y)))
+        for i in range(len(nodes)):
+            ki, pi = nodes[i]
+            for j in range(i + 1, len(nodes)):
+                kj, pj = nodes[j]
+                if math.dist(pi, pj) <= tol:
+                    uf.union(ki, kj)
+        # Also connect pads/vias sitting on the interior of a trace segment.
+        for t_idx, t in enumerate(traces):
+            ka = ("ts", t_idx)
+            for k, pt in nodes:
+                if k[0] == "t":
+                    continue
+                if _point_on_segment(pt, t.start, t.end, eps=tol):
+                    uf.union(ka, k)
+        roots = {uf.find(("pad", idx)) for idx in range(len(located_pads))}
+        if len(roots) > 1:
+            possible_open.append({
+                "net": net,
+                "pads": [f"{p['ref']}-{p['pin']}" for p in located_pads[:12]],
+                "islands": len(roots),
+                "document_uuid": doc.uuid,
+                "board": (doc.identity or {}).get("board_name"),
+                "note": "几何连通图提示该网络焊盘分属多个不连通岛，需结合铺铜/实物导通测试核实。",
+            })
+    return {"unrouted_nets": unrouted, "possible_open_nets": possible_open}
+
+
+def _edit_distance_one(a: str, b: str) -> bool:
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(1 for x, y in zip(a, b) if x != y) == 1
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long):
+        if short[i] == long[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
+_NET_ALIAS_PAIRS = (
+    ("3V3", "3.3V"), ("3V3", "+3V3"), ("3V3", "+3.3V"), ("3V3", "3V3_OUT"),
+    ("5V", "+5V"), ("5V", "5V0"), ("VCC", "VDD"),
+    ("NRST", "RESET"), ("NRST", "RST"), ("RESET", "RST"),
+    ("TX", "TXD"), ("RX", "RXD"), ("SDA", "I2C_SDA"), ("SDA", "IIC_SDA"),
+    ("SCL", "I2C_SCL"), ("SCL", "IIC_SCL"),
+)
+_INDEXED_NET = re.compile(r"^([A-Za-z_]+?)(\d+)$")
+
+
+def similar_net_candidates(nets: list[str], pin_counts: dict[str, list[str]]) -> list[dict]:
+    """Surface near-miss / typo net pairs that could cause silent disconnects.
+
+    Never auto-merges nets; only reports candidates for human/agent verification.
+    """
+    clean = sorted({n for n in nets if n and not GROUND_NET.match(n) and not n.startswith("$")})
+    out = []
+    seen = set()
+
+    def _norm(name: str) -> str:
+        s = name.upper().replace(".", "").replace("-", "").replace("_", "").lstrip("+")
+        s = re.sub(r"^(?:IIC|I2C)", "I2C", s)
+        s = re.sub(r"^USART", "UART", s)
+        return s
+
+    for i in range(len(clean)):
+        a = clean[i]
+        au = a.upper()
+        an = _norm(a)
+        for j in range(i + 1, len(clean)):
+            b = clean[j]
+            bu = b.upper()
+            bn = _norm(b)
+            # Ignore deliberate indexed siblings like LED1/LED2, PA0/PA1, CH1/CH2, D0/D1.
+            ma, mb = _INDEXED_NET.match(au), _INDEXED_NET.match(bu)
+            if ma and mb and ma.group(1) == mb.group(1) and ma.group(2) != mb.group(2):
+                continue
+            reason = None
+            if an == bn and au != bu:
+                reason = "网名归一化一致（标点/前缀差异，疑似误拼写导致未连）"
+            elif (au, bu) in _NET_ALIAS_PAIRS or (bu, au) in _NET_ALIAS_PAIRS:
+                reason = "常见同义网名混用（疑似不同图页/模块命名不统一）"
+            elif len(an) >= 4 and len(bn) >= 4 and _edit_distance_one(an, bn):
+                # Require at least one net to have low fanout (<= 2 pins) to curb noise.
+                fa = len(pin_counts.get(a, ()))
+                fb = len(pin_counts.get(b, ()))
+                if min(fa, fb) <= 2:
+                    reason = "网名仅差 1 个字符且含低扇出网络（疑似拼写错误导致断连）"
+            if reason and (a, b) not in seen:
+                seen.add((a, b))
+                out.append({
+                    "net_a": a, "net_b": b,
+                    "pins_a": pin_counts.get(a, [])[:6],
+                    "pins_b": pin_counts.get(b, [])[:6],
+                    "reason": reason,
+                })
+    return out[:12]
 
 
 def summarize_document(doc: Document, query: str, *, components=80, nets=50, wires=65) -> dict:

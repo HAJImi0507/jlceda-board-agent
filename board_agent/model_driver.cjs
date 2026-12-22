@@ -3,7 +3,7 @@
 // The default headless runner is disabled by the patch that launches this file,
 // and `tools: []` is passed explicitly, so the model process has no host tool at
 // all.  Tool use travels through the JSON action protocol implemented in
-// board_agent/agent.py — the six read-only hardware tools are executed by
+// board_agent/agent.py — the seven read-only hardware and knowledge tools are executed by
 // Python, never here.
 const { randomUUID } = require("node:crypto");
 

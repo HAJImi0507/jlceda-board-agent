@@ -20,6 +20,7 @@ import threading
 import time
 
 TTL_SECONDS = 180
+SESSION_MAX_SECONDS = 1800
 MAX_SESSIONS = 24
 MAX_DOCUMENTS = 64
 SIZE_LIMIT = 48 * 1024 * 1024
@@ -52,7 +53,7 @@ def pair(action, data):
             if len(_sessions) >= MAX_SESSIONS:
                 raise ValueError("待连接页面过多，请稍后重试")
             token = secrets.token_hex(12)
-            _sessions[token] = {"expires": now + TTL_SECONDS, "documents": [],
+            _sessions[token] = {"created": now, "expires": now + TTL_SECONDS, "documents": [],
                                 "delivered": {}, "commands": [], "size": 0,
                                 "project": None, "batch_done": False}
             return {"code": token, "seconds": TTL_SECONDS}
@@ -71,7 +72,7 @@ def pair(action, data):
         if action == "locate":
             return _locate(slot, data, now)
         if action == "poll":
-            return _poll(slot)
+            return _poll(slot, now)
         if action == "status":
             return {"documents": len(slot["documents"]),
                     "pending": len(slot["documents"]),
@@ -167,12 +168,19 @@ def _ack(slot, data):
     return {"ok": True, "removed": removed}
 
 
+def _touch_active(slot, now):
+    if slot.get("project") is not None:
+        cap = slot.get("created", now) + SESSION_MAX_SECONDS
+        slot["expires"] = min(cap, max(slot["expires"], now + TTL_SECONDS))
+
+
 def _locate(slot, data, now):
     command = {
         "action": "locate",
         "documentUuid": _short(data.get("documentUuid"), 90),
         "documentType": data.get("documentType"),
         "ref": _short(data.get("ref"), 60),
+        "pin": _short(data.get("pin"), 30),
         "net": _short(data.get("net"), 120),
         "objectIds": [str(o)[:90] for o in (data.get("objectIds") or [])][:40],
         "summary": _short(data.get("summary"), 400),
@@ -183,11 +191,13 @@ def _locate(slot, data, now):
     if len(slot["commands"]) >= 32:
         raise ValueError("定位指令队列已满，请先在 EDA 中处理现有提示")
     slot["commands"].append(command)
-    slot["expires"] = now + TTL_SECONDS
+    slot["expires"] = min(slot.get("created", now) + SESSION_MAX_SECONDS, now + TTL_SECONDS)
     return {"ok": True, "queued": len(slot["commands"]), "id": command["id"]}
 
 
-def _poll(slot):
+def _poll(slot, now=None):
+    if now is not None:
+        _touch_active(slot, now)
     if not slot["commands"]:
         return {"pending": True}
     return {"command": slot["commands"].pop(0), "remaining": len(slot["commands"])}

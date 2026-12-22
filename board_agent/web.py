@@ -1,16 +1,20 @@
 """Local interactive demo. Run python -m board_agent.web from the checkout."""
+import base64
 import json
+import os
 import queue
 import re
 import subprocess
 import threading
 import time
+import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .__main__ import diagnose, load, markdown
+from .agent import ReviewCancelled
 from .eda_pair import SIZE_LIMIT, pair
 from .intake import review
 from .providers import ProviderError, available_modes, build, build_auto_candidates
@@ -25,7 +29,86 @@ BODY_LIMIT = 68 * 1024 ** 2
 
 _session_locks: dict[str, tuple] = {}
 _locks_guard = threading.Lock()
+_active_cancels: dict[str, threading.Event] = {}
 LOCK_IDLE_SECONDS = 900
+
+SAMPLE_TITLES = {
+    "A": "案例 A · TPS54331 供电使能排查",
+    "B": "案例 B · STM32 UART 乱码",
+    "C": "案例 C · TPS54331 输出纹波对照",
+}
+
+
+def register_cancel(keys: list[str]) -> threading.Event:
+    event = threading.Event()
+    with _locks_guard:
+        for k in keys:
+            if k:
+                _active_cancels[k] = event
+    return event
+
+
+def unregister_cancel(keys: list[str], event: threading.Event):
+    with _locks_guard:
+        for k in keys:
+            if k and _active_cancels.get(k) is event:
+                del _active_cancels[k]
+
+
+def trigger_cancel(session_id: str = "", request_id: str = "") -> bool:
+    triggered = False
+    with _locks_guard:
+        for k in (request_id and f"req:{request_id}", session_id and f"sid:{session_id}"):
+            if k and k in _active_cancels:
+                _active_cancels[k].set()
+                triggered = True
+    return triggered
+
+
+def sample_bundle(case_id):
+    """Build a read-only allowlisted synthetic sample bundle for the home desk."""
+    if case_id not in CASES:
+        raise ValueError("未知样例编号")
+    folder = ROOT / "examples" / case_id
+    case = load(folder / "case.json")
+    proj_path = (folder / case["project"]).resolve()
+    if ROOT.resolve() not in proj_path.parents or not proj_path.is_file():
+        raise ValueError("样例工程文件不可用")
+    files = [{
+        "name": proj_path.name,
+        "data": base64.b64encode(proj_path.read_bytes()).decode("ascii"),
+    }]
+    seen_csv = set()
+    csv_specs = {}
+    for _, spec in (case.get("captures") or {}).items():
+        fname = spec["file"]
+        csv_path = (folder / fname).resolve()
+        if folder.resolve() not in csv_path.parents or not csv_path.is_file():
+            continue
+        if fname not in seen_csv:
+            seen_csv.add(fname)
+            files.append({
+                "name": fname,
+                "data": base64.b64encode(csv_path.read_bytes()).decode("ascii"),
+            })
+        csv_specs.setdefault(fname, {
+            "time_unit": spec.get("time_unit") or "",
+            "unit": spec.get("unit") or "",
+            "channel": spec.get("channel") or "",
+            "task": "uart" if case.get("kind") == "uart" else ("ripple" if case.get("kind") == "ripple" else "auto"),
+            "point": spec.get("point") or "",
+        })
+    desc = (f"【模拟演示样例 · source=synthetic · {SAMPLE_TITLES[case_id]}】\n"
+            f"目标板：{case['board']}｜现象：{case['symptom']}\n"
+            "说明：工程为真实开源 .epro，波形为明确标注的模拟数据，仅用于体验多模态联合诊断流程。")
+    return {
+        "id": case_id,
+        "title": SAMPLE_TITLES[case_id],
+        "source": "synthetic",
+        "description": desc,
+        "files": files,
+        "csv_specs": csv_specs,
+    }
 
 
 def session_lock(session_id):
@@ -128,7 +211,8 @@ def run_case(data):
         if not offline:
             for p_mode in provider_modes:
                 try:
-                    report = diagnose(folder / "case.json", additions, False, p_mode)
+                    report = diagnose(folder / "case.json", additions, False, p_mode,
+                                      provider_config=data.get("provider_config"))
                     break
                 except (ValueError, ProviderError, subprocess.TimeoutExpired) as exc:
                     last_exc = exc
@@ -208,26 +292,46 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        route = urllib.parse.urlsplit(self.path).path
         assets = {"/": ("intake.html", "text/html"),
                   "/examples": ("index.html", "text/html"),
                   "/intake.js": ("intake.js", "text/javascript"),
                   "/intake.css": ("intake.css", "text/css"),
                   "/app.js": ("app.js", "text/javascript"),
                   "/style.css": ("style.css", "text/css")}
-        if self.path == "/board-agent.eext":
+        if route == "/board-agent.eext":
             return self.reply(200, (ROOT / "eda_extension" / "board-agent.eext").read_bytes(),
                               "application/octet-stream")
-        if self.path in assets:
-            file, mime = assets[self.path]
+        if route in assets:
+            file, mime = assets[route]
             return self.reply(200, (ASSETS / file).read_bytes(), mime + "; charset=utf-8")
-        if self.path in {"/api/case/" + c for c in CASES}:
-            return self.reply(200, case_preview(self.path[-1]))
-        if self.path == "/api/config":
+        if route in {"/api/case/" + c for c in CASES}:
+            return self.reply(200, case_preview(route[-1]))
+        if route == "/api/config":
             return self.reply(200, {"modes": ["offline", "openai_compat", "gemini", "dsh"],
                                     "available": available_modes()})
-        if self.path.startswith("/api/session/"):
+        if route == "/api/sessions":
+            host = self.headers.get("Host")
+            port = self.server.server_port
+            if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                return self.reply(403, {"error": "请从本机诊断页面访问"})
+            return self.reply(200, {"sessions": SessionStore().list_sessions(limit=20)})
+        if route in {"/api/sample/" + c for c in CASES}:
+            host = self.headers.get("Host")
+            port = self.server.server_port
+            if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                return self.reply(403, {"error": "请从本机诊断页面访问"})
             try:
-                session = SessionStore().load(self.path.rsplit("/", 1)[1])
+                return self.reply(200, sample_bundle(route[-1]))
+            except ValueError as exc:
+                return self.reply(404, {"error": str(exc)})
+        if route.startswith("/api/session/"):
+            host = self.headers.get("Host")
+            port = self.server.server_port
+            if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                return self.reply(403, {"error": "请从本机诊断页面访问"})
+            try:
+                session = SessionStore().load(route.rsplit("/", 1)[1])
             except ValueError as exc:
                 return self.reply(404, {"error": str(exc)})
             return self.reply(200, session.state)
@@ -276,25 +380,39 @@ class Handler(BaseHTTPRequestHandler):
     def stream_review(self, data):
         events: queue.Queue = queue.Queue()
         done = threading.Event()
+        req_id = str(data.get("request_id") or "").strip()[:80]
+        sid_hint = str(data.get("session_id") or "").strip()
+        cancel_keys = [k for k in (req_id and f"req:{req_id}", sid_hint and f"sid:{sid_hint}") if k]
+        cancel_event = register_cancel(cancel_keys)
 
         def worker():
+            registered = list(cancel_keys)
             try:
                 sid = ensure_session_id(data)
+                sid_key = f"sid:{sid}"
+                if sid_key not in registered:
+                    with _locks_guard:
+                        _active_cancels[sid_key] = cancel_event
+                    registered.append(sid_key)
                 lock = session_lock(sid)
                 if not lock.acquire(blocking=False):
                     events.put(("error", {"error": "该会话的另一轮分析正在运行，请稍后重试"}))
                     return
                 try:
-                    result = review(data, on_step=lambda step: events.put(("step", step)))
+                    result = review(data, on_step=lambda step: events.put(("step", step)),
+                                    cancel_event=cancel_event)
                     events.put(("result", result))
                 finally:
                     release_session_lock(sid, lock)
+            except ReviewCancelled:
+                events.put(("cancelled", {"message": "已停止本轮分析"}))
             except (ValueError, KeyError, TypeError, AttributeError,
                     zipfile.BadZipFile) as exc:
                 events.put(("error", {"error": str(exc)}))
             except Exception as exc:  # noqa: BLE001 - reported to the browser
                 events.put(("error", {"error": "诊断暂时无法完成：" + str(exc)}))
             finally:
+                unregister_cancel(registered, cancel_event)
                 done.set()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -304,20 +422,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
-        while not done.is_set() or not events.empty():
-            try:
-                name, payload = events.get(timeout=1)
-            except queue.Empty:
-                self.wfile.write(b": keep-alive\n\n")
+        try:
+            while not done.is_set() or not events.empty():
+                try:
+                    name, payload = events.get(timeout=1)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                body = json.dumps(payload, ensure_ascii=False)
+                self.wfile.write(f"event: {name}\ndata: {body}\n\n".encode())
                 self.wfile.flush()
-                continue
-            body = json.dumps(payload, ensure_ascii=False)
-            self.wfile.write(f"event: {name}\ndata: {body}\n\n".encode())
-            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Signal cooperative cancellation; the worker thread itself releases session_lock.
+            cancel_event.set()
         self.close_connection = True
 
     def do_POST(self):
-        routes = {"/api/run", "/api/review", "/api/config/test"}
+        routes = {"/api/run", "/api/review", "/api/review/cancel", "/api/config/test"}
         if self.path not in routes and not self.path.startswith("/api/eda/"):
             return self.reply(404, {"error": "接口不存在"})
         host = self.headers.get("Host")
@@ -329,11 +451,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "需要 JSON 格式"})
         try:
-            limit = {"/api/review": BODY_LIMIT, "/api/config/test": 4096}.get(
+            limit = {"/api/review": BODY_LIMIT, "/api/config/test": 4096,
+                     "/api/review/cancel": 4096}.get(
                 self.path, SIZE_LIMIT if self.path == "/api/eda/send" else 8192)
             data = self.read_json(limit)
+            if not isinstance(data, dict):
+                raise ValueError("请求体必须是 JSON 对象")
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             return self.reply(400, {"error": str(exc)})
+        if data.get("mode") == "scripted":
+            return self.reply(400, {"error": "不允许通过 HTTP 指定 scripted 模式"})
+        if self.path == "/api/review/cancel":
+            cancelling = trigger_cancel(
+                str(data.get("session_id") or "").strip(),
+                str(data.get("request_id") or "").strip(),
+            )
+            return self.reply(200, {"ok": True, "cancelling": cancelling})
         if self.path == "/api/review" and data.get("stream"):
             return self.stream_review(data)
         try:
@@ -366,8 +499,24 @@ class Handler(BaseHTTPRequestHandler):
         mode = data.get("mode")
         if mode == "offline":
             return {"ok": True, "mode": "offline", "detail": "确定性模式无需连接"}
+        if mode == "scripted":
+            return {"ok": False, "mode": mode, "detail": "不支持通过接口测试 scripted 模式"}
+        cfg = data.get("config") or {}
+        if mode in ("auto", None):
+            candidates, reasons = build_auto_candidates(cfg)
+            if not candidates:
+                return {"ok": False, "mode": "auto", "detail": "没有可用的模型后端（" + "；".join(reasons) + "）"}
+            errors = list(reasons)
+            for candidate in candidates:
+                try:
+                    turn = candidate.complete("只回复 OK。", [{"role": "user", "text": "连通性测试"}], [])
+                    return {"ok": True, "mode": "auto", "provider": turn.get("provider"),
+                            "model": turn.get("model"), "detail": (turn.get("text") or "")[:120]}
+                except ProviderError as exc:
+                    errors.append(f"{candidate.name}: {exc}")
+            return {"ok": False, "mode": "auto", "detail": "；".join(errors)[:400]}
         try:
-            provider = build(mode, data.get("config") or {})
+            provider = build(mode, cfg)
         except ProviderError as exc:
             return {"ok": False, "mode": mode, "detail": str(exc)}
         try:
@@ -378,7 +527,42 @@ class Handler(BaseHTTPRequestHandler):
                 "model": turn.get("model"), "detail": (turn.get("text") or "")[:120]}
 
 
+ALLOWED_ENV_KEYS = {
+    "BOARD_AGENT_API_BASE",
+    "BOARD_AGENT_API_KEY",
+    "BOARD_AGENT_MODEL",
+    "GEMINI_API_KEY",
+    "BOARD_AGENT_GEMINI_MODEL",
+    "BOARD_AGENT_DSH",
+}
+
+
+def load_dotenv(path: Path) -> int:
+    """Load allowlisted API settings from a local .env file without overriding os.environ."""
+    if not path.is_file():
+        return 0
+    loaded = 0
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        if key not in ALLOWED_ENV_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if value and key not in os.environ:
+            os.environ[key] = value
+            loaded += 1
+    return loaded
+
+
 if __name__ == "__main__":
+    load_dotenv(ROOT / ".env")
     with ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
         print(f"Board Agent: http://127.0.0.1:{PORT}/", flush=True)
         server.serve_forever()

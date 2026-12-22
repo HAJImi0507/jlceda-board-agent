@@ -12,7 +12,7 @@ Every provider exposes the same tiny contract::
 and ``turn`` is ``{"text": str, "tool_calls": [...], "provider": str, "model": str}``.
 
 No provider ever grants the model a host tool.  The only callable tools are the
-six read-only hardware tools defined in :mod:`board_agent.tools`, and they are
+seven read-only hardware and knowledge tools defined in :mod:`board_agent.tools`, and they are
 executed by Python — never by the model process.
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -60,13 +61,38 @@ def _redact(text, *secrets):
     return out
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin or HTTPS->HTTP redirects when carrying auth headers."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        src = urllib.parse.urlsplit(req.full_url)
+        dst = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        auth_keys = {k.lower() for k, _ in req.header_items()} & {"authorization", "x-goog-api-key"}
+        if auth_keys:
+            if (src.scheme.lower() == "https" and dst.scheme.lower() != "https") or (
+                (src.scheme.lower(), src.netloc.lower()) != (dst.scheme.lower(), dst.netloc.lower())
+            ):
+                raise ProviderError("模型接口返回跨源或降级重定向，已拦截以防鉴权密钥泄露。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+_DEFAULT_URLOPEN = urllib.request.urlopen
+
+
 def _post_json(url, payload, headers, timeout=170, secrets=()):
     request = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json", **headers})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        open_fn = (_HTTP_OPENER.open if urllib.request.urlopen is _DEFAULT_URLOPEN
+                   else urllib.request.urlopen)
+        with open_fn(request, timeout=timeout) as response:
+            raw_body = response.read().decode("utf-8", "replace")
+            try:
+                return json.loads(raw_body)
+            except json.JSONDecodeError as exc:
+                raise ProviderError(_redact(f"模型接口返回的不是有效 JSON：{raw_body[:200]}", *secrets)) from exc
     except urllib.error.HTTPError as exc:
         # Redact BEFORE truncating so a secret straddling the 400-char boundary
         # cannot survive partially unredacted.
@@ -81,6 +107,13 @@ def _data_url(image):
     return "data:image/jpeg;base64," + image
 
 
+def _normalize_openai_base(url: str | None) -> str:
+    cleaned = (url or "").strip().rstrip("/")
+    if cleaned.lower().endswith("/chat/completions"):
+        cleaned = cleaned[:-len("/chat/completions")].rstrip("/")
+    return cleaned
+
+
 class OpenAICompatProvider(Provider):
     """Any OpenAI-compatible multimodal endpoint (DeepSeek, OpenRouter, Ollama…)."""
 
@@ -88,11 +121,12 @@ class OpenAICompatProvider(Provider):
 
     def __init__(self, base=None, key=None, model=None):
         super().__init__()
-        env_base = (os.getenv("BOARD_AGENT_API_BASE") or "").rstrip("/")
+        env_base = _normalize_openai_base(os.getenv("BOARD_AGENT_API_BASE"))
         env_key = os.getenv("BOARD_AGENT_API_KEY") or ""
-        self.base = (base or env_base).rstrip("/")
+        norm_base = _normalize_openai_base(base)
+        self.base = norm_base or env_base
         # A caller-supplied endpoint must never receive the server's own key.
-        if base and base.rstrip("/") != env_base:
+        if norm_base and norm_base != env_base:
             self.key = key or ""
         else:
             self.key = key or env_key
@@ -104,9 +138,13 @@ class OpenAICompatProvider(Provider):
         payload = {"model": self._model, "messages": [{"role": "system", "content": system}]}
         for message in messages:
             if message["role"] == "user":
-                content = [{"type": "text", "text": message.get("text", "")}]
-                content += [{"type": "image_url", "image_url": {"url": _data_url(image)}}
-                            for image in message.get("images", ())]
+                images = list(message.get("images") or ())
+                if images:
+                    content = [{"type": "text", "text": message.get("text", "")}]
+                    content += [{"type": "image_url", "image_url": {"url": _data_url(image)}}
+                                for image in images]
+                else:
+                    content = message.get("text", "")
                 payload["messages"].append({"role": "user", "content": content})
             elif message["role"] == "assistant":
                 entry = {"role": "assistant", "content": message.get("text") or None}
@@ -155,28 +193,43 @@ class GeminiProvider(Provider):
     def __init__(self, key=None, model=None):
         super().__init__()
         self.key = key or os.getenv("GEMINI_API_KEY") or ""
-        self._model = model or os.getenv("BOARD_AGENT_GEMINI_MODEL") or "gemini-2.0-flash"
+        self._model = model or os.getenv("BOARD_AGENT_GEMINI_MODEL") or "gemini-2.5-flash"
         if not self.key:
             raise ProviderError("未配置 GEMINI_API_KEY。")
 
     def complete(self, system, messages, tools):
         contents = []
+
+        def _append_turn(role, parts):
+            if not parts:
+                return
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].extend(parts)
+            else:
+                contents.append({"role": role, "parts": list(parts)})
+
         for message in messages:
             if message["role"] == "user":
-                parts = [{"text": message.get("text", "")}]
+                parts = []
+                if message.get("text"):
+                    parts.append({"text": message["text"]})
                 parts += [{"inline_data": {"mime_type": "image/jpeg", "data": image}}
                           for image in message.get("images", ())]
-                contents.append({"role": "user", "parts": parts})
+                _append_turn("user", parts or [{"text": ""}])
             elif message["role"] == "assistant":
-                parts = [{"text": message.get("text", "")}] if message.get("text") else []
-                parts += [{"functionCall": {"name": call["name"],
-                                            "args": call["arguments"]}}
-                          for call in message.get("tool_calls", ())]
-                contents.append({"role": "model", "parts": parts})
+                parts = [{"text": message["text"]}] if message.get("text") else []
+                for call in message.get("tool_calls", ()):
+                    fc_part = {"functionCall": {"name": call["name"],
+                                                "args": call["arguments"]}}
+                    if call.get("thoughtSignature"):
+                        fc_part["thoughtSignature"] = call["thoughtSignature"]
+                    parts.append(fc_part)
+                _append_turn("model", parts)
             else:
-                contents.append({"role": "user", "parts": [{"functionResponse": {
+                fr_part = {"functionResponse": {
                     "name": message.get("name") or "tool",
-                    "response": {"result": message.get("text", "")}}}]})
+                    "response": {"result": message.get("text", "")}}}
+                _append_turn("user", [fr_part])
         payload = {"systemInstruction": {"parts": [{"text": system}]},
                    "contents": contents}
         if tools:
@@ -194,9 +247,16 @@ class GeminiProvider(Provider):
         except (KeyError, IndexError, TypeError) as exc:
             raise ProviderError("Gemini 返回结构异常。") from exc
         text = "".join(part.get("text", "") for part in parts)
-        calls = [{"id": f"call_{i}", "name": part["functionCall"]["name"],
-                  "arguments": part["functionCall"].get("args") or {}}
-                 for i, part in enumerate(parts) if "functionCall" in part]
+        calls = []
+        for i, part in enumerate(parts):
+            if "functionCall" not in part:
+                continue
+            call_obj = {"id": part["functionCall"].get("id") or f"call_{i}",
+                        "name": part["functionCall"]["name"],
+                        "arguments": part["functionCall"].get("args") or {}}
+            if part.get("thoughtSignature"):
+                call_obj["thoughtSignature"] = part["thoughtSignature"]
+            calls.append(call_obj)
         return {"text": text, "tool_calls": calls, "provider": self.name,
                 "model": self._model}
 
