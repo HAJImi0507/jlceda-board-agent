@@ -1137,6 +1137,7 @@ async function streamReview(payload, signal) {
     }
     if (!result) throw Error("诊断未返回结果");
     active.replaceWith(traceLine("success", "生成证据校验报告", "本轮分析完成"));
+    panel.querySelector("details").open = false;
     return result;
   } catch (error) {
     if (signal.aborted || error.name === "AbortError") active.remove();

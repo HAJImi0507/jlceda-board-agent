@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/intake.css">
   <script defer src="/intake.js"></script>
 </head>
-<body>
+<body class="workbench">
   <header class="topbar">
     <a class="brand" href="/">
       <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9"/><path d="M5 19h6l4-10 6 18 4-12 2 4h4"/></svg>
@@ -29,8 +29,8 @@
   </header>
   <main>
     <div class="pagehead">
-      <div><h1>首板故障联合诊断</h1><p>结合设计文件、实物与测量记录，逐轮验证故障原因。</p></div>
-      <span class="instrument">BOARD ANALYSIS <b>/</b> <span id="roundLabel">第 01 轮</span></span>
+      <h1>首板故障联合诊断</h1>
+      <span class="instrument"><span id="roundLabel">第 01 轮</span></span>
     </div>
     <div class="columns">
       <section class="panel composer">
@@ -103,12 +103,10 @@
           <fieldset>
             <legend>证据附件 <span id="fileCount">0</span></legend>
             <div id="dropZone">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M3 14v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg>
               <strong>拖入文件，或选择本地证据</strong>
-              <small>EDA 工程、ZIP、CSV、板照、PDF、固件、TXT</small>
               <div class="actions">
                 <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
-                <label class="pick">选择 EDA 工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
+                <label class="pick">工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
               </div>
             </div>
             <div class="row import">
@@ -122,7 +120,10 @@
             </div>
             <p id="pairStatus" role="status"></p>
             <ul id="filesList"></ul>
-            <small class="hint">CSV 首列时间需递增，可在附件中补选单位和通道。每轮最多 48 MiB。</small>
+            <details class="helpNote">
+              <summary>支持格式与限制</summary>
+              <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV（首列时间需递增）、板照、PDF、固件与 TXT；每轮最多 48 MiB。</small>
+            </details>
           </fieldset>
           <div class="reviewActions">
             <p id="offlineWarning" class="notice" role="alert" hidden>当前将运行离线确定性模式，不对板照/PDF 图像做视觉识图；如需识图请点右上角配置在线模型。</p>
@@ -146,16 +147,14 @@
         <template id="standby">
           <div class="standby">
             <div class="screen" aria-hidden="true">
-              <div class="row"><span>CH 1　 ∿</span><span>STANDBY</span></div>
-              <svg viewBox="0 0 680 160" preserveAspectRatio="none">
-                <path class="axis" d="M0 80h680M340 0v160"/>
-                <path class="signalGlow" d="M0 80h112l5-8 6 16 5-8h73l6-3 5 6 8-3h35l6-10 9 18 8-8h22l7-26 12 56 14-94 13 128 12-90 11 46 9-28 7 14 6-6h45l8-7 7 14 6-7h86l6-3 7 6 6-3h118"/>
-                <path class="signal" d="M0 80h112l5-8 6 16 5-8h73l6-3 5 6 8-3h35l6-10 9 18 8-8h22l7-26 12 56 14-94 13 128 12-90 11 46 9-28 7 14 6-6h45l8-7 7 14 6-7h86l6-3 7 6 6-3h118"/>
+              <div class="row"><span>STANDBY</span></div>
+              <svg viewBox="0 0 680 120" preserveAspectRatio="none">
+                <path class="axis" d="M0 60h680"/>
+                <path class="signal" d="M0 60h128l6-7 6 14 6-7h86l6-4 6 8 8-4h40l7-14 10 28 11-44 12 66 12-52 10 26 8-14 7 6h54l7-6 7 12 6-6h92l6-3 7 6 6-3h124"/>
               </svg>
-              <div class="hudBottom"><span>500 mV/div · 1.0 ms/div</span><span>TRIG: AUTO · READY</span></div>
             </div>
             <h3>等待诊断</h3>
-            <p>描述故障、录入读数或添加附件，再点击「分析故障」。</p>
+            <p>添加故障描述或证据，开始第一轮分析。</p>
           </div>
         </template>
       </section>
