@@ -64,6 +64,37 @@ def number(value):
     return result
 
 
+def infer_time_unit(column):
+    token = str(column or "").strip().lower()
+    for suffix, canonical in (
+        ("milliseconds", "ms"), ("millisecond", "ms"), ("msec", "ms"),
+        ("microseconds", "us"), ("microsecond", "us"), ("usec", "us"),
+        ("nanoseconds", "ns"), ("nanosecond", "ns"), ("nsec", "ns"),
+        ("seconds", "s"), ("second", "s"), ("sec", "s"),
+        ("ns", "ns"), ("us", "us"), ("µs", "us"), ("ms", "ms"), ("s", "s"),
+    ):
+        if token.endswith("_" + suffix) or token.endswith("(" + suffix + ")") \
+                or token.endswith("[" + suffix + "]"):
+            return canonical
+    return None
+
+
+def infer_value_unit(column):
+    token = str(column or "").strip().lower()
+    for suffix, canonical in (
+        ("millivolts", "mV"), ("millivolt", "mV"),
+        ("microvolts", "uV"), ("microvolt", "uV"),
+        ("mv", "mV"), ("uv", "uV"), ("µv", "uV"),
+        ("volts", "V"), ("volt", "V"), ("v", "V"),
+    ):
+        if token.endswith("_" + suffix) or token.endswith("(" + suffix + ")") \
+                or token.endswith("[" + suffix + "]"):
+            return canonical
+    if token in ("tx", "rx", "logic", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"):
+        return "logic"
+    return None
+
+
 def _header_unit(column):
     """Unit token embedded in a column header such as ``time_ms`` or ``vin (V)``."""
     token = str(column or "").strip().lower()
@@ -195,10 +226,12 @@ def _try_parse_tektronix_side_by_side(parsed_rows, encoding, raw_lines):
         headers = ["TIME", source]
     else:
         headers = ["TIME"] + [f"CH{i}" for i in range(1, n_channels + 1)]
-    t_unit = TIME_ALIASES.get(_clean_unit_cell(meta.get("horizontal units", "")).lower())
-    v_unit = VALUE_ALIASES.get(_clean_unit_cell(meta.get("vertical units", "")).lower())
+    t_unit = TIME_ALIASES.get(_clean_unit_cell(
+        meta.get("horizontal units") or meta.get("x units") or meta.get("time units") or "").lower())
+    v_unit = VALUE_ALIASES.get(_clean_unit_cell(
+        meta.get("vertical units") or meta.get("y units") or "").lower())
     unit_row = None
-    if t_unit and v_unit:
+    if t_unit or v_unit:
         unit_row = [t_unit] + [v_unit] * n_channels
     return {
         "headers": headers,
@@ -273,7 +306,7 @@ def _try_parse_rigol_sequence(parsed_rows, idx, encoding):
             reconstructed.append(cells)
             continue
         t_val = start_s + seq * inc_s
-        reconstructed.append([f"{t_val:.12g}"] + cells[1:])
+        reconstructed.append([repr(t_val)] + cells[1:])
     return {
         "headers": headers,
         "unit_row": unit_row,
@@ -298,7 +331,7 @@ def parse_csv_table(raw: bytes) -> dict:
     text, encoding = _decode_csv_text(raw)
     lines = text.splitlines()
     # Pick delimiter using the lower/data-bearing lines so key=value preambles
-    # and PulseView "; " comment headers do not confuse csv.Sniffer.
+    # and leading PulseView "; " comment headers do not confuse csv.Sniffer.
     non_comment = [
         ln for ln in lines
         if ln.strip() and not ln.lstrip().startswith("#") and not ln.lstrip().startswith("; ")
@@ -309,15 +342,21 @@ def parse_csv_table(raw: bytes) -> dict:
     except csv.Error:
         dialect = csv.excel
 
+    allow_semicolon_comments = (dialect.delimiter != ";")
+    in_leading_comments = True
     parsed_rows = []
     for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped:
             parsed_rows.append([])
             continue
-        if stripped.startswith("#") or raw_line.lstrip().startswith("; "):
+        if stripped.startswith("#"):
             parsed_rows.append(["#COMMENT#"])
             continue
+        if allow_semicolon_comments and in_leading_comments and raw_line.lstrip().startswith("; "):
+            parsed_rows.append(["#COMMENT#"])
+            continue
+        in_leading_comments = False
         row = next(csv.reader([raw_line], dialect), [])
         # Strip trailing empty cell caused by trailing delimiter in some scope exports
         # (e.g. Rigol "X,CH1,") consistently across header and data rows.
@@ -358,8 +397,9 @@ def parse_csv_table(raw: bytes) -> dict:
         nxt = parsed_rows[nxt_idx]
         if _is_numeric_row(nxt, len(row)):
             # Siglent-style headerless unit row directly above numeric samples (e.g. "Second,Volt")
+            # ONLY when preceded by instrument preamble metadata, so plain "s,V" CSV headers stay intact.
             direct_units = _unit_row_tokens(row)
-            if direct_units is not None and len(direct_units) == len(row):
+            if direct_units is not None and len(direct_units) == len(row) and preamble_meta:
                 source = preamble_meta.get("source") or preamble_meta.get("channel")
                 if len(row) == 2 and source:
                     synthesized_headers = ["Time", source]
@@ -411,7 +451,7 @@ def parse_csv_table(raw: bytes) -> dict:
         pv = VALUE_ALIASES.get(_clean_unit_cell(
             preamble_meta.get("vertical units")
             or preamble_meta.get("y units") or "").lower())
-        if pt and pv and len(headers) >= 2:
+        if (pt or pv) and len(headers) >= 2:
             unit_row = [pt] + [pv] * (len(headers) - 1)
     data_rows = [r for r in parsed_rows[data_start:] if r and r != ["#COMMENT#"]]
     return {
@@ -423,6 +463,98 @@ def parse_csv_table(raw: bytes) -> dict:
         "instrument_format": _detect_instrument(lines, headers),
         "reconstructed_time": False,
     }
+
+
+def summarize_wave(raw: bytes, spec: dict | None = None) -> dict:
+    """Pure-stdlib CSV column statistics and explicit unit check (used by Web and MCP)."""
+    table = parse_csv_table(raw)
+    encoding = table["encoding"]
+    headers = table["headers"]
+    unit_row = table["unit_row"]
+    if len(headers) < 2 or len(headers) > 32:
+        raise ValueError("波形 CSV 需含时间列和至少一个通道，最多 32 列")
+    low = [math.inf] * len(headers)
+    high = [-math.inf] * len(headers)
+    changes = [0] * len(headers)
+    prev = None
+    count = 0
+    gaps = []
+    first = None
+    for row in table["rows"]:
+        if not any(row):
+            continue
+        if len(row) != len(headers):
+            raise ValueError("CSV 列数不一致")
+        values = list(map(float, row))
+        if not all(map(math.isfinite, values)):
+            raise ValueError("CSV 含无效数值")
+        if prev:
+            if values[0] <= prev[0]:
+                raise ValueError("CSV 第一列必须为严格递增的时间")
+            if len(gaps) < 32 and values[1] != prev[1]:
+                gaps.append(values[0])
+        if first is None:
+            first = values
+        for i, v in enumerate(values):
+            low[i] = min(low[i], v)
+            high[i] = max(high[i], v)
+            if prev and v != prev[i]:
+                changes[i] += 1
+        prev = values
+        count += 1
+    if count < 2:
+        raise ValueError("CSV 至少需要两个采样点")
+    spec = spec or {}
+    time_unit = spec.get("time_unit") or infer_time_unit(headers[0]) or (unit_row[0] if unit_row else None)
+    missing = []
+    if not time_unit:
+        missing.append({"field": "time_unit", "column": headers[0]})
+    selected_channel = spec.get("channel")
+    secondary_channel = spec.get("secondary_channel")
+    for idx, header in enumerate(headers[1:], 1):
+        row_u = unit_row[idx] if unit_row and idx < len(unit_row) else None
+        if selected_channel:
+            if header == selected_channel:
+                col_u = spec.get("unit") or infer_value_unit(header) or row_u
+                if not col_u:
+                    missing.append({"field": "unit", "column": header})
+            elif secondary_channel and header == secondary_channel:
+                sec_u = spec.get("secondary_unit") or infer_value_unit(header) or row_u
+                if not sec_u:
+                    missing.append({"field": "secondary_unit", "column": header})
+            continue
+        if secondary_channel and header == secondary_channel:
+            sec_u = spec.get("secondary_unit") or infer_value_unit(header) or row_u
+            if not sec_u:
+                missing.append({"field": "secondary_unit", "column": header})
+            continue
+        col_u = spec.get("unit") or infer_value_unit(header) or row_u
+        if not col_u:
+            missing.append({"field": "unit", "column": header})
+    if missing:
+        out = {"samples": count, "time_column": headers[0],
+               "encoding": encoding, "missing_units": missing,
+               "channels": [{"name": headers[i]} for i in range(1, len(headers))]}
+        if table["skipped_preamble"]:
+            out["skipped_preamble_lines"] = table["skipped_preamble"]
+        if table.get("instrument_format"):
+            out["instrument_format"] = table["instrument_format"]
+        if table.get("reconstructed_time"):
+            out["reconstructed_time"] = True
+        return out
+    out = {"samples": count, "start": first[0], "end": prev[0], "time_column": headers[0],
+           "encoding": encoding, "missing_units": missing,
+           "channels": [{"name": headers[i], "min": low[i], "max": high[i],
+                         "peak_to_peak": high[i] - low[i], "changes": changes[i]}
+                        for i in range(1, len(headers))],
+           "first_channel_first_change_times": gaps}
+    if table["skipped_preamble"]:
+        out["skipped_preamble_lines"] = table["skipped_preamble"]
+    if table.get("instrument_format"):
+        out["instrument_format"] = table["instrument_format"]
+    if table.get("reconstructed_time"):
+        out["reconstructed_time"] = True
+    return out
 
 
 def project_evidence(base, case):
@@ -487,13 +619,12 @@ def _open_csv(path):
     return io.StringIO(text), dialect
 
 
-def _read_multi_series(path, time_col, channels):
-    """Read time and one or more named channels with identical strict validation."""
-    table = parse_csv_table(path.read_bytes())
+def _series_from_table(table, name, time_col, channels):
+    """Extract time and one or more channels from an already-parsed CSV table."""
     headers = table["headers"]
     for column in (time_col, *channels):
         if column not in headers:
-            raise ValueError(f"{path.name} 缺少列 {column}")
+            raise ValueError(f"{name} 缺少列 {column}")
     t_idx = headers.index(time_col)
     v_idxs = [headers.index(ch) for ch in channels]
     times = []
@@ -501,14 +632,21 @@ def _read_multi_series(path, time_col, channels):
     previous = -math.inf
     for row in table["rows"]:
         if len(row) != len(headers):
-            raise ValueError(f"{path.name} 列数不一致")
+            raise ValueError(f"{name} 列数不一致")
         t = number(row[t_idx])
         if t <= previous:
-            raise ValueError(f"{path.name} 时间列必须严格递增")
+            raise ValueError(f"{name} 时间列必须严格递增")
         previous = t
         times.append(t)
         for slot, idx in enumerate(v_idxs):
             series[slot].append(number(row[idx]))
+    return times, series
+
+
+def _read_multi_series(path, time_col, channels):
+    """Read time and one or more named channels with identical strict validation."""
+    table = parse_csv_table(path.read_bytes())
+    times, series = _series_from_table(table, path.name, time_col, channels)
     return times, series, table
 
 
@@ -637,6 +775,7 @@ def _measure_i2c_edges(times, values, v_low, v_high, sample_interval_s):
         med_r = statistics.median(rise_dts)
         out["rise_time_ns"] = round(med_r * 1e9, 2)
         out["rise_time_max_ns"] = round(max(rise_dts) * 1e9, 2)
+        out["_rise_times_ns"] = [dt * 1e9 for dt in rise_dts]
         if sample_interval_s and med_r < 2.0 * sample_interval_s:
             out["rise_time_resolution_limited"] = True
     if fall_dts:
@@ -645,7 +784,12 @@ def _measure_i2c_edges(times, values, v_low, v_high, sample_interval_s):
 
 
 def _binarize_i2c_channel(times, values, unit, sample_interval_s):
-    """Convert an analog or logic I2C signal into 0/1 plus physical-layer stats."""
+    """Convert an analog or logic I2C signal into 0/1 plus physical-layer stats.
+
+    Uses split-level estimation around the global midpoint (requiring >= 2 samples
+    on each side) so brief I2C bursts inside a long idle-high window are detected
+    instead of being hidden by 5%/95% global percentiles.
+    """
     if unit == "logic":
         if any(v not in (0, 1) for v in values):
             raise ValueError("逻辑通道只接受 0 和 1")
@@ -656,10 +800,18 @@ def _binarize_i2c_channel(times, values, unit, sample_interval_s):
             info["stuck_state"] = "stuck_low" if logic[0] == 0 else "idle_high"
         return logic, info
     ordered = sorted(values)
-    v_low = _percentile(ordered, 0.05)
-    v_high = _percentile(ordered, 0.95)
-    swing = v_high - v_low
+    v_min, v_max = ordered[0], ordered[-1]
     mean_v = statistics.fmean(values)
+    mid_raw = (v_min + v_max) / 2.0
+    low_cluster = [v for v in ordered if v < mid_raw]
+    high_cluster = [v for v in ordered if v >= mid_raw]
+    if (v_max - v_min) >= 0.8 and len(low_cluster) >= 2 and len(high_cluster) >= 2:
+        v_low = _percentile(low_cluster, 0.20)
+        v_high = _percentile(high_cluster, 0.80)
+    else:
+        v_low = _percentile(ordered, 0.05)
+        v_high = _percentile(ordered, 0.95)
+    swing = v_high - v_low
     info = {
         "unit": unit,
         "v_low_V": round(v_low, 4),
@@ -693,13 +845,13 @@ def _binarize_i2c_channel(times, values, unit, sample_interval_s):
 
 
 def _classify_i2c_speed(freq_khz):
-    if freq_khz <= 110.0:
+    if freq_khz <= 100.5:
         return "Standard (≤100 kHz)", 1000.0
-    if freq_khz <= 440.0:
+    if freq_khz <= 402.0:
         return "Fast (≤400 kHz)", 300.0
-    if freq_khz <= 1100.0:
+    if freq_khz <= 1005.0:
         return "Fast-Plus (≤1 MHz)", 120.0
-    return "High-Speed / Non-standard (>1 MHz)", 120.0
+    return "Non-standard (>1 MHz)", None
 
 
 def _estimate_i2c_scl_freq(times, scl_logic):
@@ -720,30 +872,81 @@ def _estimate_i2c_scl_freq(times, scl_logic):
 
 
 def _decode_i2c_transactions(times, scl_logic, sda_logic):
-    """Decode START/Repeated-START/STOP, 7-bit addresses, bytes and ACK/NACK."""
+    """Decode START/Repeated-START/STOP, 7-bit addresses, bytes and ACK/NACK.
+
+    Uses a byte-boundary ``pending_bit`` latch so the SCL rising edge preparing
+    a STOP or Repeated START is discarded instead of producing a false
+    ``trailing_bits=1``.
+    """
     transactions = []
     current = None
     bits = []
+    pending_bit = None
     start_count = 0
     repeated_start_count = 0
     stop_count = 0
     ack_count = 0
     nack_count = 0
+    simultaneous_edges = 0
+    write_data_nacks = []
+    read_final_nacks = 0
 
     def close_frame(ended_by):
-        nonlocal current, bits
+        nonlocal current, bits, pending_bit, read_final_nacks
         if current is None:
             return
+        # On STOP / Repeated START, a single pending bit latched on the setup SCL
+        # rising edge is the bus-condition setup clock, not a partial data bit.
+        if ended_by == "incomplete" and pending_bit is not None:
+            bits.append(pending_bit)
+        pending_bit = None
         if bits:
             current["trailing_bits"] = len(bits)
         current["ended_by"] = ended_by
+        total_bytes = len(current["data_bytes"])
+        if current["rw"] == "R" and total_bytes > 0 and current["data_bytes"][-1]["ack"] is False:
+            read_final_nacks += 1
+            current["data_bytes"][-1]["normal_read_end_nack"] = True
+        if total_bytes > 64:
+            current["data_bytes"] = current["data_bytes"][:64]
+            current["data_bytes_truncated"] = True
+            current["total_data_bytes"] = total_bytes
         transactions.append(current)
         current = None
         bits = []
 
+    def push_bit(bit_val):
+        nonlocal ack_count, nack_count
+        bits.append(bit_val)
+        if len(bits) == 9:
+            byte_val = 0
+            for b in bits[:8]:
+                byte_val = (byte_val << 1) | b
+            ack = (bits[8] == 0)
+            if ack:
+                ack_count += 1
+            else:
+                nack_count += 1
+            if current["address_7bit"] is None:
+                current["address_7bit"] = f"0x{byte_val >> 1:02X}"
+                current["rw"] = "R" if (byte_val & 1) else "W"
+                current["address_ack"] = ack
+            else:
+                idx = len(current["data_bytes"])
+                current["data_bytes"].append({"hex": f"0x{byte_val:02X}", "ack": ack})
+                if current["rw"] == "W" and not ack:
+                    write_data_nacks.append({
+                        "address_7bit": current["address_7bit"],
+                        "byte_index": idx,
+                        "hex": f"0x{byte_val:02X}",
+                    })
+            bits.clear()
+
     for i in range(1, len(times)):
         scl_prev, scl_now = scl_logic[i - 1], scl_logic[i]
         sda_prev, sda_now = sda_logic[i - 1], sda_logic[i]
+        if scl_prev != scl_now and sda_prev != sda_now:
+            simultaneous_edges += 1
         # START or Repeated START: SDA falling while SCL is high.
         if scl_prev == 1 and scl_now == 1 and sda_prev == 1 and sda_now == 0:
             if current is not None:
@@ -759,6 +962,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
                 "ended_by": None,
             }
             bits = []
+            pending_bit = None
             continue
         # STOP: SDA rising while SCL is high.
         if scl_prev == 1 and scl_now == 1 and sda_prev == 0 and sda_now == 1:
@@ -766,25 +970,24 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
                 stop_count += 1
                 close_frame("stop")
             continue
+        if current is None:
+            continue
+        # SCL falling commits a pending byte-boundary bit (it was not STOP/Repeated-START).
+        if scl_prev == 1 and scl_now == 0 and pending_bit is not None:
+            committed = pending_bit
+            pending_bit = None
+            push_bit(committed)
+            continue
         # Sample SDA on SCL rising edge inside an active frame.
-        if current is not None and scl_prev == 0 and scl_now == 1:
-            bits.append(sda_now)
-            if len(bits) == 9:
-                byte_val = 0
-                for b in bits[:8]:
-                    byte_val = (byte_val << 1) | b
-                ack = (bits[8] == 0)
-                if ack:
-                    ack_count += 1
-                else:
-                    nack_count += 1
-                if current["address_7bit"] is None:
-                    current["address_7bit"] = f"0x{byte_val >> 1:02X}"
-                    current["rw"] = "R" if (byte_val & 1) else "W"
-                    current["address_ack"] = ack
-                else:
-                    current["data_bytes"].append({"hex": f"0x{byte_val:02X}", "ack": ack})
-                bits = []
+        if scl_prev == 0 and scl_now == 1:
+            if not bits and pending_bit is None:
+                pending_bit = sda_now
+            else:
+                if pending_bit is not None:
+                    committed = pending_bit
+                    pending_bit = None
+                    push_bit(committed)
+                push_bit(sda_now)
 
     if current is not None:
         close_frame("incomplete")
@@ -794,7 +997,27 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
     addr_nacks = sorted({tx["address_7bit"] for tx in transactions
                          if tx["address_7bit"] and tx["address_ack"] is False})
     missing_stop = any(tx["ended_by"] == "incomplete" for tx in transactions)
-    return {
+
+    # Prioritize anomalous transactions if truncating above 20 frames.
+    def _is_anomalous(tx):
+        if tx["address_ack"] is False or tx["ended_by"] == "incomplete":
+            return True
+        if tx["rw"] == "W" and any(not b["ack"] for b in tx["data_bytes"]):
+            return True
+        return False
+
+    if len(transactions) > 20:
+        anomalous = [(idx, tx) for idx, tx in enumerate(transactions) if _is_anomalous(tx)]
+        normal = [(idx, tx) for idx, tx in enumerate(transactions) if not _is_anomalous(tx)]
+        chosen = (anomalous[:12] + normal)[:20]
+        chosen.sort(key=lambda pair: pair[0])
+        kept = [{**tx, "frame_index": idx} for idx, tx in chosen]
+        truncated = True
+    else:
+        kept = transactions
+        truncated = False
+
+    out = {
         "start_count": start_count,
         "repeated_start_count": repeated_start_count,
         "stop_count": stop_count,
@@ -802,19 +1025,49 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
         "nack_count": nack_count,
         "address_acks": addr_acks,
         "address_nacks": addr_nacks,
+        "write_data_nacks": write_data_nacks[:20],
+        "read_final_nacks": read_final_nacks,
         "missing_stop": missing_stop,
         "transaction_count": len(transactions),
-        "transactions": transactions[:20],
+        "retained_transactions": len(kept),
+        "transactions_truncated": truncated,
+        "transactions": kept,
     }
+    if simultaneous_edges:
+        out["simultaneous_edge_warnings"] = simultaneous_edges
+    return out
+
+
+def _i2c_bus_key(column_name: str) -> str:
+    """Extract normalized bus identifier (e.g. '1' from 'I2C1_SCL' or 'SCL1')."""
+    m = re.search(r"i2c(\d+)", column_name, re.I)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(?:scl|sda)(\d+)", column_name, re.I)
+    if m2:
+        return m2.group(1)
+    return ""
 
 
 def _infer_i2c_partner_channel(headers, primary_channel):
-    """Find complementary SCL/SDA column if present in the same CSV."""
+    """Find complementary SCL/SDA column on the same bus if unambiguous."""
     other_cols = [h for h in headers[1:] if h != primary_channel]
     if SCL_COL_RE.search(primary_channel):
-        return next((h for h in other_cols if SDA_COL_RE.search(h)), None)
-    if SDA_COL_RE.search(primary_channel):
-        return next((h for h in other_cols if SCL_COL_RE.search(h)), None)
+        candidates = [h for h in other_cols if SDA_COL_RE.search(h)]
+    elif SDA_COL_RE.search(primary_channel):
+        candidates = [h for h in other_cols if SCL_COL_RE.search(h)]
+    else:
+        return None
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    key = _i2c_bus_key(primary_channel)
+    if key:
+        matched = [c for c in candidates if _i2c_bus_key(c) == key]
+        if len(matched) == 1:
+            return matched[0]
+    # Ambiguous multi-bus CSV: require explicit secondary_channel instead of guessing.
     return None
 
 
@@ -830,11 +1083,17 @@ def _i2c_analysis(times, primary_name, primary_values, primary_unit,
     scl_name = sda_name = None
     scl_logic = sda_logic = None
     scl_info = sda_info = None
+    role_assumed = False
     if secondary_name is not None:
         if SDA_COL_RE.search(primary_name) and not SDA_COL_RE.search(secondary_name):
             sda_name, sda_logic, sda_info = primary_name, p_logic, p_info
             scl_name, scl_logic, scl_info = secondary_name, s_logic, s_info
+        elif SCL_COL_RE.search(secondary_name) and not SCL_COL_RE.search(primary_name):
+            sda_name, sda_logic, sda_info = primary_name, p_logic, p_info
+            scl_name, scl_logic, scl_info = secondary_name, s_logic, s_info
         else:
+            if not (SCL_COL_RE.search(primary_name) or SDA_COL_RE.search(secondary_name)):
+                role_assumed = True
             scl_name, scl_logic, scl_info = primary_name, p_logic, p_info
             sda_name, sda_logic, sda_info = secondary_name, s_logic, s_info
     elif SDA_COL_RE.search(primary_name):
@@ -842,6 +1101,13 @@ def _i2c_analysis(times, primary_name, primary_values, primary_unit,
     else:
         scl_name, scl_logic, scl_info = primary_name, p_logic, p_info
 
+    # Extract raw edge lists before stripping private keys from output dict.
+    edge_lists = {}
+    for ch_name, det in ((scl_name, scl_info), (sda_name, sda_info)):
+        if ch_name and det and "_rise_times_ns" in det:
+            edge_lists[ch_name] = det.pop("_rise_times_ns")
+
+    window_dur_s = times[-1] - times[0] if len(times) >= 2 else 0.0
     out = {
         "scl_channel": scl_name,
         "sda_channel": sda_name,
@@ -850,17 +1116,20 @@ def _i2c_analysis(times, primary_name, primary_values, primary_unit,
         },
         "scl_stuck_low": bool(scl_info and scl_info.get("stuck_state") == "stuck_low"),
         "sda_stuck_low": bool(sda_info and sda_info.get("stuck_state") == "stuck_low"),
+        "observation_window_short": window_dur_s < 50e-6,
     }
+    if role_assumed:
+        out["role_assumed"] = True
     out["bus_stuck_low"] = out["scl_stuck_low"] or out["sda_stuck_low"]
 
     freq_khz = _estimate_i2c_scl_freq(times, scl_logic) if scl_logic is not None else None
+    tr_limit_ns = None
     if freq_khz is not None:
         grade, tr_limit_ns = _classify_i2c_speed(freq_khz)
         out["scl_freq_kHz"] = freq_khz
         out["speed_grade"] = grade
-        out["rise_time_limit_ns"] = tr_limit_ns
-    else:
-        tr_limit_ns = 1000.0
+        if tr_limit_ns is not None:
+            out["rise_time_limit_ns"] = tr_limit_ns
 
     # Report worst (slowest) 30%-70% rise time across measured analog I2C lines.
     rise_candidates = [
@@ -872,45 +1141,76 @@ def _i2c_analysis(times, primary_name, primary_values, primary_unit,
         worst_ch, worst_tr = max(rise_candidates, key=lambda item: item[1])
         out["rise_time_ns"] = worst_tr
         out["rise_time_channel"] = worst_ch
-        out["rise_time_limit_ns"] = tr_limit_ns
-        out["slow_rise_time"] = worst_tr > tr_limit_ns
-        if any(det.get("rise_time_resolution_limited") for det in out["channels_detail"].values()):
+        res_limited = any(det.get("rise_time_resolution_limited")
+                          for det in out["channels_detail"].values())
+        if res_limited:
             out["rise_time_resolution_limited"] = True
+            out["rise_time_unverifiable"] = True
+            out["slow_rise_time"] = False
+        elif tr_limit_ns is not None:
+            out["slow_rise_time"] = worst_tr > tr_limit_ns
+            exceed_cnt = sum(1 for dt in edge_lists.get(worst_ch, ()) if dt > tr_limit_ns)
+            out["rise_time_exceed_count"] = exceed_cnt
+        else:
+            out["slow_rise_time"] = False
 
     if scl_logic is not None and sda_logic is not None:
         out.update(_decode_i2c_transactions(times, scl_logic, sda_logic))
 
     findings = []
-    if out["sda_stuck_low"]:
-        findings.append("SDA 在观测窗内持续被拉低（疑似从机死锁或对地短路），建议先发送 9 个 SCL 脉冲并核查上拉/从机复位。")
+    if out["sda_stuck_low"] and not out["scl_stuck_low"]:
+        if scl_info and scl_info.get("stuck_state") == "idle_high":
+            findings.append("SCL 为高而 SDA 持续被拉低（疑似从机死锁或对地短路），建议先以开漏方式向 SCL 发送 9 个恢复脉冲并核查是否释放。")
+        else:
+            findings.append("SDA 在观测窗内持续处于低电平（未确认 SCL 空闲为高，需先核查 SCL 电平、上拉电源与对地阻值）。")
     if out["scl_stuck_low"]:
-        findings.append("SCL 在观测窗内持续被拉低（疑似时钟延展超时或对地短路）。")
-    if out.get("slow_rise_time"):
+        findings.append("SCL 在观测窗内持续被拉低（疑似时钟延展超时、上拉缺失或对地短路；SCL 被钳低时不可依赖 9 个恢复时钟解锁，应先排查硬件拉低原因）。")
+    if out["bus_stuck_low"] and out["observation_window_short"]:
+        findings.append("当前观测窗短于 50 µs，常低表现可能仅截取到单拍低电平，建议展宽时基复测。")
+    if out.get("rise_time_unverifiable"):
+        findings.append(
+            f"测得 30%–70% 上升时间约 {out['rise_time_ns']:.1f} ns，但采样间隔受限（<2 点/边沿），无法作确定性规范超标判定，请提高采样率复测。"
+        )
+    elif out.get("slow_rise_time"):
         findings.append(
             f"{out['rise_time_channel']} 30%–70% 上升时间 {out['rise_time_ns']:.1f} ns "
-            f"超过 {out.get('speed_grade', 'Standard (≤100 kHz)')} 上限 {out['rise_time_limit_ns']:.0f} ns，"
+            f"超过 {out['speed_grade']} 上限 {out['rise_time_limit_ns']:.0f} ns，"
             "提示上拉电阻偏大/缺失或总线电容过大。"
         )
     if out.get("address_nacks"):
         findings.append(
             f"检测到 7-bit 从机地址 NACK：{', '.join(out['address_nacks'])}（核对 7-bit/8-bit 地址移位、从机供电/复位及焊点）。"
         )
+    if out.get("write_data_nacks"):
+        addrs = sorted({w["address_7bit"] for w in out["write_data_nacks"] if w.get("address_7bit")})
+        findings.append(
+            f"检测到写数据字节 NACK（目标地址 {', '.join(addrs) or '未知'}，共 {len(out['write_data_nacks'])} 处），提示寄存器地址无效、从机忙或总线干扰。"
+        )
     if out.get("missing_stop"):
         findings.append("捕获到未闭合的 I²C 事务（缺少 STOP 条件），可能是总线中途异常复位或抓窗截断。")
+    if role_assumed:
+        findings.append(f"列名未包含 SCL/SDA 标识，已默认将 {scl_name} 视作 SCL、{sda_name} 视作 SDA；若通道接反请互换主/第二通道。")
     out["i2c_findings"] = findings
     return out
 
 
-def capture(base, spec, task="auto"):
+def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     """Read an inclusive time window. Headers, units and probe identity are explicit.
 
     ``task`` selects the analysis: ``auto`` decides from the declared unit and
     I2C column pairing, ``dc`` / ``ripple`` / ``uart`` / ``i2c`` force one.
     A missing time or value unit is reported as ``missing_units`` instead of
-    silently producing unitless numbers.
+    silently producing unitless numbers.  Passing ``raw_bytes`` ensures the
+    analysis uses a single immutable snapshot without re-reading disk.
     """
-    path = Path(base) / spec["file"]
-    raw_bytes = path.read_bytes()
+    if task not in ("auto", "dc", "ripple", "uart", "i2c"):
+        raise ValueError(f"不支持的波形分析模式：{task}")
+    if raw_bytes is None:
+        path = Path(base) / spec["file"]
+        raw_bytes = path.read_bytes()
+        file_label = path.name
+    else:
+        file_label = Path(spec.get("file") or "capture.csv").name
     table = parse_csv_table(raw_bytes)
     headers = table["headers"]
     unit_row = table["unit_row"]
@@ -923,7 +1223,12 @@ def capture(base, spec, task="auto"):
 
     # Auto-detect paired SCL+SDA columns when task="i2c" or task="auto" with both present.
     secondary_channel = spec.get("secondary_channel")
-    if not secondary_channel and spec.get("channel") in headers:
+    if secondary_channel:
+        if secondary_channel == spec.get("time"):
+            raise ValueError(f"第二通道不能与时间列 {secondary_channel} 相同")
+        if secondary_channel == spec.get("channel"):
+            raise ValueError(f"第二通道不能与主通道 {secondary_channel} 相同")
+    elif spec.get("channel") in headers:
         partner = _infer_i2c_partner_channel(headers, spec["channel"])
         if partner and task in ("auto", "i2c"):
             secondary_channel = partner
@@ -945,15 +1250,17 @@ def capture(base, spec, task="auto"):
                         "header_unit": _header_unit(spec.get("channel"))})
 
     sec_row_unit = None
+    sec_hdr_u = None
     sec_declared_unit = None
     if effective_mode_hint == "i2c" and secondary_channel:
         if secondary_channel not in headers:
-            raise ValueError(f"{path.name} 缺少第二通道列 {secondary_channel}")
+            raise ValueError(f"{file_label} 缺少第二通道列 {secondary_channel}")
         if unit_row:
             sec_row_unit = unit_row[headers.index(secondary_channel)]
         sec_hdr_u = _header_unit(secondary_channel)
         sec_inferred = VALUE_ALIASES.get(sec_hdr_u) if sec_hdr_u else None
-        sec_declared_unit = spec.get("secondary_unit") or sec_row_unit or sec_inferred or spec.get("unit")
+        # Never guess secondary channel unit from the primary channel!
+        sec_declared_unit = spec.get("secondary_unit") or sec_row_unit or sec_inferred
         if not sec_declared_unit:
             missing.append({"field": "secondary_unit", "column": secondary_channel,
                             "header_unit": sec_hdr_u})
@@ -969,8 +1276,8 @@ def capture(base, spec, task="auto"):
         meta["reconstructed_time"] = True
     if missing:
         meta["missing_units"] = missing
-        meta["warning"] = ("缺少时间或电压单位声明，未输出任何数值；"
-                           "请在 captures 中补齐 time_unit 与 unit，或在网页端单位设置中补选。")
+        meta["warning"] = ("缺少时间或通道电压/逻辑单位声明，未输出任何数值；"
+                           "请在 captures 中补齐 time_unit、unit（及双通道 secondary_unit），或在网页端单位设置中补选。")
         return meta
     norm_t_decl = normalize_time_unit(declared_time)
     norm_v_decl = normalize_value_unit(declared_unit)
@@ -1005,26 +1312,36 @@ def capture(base, spec, task="auto"):
 
     if mode == "i2c" and secondary_channel:
         norm_sec_unit = normalize_value_unit(sec_declared_unit)
+        if norm_sec_unit not in VALUE_FACTORS:
+            raise ValueError(f"不支持的第二通道单位：{sec_declared_unit}")
+        if sec_hdr_u and sec_hdr_u in VALUE_ALIASES and norm_sec_unit != VALUE_ALIASES[sec_hdr_u]:
+            raise ValueError(
+                f"第二通道列 {secondary_channel} 表头单位（{sec_hdr_u}）与声明单位（{sec_declared_unit}）冲突")
+        if sec_row_unit and sec_row_unit.lower() in VALUE_ALIASES \
+                and norm_sec_unit != VALUE_ALIASES[sec_row_unit.lower()]:
+            raise ValueError(
+                f"第二通道列 {secondary_channel} 单位行（{sec_row_unit}）与声明单位（{sec_declared_unit}）冲突")
         sec_factor = VALUE_FACTORS[norm_sec_unit]
-        all_times, series_list, _ = _read_multi_series(
-            path, spec["time"], [spec["channel"], secondary_channel])
+        all_times, series_list = _series_from_table(
+            table, file_label, spec["time"], [spec["channel"], secondary_channel])
         rows_in_win = [
             (t, v1, v2)
             for t, v1, v2 in zip(all_times, series_list[0], series_list[1])
             if start <= t <= end
         ]
         if len(rows_in_win) < 2:
-            raise ValueError(f"{path.name} 选窗至少需要两个样本")
+            raise ValueError(f"{file_label} 选窗至少需要两个样本")
         times = [t * time_factor for t, _, _ in rows_in_win]
         values = [v1 * factor for _, v1, _ in rows_in_win]
         sec_values = [v2 * sec_factor for _, _, v2 in rows_in_win]
     else:
         norm_sec_unit = None
         sec_values = None
-        all_times, all_values, _ = _read_series(path, spec)
-        pairs = [(t, v) for t, v in zip(all_times, all_values) if start <= t <= end]
+        all_times, series_list = _series_from_table(
+            table, file_label, spec["time"], [spec["channel"]])
+        pairs = [(t, v) for t, v in zip(all_times, series_list[0]) if start <= t <= end]
         if len(pairs) < 2:
-            raise ValueError(f"{path.name} 选窗至少需要两个样本")
+            raise ValueError(f"{file_label} 选窗至少需要两个样本")
         times = [t * time_factor for t, _ in pairs]
         values = [v * factor for _, v in pairs]
 

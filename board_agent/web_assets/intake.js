@@ -221,83 +221,115 @@ function csvUnit(label, time, standalone = false) {
   return key === "logic" || (!standalone && /^(tx|rx|d[0-7])$/.test(key)) ? "logic" : "";
 }
 
+const PREAMBLE_KEYS = new Set([
+  "record length", "sample interval", "source", "model", "firmware version",
+  "memory length", "trigger point", "horizontal units", "vertical units",
+  "x units", "y units", "time units", "waveform type", "channel",
+  "vertical scale", "vertical offset", "horizontal scale", "increment", "start",
+]);
+
 /* Keep only the selected channel in compact chunks. Bound canvas work by width. */
 async function drawWave(canvas, file, hint, spec) {
   const text = await file.text();
   if (!canvas.isConnected) return;
-  const lines = text.matchAll(/[^\r\n]+/g);
+  const rawLines = text.split(/\r?\n/);
+  const numeric = s => !!s && Number.isFinite(Number(s));
+  // Detect delimiter from lower data-bearing lines; only skip leading "; " comments when not semicolon-delimited.
+  const probeLines = rawLines.filter(l => l.trim() && !/^\s*(?:#|;\s)/.test(l));
+  const probeSample = (probeLines.length > 6 ? probeLines.slice(-16) : probeLines).join("\n");
+  const delim = [",", ";", "\t"].map(d => [d, (probeSample.split(d).length - 1)]).sort((a, b) => b[1] - a[1])[0][0];
+  const allowSemiComment = delim !== ";";
+  const splitRow = line => line.split(delim).map(s => s.trim().replace(/^"|"$/g, "").trim());
+
+  // Pre-scan first ~40 non-empty rows for Tektronix side-by-side metadata (so Source/Units are known before channel selection).
   let headers = [], unitRow = [], channels = [], channelIndex = -1;
   let rigolStart = null, rigolInc = null, tekSideOffset = 0;
   const preambleMeta = {};
-  const numeric = s => !!s && Number.isFinite(Number(s));
+  const nonEmptyHead = [];
+  for (let i = 0, seen = 0; i < rawLines.length && seen < 40; i++) {
+    const ln = rawLines[i];
+    if (!ln.trim() || ln.trim().startsWith("#")) continue;
+    if (allowSemiComment && seen === 0 && ln.trimStart().startsWith("; ")) continue;
+    nonEmptyHead.push(splitRow(ln));
+    seen++;
+  }
+  if (nonEmptyHead.length >= 2 && nonEmptyHead[0].length >= 5
+      && nonEmptyHead.slice(0, Math.min(6, nonEmptyHead.length)).every(
+        r => r.length === nonEmptyHead[0].length && r[2] === "" && numeric(r[3]) && numeric(r[4]))) {
+    tekSideOffset = 3;
+    for (const r of nonEmptyHead) {
+      if (r[0] && r[1]) preambleMeta[r[0].toLowerCase()] = r[1];
+    }
+    const chCount = nonEmptyHead[0].length - 4;
+    const src = preambleMeta.source || preambleMeta.channel;
+    headers = ["TIME", ...Array.from({length: chCount}, (_, i) => (chCount === 1 && src ? src : "CH" + (i + 1)))];
+    const pt = csvUnit(preambleMeta["horizontal units"] || preambleMeta["x units"] || preambleMeta["time units"] || "", true, true);
+    const pv = csvUnit(preambleMeta["vertical units"] || preambleMeta["y units"] || "", false, true);
+    if (pt || pv) unitRow = [pt, ...Array(chCount).fill(pv)];
+    channels = headers.slice(1);
+    channelIndex = headers.indexOf(spec.channel || channels[0], 1);
+  }
+
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   const chunks = [];
   const block = 16384;
-  let n = 0, invalid = false;
-  for (const [line] of lines) {
-    if (/^\s*(?:#|;\s|$)/.test(line)) continue;
-    const rawCells = line.split(/[,;\t]/).map(s => s.trim().replace(/^"|"$/g, "").trim());
+  let n = 0, invalid = false, leadingComment = true;
+  for (const line of rawLines) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    if (allowSemiComment && leadingComment && line.trimStart().startsWith("; ")) continue;
+    leadingComment = false;
+    const rawCells = splitRow(line);
     let cells = rawCells;
-    if (channelIndex < 0) {
-      // Tektronix side-by-side layout: key,val,,time,volt[,ch2...]
-      if (rawCells.length >= 5 && rawCells[2] === "" && numeric(rawCells[3]) && numeric(rawCells[4])) {
-        tekSideOffset = 3;
-        if (rawCells[0] && rawCells[1]) preambleMeta[rawCells[0].toLowerCase()] = rawCells[1];
-        const chCount = rawCells.length - 4;
-        headers = ["TIME", ...Array.from({length: chCount}, (_, i) =>
-          chCount === 1 && preambleMeta.source ? preambleMeta.source : "CH" + (i + 1))];
-        const pt = csvUnit(preambleMeta["horizontal units"] || "", true, true);
-        const pv = csvUnit(preambleMeta["vertical units"] || "", false, true);
-        if (pt && pv) unitRow = [pt, ...Array(chCount).fill(pv)];
-        channels = headers.slice(1);
-        channelIndex = headers.indexOf(spec.channel || channels[0], 1);
-        if (channelIndex < 1) break;
-        cells = rawCells.slice(tekSideOffset);
-      } else {
-        while (cells.length > 2 && !cells.at(-1)) cells.pop();
-        if (cells.length < 2) continue;
-        // Rigol Sequence + Start/Increment header & meta row
-        if (headers.length >= 4 && headers.at(-2)?.toLowerCase() === "start"
-            && headers.at(-1)?.toLowerCase() === "increment"
-            && cells.length === headers.length
-            && /^(sequence|seq|index|point)$/i.test(cells[0])
-            && numeric(cells.at(-2)) && numeric(cells.at(-1)) && Number(cells.at(-1)) > 0) {
-          rigolStart = Number(cells.at(-2));
-          rigolInc = Number(cells.at(-1));
-          headers = headers.slice(0, -2);
-          unitRow = ["s", ...cells.slice(1, -2)];
-          continue;
-        }
-        if (!numeric(cells[0])) {
-          if (headers.length === cells.length && cells.filter(Boolean).length >= 2
-              && cells.every((s, i) => !s || csvUnit(s, i === 0, true))) {
-            unitRow = cells;
-          } else if (cells.length >= 2 && cells.every((s, i) => !s || csvUnit(s, i === 0, true))
-              && cells.filter(Boolean).length >= 2) {
-            // Siglent headerless unit row (e.g. "Second,Volt")
-            unitRow = cells;
-            const src = preambleMeta.source || preambleMeta.channel;
-            headers = ["Time", ...(cells.length === 2 && src ? [src]
-              : Array.from({length: cells.length - 1}, (_, i) => "CH" + (i + 1)))];
-          } else {
-            if (cells[0] && cells[1]) preambleMeta[cells[0].toLowerCase()] = cells[1];
-            headers = cells;
-            unitRow = [];
-          }
-          continue;
-        }
-        if (!unitRow.length && preambleMeta["horizontal units"] && preambleMeta["vertical units"]) {
-          const pt = csvUnit(preambleMeta["horizontal units"], true, true);
-          const pv = csvUnit(preambleMeta["vertical units"], false, true);
-          if (pt && pv) unitRow = [pt, ...Array(headers.length - 1).fill(pv)];
-        }
-        channels = headers.slice(1).filter((name, i) => name && numeric(cells[i + 1]));
-        channelIndex = headers.indexOf(spec.channel || channels[0], 1);
-        if (channelIndex < 1) break;
-      }
-    } else if (tekSideOffset) {
-      if (rawCells[0] && rawCells[1]) preambleMeta[rawCells[0].toLowerCase()] = rawCells[1];
+    if (tekSideOffset) {
+      if (rawCells.length < 5 || rawCells[2] !== "") { invalid = true; continue; }
       cells = rawCells.slice(tekSideOffset);
+    } else if (channelIndex < 0) {
+      while (cells.length > 2 && !cells.at(-1)) cells.pop();
+      if (cells.length < 2) continue;
+      // Rigol Sequence + Start/Increment header & meta row (validate every channel unit)
+      if (headers.length >= 4 && headers.at(-2)?.toLowerCase() === "start"
+          && headers.at(-1)?.toLowerCase() === "increment"
+          && cells.length === headers.length
+          && /^(sequence|seq|index|point)$/i.test(cells[0])
+          && numeric(cells.at(-2)) && numeric(cells.at(-1)) && Number(cells.at(-1)) > 0
+          && cells.slice(1, -2).every(u => !!csvUnit(u, false, true))) {
+        rigolStart = Number(cells.at(-2));
+        rigolInc = Number(cells.at(-1));
+        headers = headers.slice(0, -2);
+        unitRow = ["s", ...cells.slice(1, -2)];
+        continue;
+      }
+      if (!numeric(cells[0])) {
+        if (cells.length === 2 && PREAMBLE_KEYS.has(cells[0].toLowerCase())) {
+          preambleMeta[cells[0].toLowerCase()] = cells[1];
+          continue;
+        }
+        if (headers.length === cells.length && cells.filter(Boolean).length >= 2
+            && cells.every((s, i) => !s || csvUnit(s, i === 0, true))) {
+          unitRow = cells;
+        } else if (Object.keys(preambleMeta).length && cells.length >= 2
+            && cells.every((s, i) => !s || csvUnit(s, i === 0, true))
+            && cells.filter(Boolean).length >= 2) {
+          // Siglent headerless unit row after preamble metadata (e.g. "Second,Volt")
+          unitRow = cells;
+          const src = preambleMeta.source || preambleMeta.channel;
+          headers = ["Time", ...(cells.length === 2 && src ? [src]
+            : Array.from({length: cells.length - 1}, (_, i) => "CH" + (i + 1)))];
+        } else {
+          if (cells[0] && cells[1]) preambleMeta[cells[0].toLowerCase()] = cells[1];
+          headers = cells;
+          unitRow = [];
+        }
+        continue;
+      }
+      if (!unitRow.length && Object.keys(preambleMeta).length) {
+        const pt = csvUnit(preambleMeta["horizontal units"] || preambleMeta["x units"] || preambleMeta["time units"] || "", true, true);
+        const pv = csvUnit(preambleMeta["vertical units"] || preambleMeta["y units"] || "", false, true);
+        if (pt || pv) unitRow = [pt, ...Array(headers.length - 1).fill(pv)];
+      }
+      channels = headers.slice(1).filter((name, i) => name && numeric(cells[i + 1]));
+      channelIndex = headers.indexOf(spec.channel || channels[0], 1);
+      if (channelIndex < 1) break;
     }
     const rawT = Number(cells[0]);
     const t = rigolInc !== null ? rigolStart + rawT * rigolInc : rawT;
@@ -317,19 +349,16 @@ async function drawWave(canvas, file, hint, spec) {
     data[offset + 1] = v;
     n++;
   }
-  if (tekSideOffset && !unitRow.length && preambleMeta["horizontal units"] && preambleMeta["vertical units"]) {
-    const pt = csvUnit(preambleMeta["horizontal units"], true, true);
-    const pv = csvUnit(preambleMeta["vertical units"], false, true);
-    if (pt && pv) unitRow = [pt, ...Array(headers.length - 1).fill(pv)];
-  }
   const channel = headers[channelIndex];
   const time = spec.time_unit || csvUnit(headers[0], true) || csvUnit(unitRow[0], true);
   const unit = spec.unit || csvUnit(unitRow[channelIndex], false) || csvUnit(channel, false);
-  const info = {channels, missing: !time || !unit};
+  const secIdx = spec.secondary_channel ? headers.indexOf(spec.secondary_channel, 1) : -1;
+  const secUnit = secIdx > 0 ? (spec.secondary_unit || csvUnit(unitRow[secIdx], false) || csvUnit(headers[secIdx], false)) : "ok";
+  const info = {channels, missing: !time || !unit || !secUnit};
   if (invalid || n < 2 || info.missing) {
     hint.className = "warning";
     hint.textContent = invalid || n < 2 ? "请检查数值与时间顺序，至少需要两个递增样本。"
-      : "请补选" + [!time && "时间单位", !unit && "数值单位"].filter(Boolean).join("和") + "。";
+      : "请补选" + [!time && "时间单位", !unit && "数值单位", !secUnit && "第二通道单位"].filter(Boolean).join("和") + "。";
   } else {
     hint.className = "";
     hint.textContent = time + " → " + channel + " (" + unit + ") · " + n.toLocaleString() + " 点";
@@ -405,7 +434,7 @@ function csvSettings(li, name, entry) {
     input.dataset.spec = prop;
     if (choices) {
       const labels = prop === "task" ? {dc: "直流", ripple: "纹波", uart: "UART", i2c: "I²C"}
-        : prop === "unit" ? {logic: "逻辑 0-1"} : {};
+        : (prop === "unit" || prop === "secondary_unit") ? {logic: "逻辑 0-1"} : {};
       for (const value of ["", ...choices]) {
         const option = node("option", Object.hasOwn(labels, value) ? labels[value] : value || "自动");
         option.value = value;
@@ -413,15 +442,20 @@ function csvSettings(li, name, entry) {
       }
     } else {
       input.maxLength = 120;
-      input.placeholder = prop === "channel" ? "自动，或填写列名" : "可选";
+      input.placeholder = prop === "channel" || prop === "secondary_channel" ? "自动，或填写列名" : "可选";
     }
     input.value = prop === "task" && spec.task === "auto" ? "" : spec[prop] || "";
     input[choices ? "onchange" : "oninput"] = () => {
       const value = input.value.trim();
       if (value) spec[prop] = value;
       else delete spec[prop];
+      if (prop === "channel" && spec.secondary_channel && spec.secondary_channel === value) {
+        delete spec.secondary_channel;
+        const secEl = grid.querySelector('[data-spec="secondary_channel"]');
+        if (secEl) secEl.value = "";
+      }
       csvSpecs[key] = spec;
-      if (entry.file && ["time_unit", "unit", "channel"].includes(prop)) {
+      if (entry.file && ["time_unit", "unit", "channel", "secondary_channel", "secondary_unit"].includes(prop)) {
         preview();
       }
     };
@@ -437,16 +471,22 @@ function csvSettings(li, name, entry) {
       field("通道", "channel").parentElement.className = "wide";
     }
     if (channels.length > 1) {
-      field("第二通道（I²C）", "secondary_channel", channels).parentElement.className = "wide";
+      const secChoices = channels.filter(c => c !== (spec.channel || channels[0]));
+      field("第二通道（I²C）", "secondary_channel", secChoices.length ? secChoices : channels).parentElement.className = "wide";
+    } else if (!channels.length && spec.secondary_channel) {
+      field("第二通道（I²C）", "secondary_channel").parentElement.className = "wide";
     }
     field("时间单位", "time_unit", ["s", "ms", "us", "ns"]);
     field("数值单位", "unit", ["V", "mV", "logic"]);
+    if (channels.length > 1 || spec.secondary_channel || spec.secondary_unit) {
+      field("第二通道单位", "secondary_unit", ["V", "mV", "logic"]);
+    }
     field("分析模式", "task", ["dc", "ripple", "uart", "i2c"]);
     field("测点名", "point");
     if (entry.settingsOpen === undefined && (info?.missing || channels.length > 1)) details.open = true;
   }
   function preview() {
-    const selection = JSON.stringify([spec.channel, spec.time_unit, spec.unit]);
+    const selection = JSON.stringify([spec.channel, spec.time_unit, spec.unit, spec.secondary_channel, spec.secondary_unit]);
     if (entry.preview?.selection !== selection) entry.preview = null;
     if (!entry.preview) {
       const canvas = node("canvas", undefined, "wave");

@@ -125,7 +125,7 @@ python -X utf8 -m unittest -v
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 181 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、仪器原生 CSV 与 I²C 波形分析、68 条故障知识库、MCP Server、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 186 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、仪器原生 CSV 与 I²C 波形分析、68 条故障知识库、MCP Server、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
 | **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext` 内 `extension.json` 与 `dist/index.js` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
@@ -139,7 +139,7 @@ python -X utf8 -m unittest -v
 
 | 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（181 项全绿）及案例 A/B/C 全部报告复算 |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（186 项全绿）及案例 A/B/C 全部报告复算 |
 | **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 7 个只读硬件与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
 | **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`test_agent_loop.py`、`test_audit_regression.py`） |
 | **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |

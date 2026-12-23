@@ -21,7 +21,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import eda_parser
 from .agent import AgentError, ReviewCancelled, retry_once
-from .evidence import TIME_ALIASES, VALUE_ALIASES, normalize_time_unit, normalize_value_unit, parse_csv_table
+from .evidence import (TIME_ALIASES, VALUE_ALIASES, normalize_time_unit,
+                       normalize_value_unit, parse_csv_table, summarize_wave)
 from .offline import offline_report
 from .providers import ProviderError, ScriptedProvider, build, build_auto_candidates
 from .report import markdown as report_markdown
@@ -224,7 +225,15 @@ def _validate_csv_specs(raw_specs):
                 entry["task"] = task
         sec_ch = str(spec.get("secondary_channel") or "").strip()
         if sec_ch:
+            if entry.get("channel") and sec_ch == entry["channel"]:
+                raise ValueError(f"第二通道不能与主通道 {sec_ch} 相同")
             entry["secondary_channel"] = sec_ch[:120]
+        sec_unit = str(spec.get("secondary_unit") or "").strip()
+        if sec_unit:
+            norm_su = normalize_value_unit(sec_unit)
+            if str(norm_su).lower() not in VALUE_ALIASES:
+                raise ValueError(f"不支持的第二通道单位：{sec_unit}")
+            entry["secondary_unit"] = VALUE_ALIASES[str(norm_su).lower()]
         channel = str(spec.get("channel") or "").strip()[:120]
         if channel:
             entry["channel"] = channel
@@ -334,83 +343,7 @@ def image_payload(image, label):
     return {"name": label, "data": base64.b64encode(output.getvalue()).decode("ascii")}
 
 
-def wave(raw, spec=None):
-    """Column statistics for the interactive canvas, with explicit unit checking."""
-    table = parse_csv_table(raw)
-    encoding = table["encoding"]
-    headers = table["headers"]
-    unit_row = table["unit_row"]
-    if len(headers) < 2 or len(headers) > 32:
-        raise ValueError("波形 CSV 需含时间列和至少一个通道，最多 32 列")
-    low = [math.inf] * len(headers)
-    high = [-math.inf] * len(headers)
-    changes = [0] * len(headers)
-    prev = None
-    count = 0
-    gaps = []
-    first = None
-    for row in table["rows"]:
-        if not any(row):
-            continue
-        if len(row) != len(headers):
-            raise ValueError("CSV 列数不一致")
-        values = list(map(float, row))
-        if not all(map(math.isfinite, values)):
-            raise ValueError("CSV 含无效数值")
-        if prev:
-            if values[0] <= prev[0]:
-                raise ValueError("CSV 第一列必须为严格递增的时间")
-            if len(gaps) < 32 and values[1] != prev[1]:
-                gaps.append(values[0])
-        if first is None:
-            first = values
-        for i, v in enumerate(values):
-            low[i] = min(low[i], v)
-            high[i] = max(high[i], v)
-            if prev and v != prev[i]:
-                changes[i] += 1
-        prev = values
-        count += 1
-    if count < 2:
-        raise ValueError("CSV 至少需要两个采样点")
-    from .tools import _infer_time_unit, _infer_value_unit
-    spec = spec or {}
-    time_unit = spec.get("time_unit") or _infer_time_unit(headers[0]) or (unit_row[0] if unit_row else None)
-    missing = []
-    if not time_unit:
-        missing.append({"field": "time_unit", "column": headers[0]})
-    selected_channel = spec.get("channel")
-    for idx, header in enumerate(headers[1:], 1):
-        if selected_channel and header != selected_channel:
-            continue
-        row_u = unit_row[idx] if unit_row and idx < len(unit_row) else None
-        col_u = spec.get("unit") or _infer_value_unit(header) or row_u
-        if not col_u:
-            missing.append({"field": "unit", "column": header})
-    if missing:
-        out = {"samples": count, "time_column": headers[0],
-               "encoding": encoding, "missing_units": missing,
-               "channels": [{"name": headers[i]} for i in range(1, len(headers))]}
-        if table["skipped_preamble"]:
-            out["skipped_preamble_lines"] = table["skipped_preamble"]
-        if table.get("instrument_format"):
-            out["instrument_format"] = table["instrument_format"]
-        if table.get("reconstructed_time"):
-            out["reconstructed_time"] = True
-        return out
-    out = {"samples": count, "start": first[0], "end": prev[0], "time_column": headers[0],
-           "encoding": encoding, "missing_units": missing,
-           "channels": [{"name": headers[i], "min": low[i], "max": high[i],
-                         "peak_to_peak": high[i] - low[i], "changes": changes[i]}
-                        for i in range(1, len(headers))],
-           "first_channel_first_change_times": gaps}
-    if table["skipped_preamble"]:
-        out["skipped_preamble_lines"] = table["skipped_preamble"]
-    if table.get("instrument_format"):
-        out["instrument_format"] = table["instrument_format"]
-    if table.get("reconstructed_time"):
-        out["reconstructed_time"] = True
-    return out
+wave = summarize_wave
 
 
 def _parse_pages(text, label):

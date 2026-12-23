@@ -21,7 +21,7 @@ from pathlib import Path
 from .eda_parser import (GROUND_NET, POWER_NODES, SUPPLY_RAIL_NET,
                          AmbiguousDesignator, net_topology, decoupling_hints,
                          pcb_connectivity_hints, similar_net_candidates)
-from .evidence import capture, parse_csv_table
+from .evidence import capture, infer_time_unit, infer_value_unit, parse_csv_table
 from .knowledge import lookup_fault_knowledge as _lookup_fault_knowledge
 
 READ_ONLY_NOTE = "所有工具只读：不得执行命令、写入工程文件或访问网络。"
@@ -70,6 +70,12 @@ class EvidenceStore:
                 card["measurement_id"] = i["measurement_id"]
             if i.get("verified") is not None:
                 card["verified"] = bool(i["verified"])
+            if i.get("kind") == "csv" and isinstance(i.get("detail"), dict):
+                card["detail"] = {
+                    "channels": i["detail"].get("channels") or [],
+                    "missing_units": i["detail"].get("missing_units") or [],
+                    "time_column": i["detail"].get("time_column"),
+                }
             out.append(card)
         return out
 
@@ -356,7 +362,9 @@ class ToolBox:
     # 4. analyze_waveform
     # ------------------------------------------------------------------ #
     def analyze_waveform(self, evidence_id, channel=None, secondary_channel=None,
-                         window=None, task="auto"):
+                         secondary_unit=None, window=None, task="auto"):
+        if task not in ("auto", "dc", "ripple", "uart", "i2c"):
+            raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c")
         item = self.store.get(evidence_id)
         raw = item.get("raw")
         if raw is None:
@@ -368,24 +376,35 @@ class ToolBox:
         if not columns:
             raise ToolError(f"证据 {evidence_id} 的 CSV 没有表头。")
         spec = dict(item.get("spec") or {})
-        spec["file"] = item.get("path") or item["name"]
+        spec["file"] = item.get("name") or "capture.csv"
         spec.setdefault("time", columns[0])
-        if channel:
-            if channel not in columns:
+        if channel is not None:
+            if not isinstance(channel, str) or channel not in columns:
                 raise ToolError(f"列 {channel} 不在 {evidence_id} 中；可用：{columns}")
+            if channel == spec["time"]:
+                raise ToolError(f"主通道不能与时间列 {channel} 相同。")
             spec["channel"] = channel
         elif "channel" not in spec or spec["channel"] not in columns:
             if len(columns) < 2:
                 raise ToolError("CSV 至少需要一列时间加一列通道。")
             spec["channel"] = columns[1]
-        if secondary_channel:
-            if secondary_channel not in columns:
+        if secondary_channel is not None:
+            if not isinstance(secondary_channel, str) or secondary_channel not in columns:
                 raise ToolError(f"第二通道列 {secondary_channel} 不在 {evidence_id} 中；可用：{columns}")
+            if secondary_channel == spec["time"]:
+                raise ToolError(f"第二通道不能与时间列 {secondary_channel} 相同。")
+            if secondary_channel == spec["channel"]:
+                raise ToolError(f"第二通道不能与主通道 {secondary_channel} 相同。")
             spec["secondary_channel"] = secondary_channel
-        if window:
-            if len(window) != 2:
-                raise ToolError("window 必须是 [起点, 终点]。")
-            spec["window"] = list(window)
+        if secondary_unit is not None:
+            if not isinstance(secondary_unit, str) or not secondary_unit.strip():
+                raise ToolError("secondary_unit 必须是非空单位字符串。")
+            spec["secondary_unit"] = secondary_unit.strip()
+        if window is not None:
+            if not isinstance(window, (list, tuple)) or len(window) != 2 \
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in window):
+                raise ToolError("window 必须是包含两个有限数值的 [起点, 终点]。")
+            spec["window"] = [float(window[0]), float(window[1])]
         elif "window" not in spec:
             spec["window"] = _csv_span(raw, spec["time"])
         unit_row = table["unit_row"]
@@ -405,21 +424,12 @@ class ToolBox:
         effective_task = task
         if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c"):
             effective_task = spec["task"]
-        source = Path(spec["file"])
-        if not source.exists():
-            if self.workspace is None:
-                raise ToolError("波形文件路径不可用。")
-            source = Path(self.workspace) / "blobs" / f"{item.get('sha256') or item['id']}.csv"
-            source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_bytes(raw)
-        # capture() resolves the file relative to the folder it is given.
-        spec["file"] = source.name
         try:
-            meta = capture(source.parent, spec, task=effective_task)
+            meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw)
         except (KeyError, ValueError, OSError) as exc:
             # A forced failure on this file must not let a prior unrelated mode
             # masquerade as verified evidence for the failed request.
-            if task != "auto" or channel is not None:
+            if task != "auto" or channel is not None or secondary_channel is not None:
                 self.verified_evidence.discard(evidence_id)
             raise ToolError(f"波形分析失败：{exc}") from exc
         if meta.get("missing_units"):
@@ -619,7 +629,8 @@ TOOL_SCHEMAS = [
      "parameters": {"type": "object", "properties": {
          "evidence_id": {"type": "string"},
          "channel": {"type": "string"},
-         "secondary_channel": {"type": "string", "description": "可选：I²C 双通道模式下的第二通道列名（如 SDA 或 SCL）"},
+         "secondary_channel": {"type": "string", "description": "可选：I²C 双通道模式下的第二通道列名（如 SDA 或 SCL，必须与主通道和时间列不同）"},
+         "secondary_unit": {"type": "string", "enum": ["V", "mV", "uV", "logic"], "description": "可选：显式声明第二通道的电压或逻辑单位"},
          "window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
          "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart", "i2c"]}},
          "required": ["evidence_id"]}},
@@ -691,35 +702,8 @@ def _csv_span(raw: bytes, time_column):
     return [first or 0.0, last if last is not None else 0.0]
 
 
-def _infer_time_unit(column):
-    token = str(column or "").strip().lower()
-    for suffix, canonical in (
-        ("milliseconds", "ms"), ("millisecond", "ms"), ("msec", "ms"),
-        ("microseconds", "us"), ("microsecond", "us"), ("usec", "us"),
-        ("nanoseconds", "ns"), ("nanosecond", "ns"), ("nsec", "ns"),
-        ("seconds", "s"), ("second", "s"), ("sec", "s"),
-        ("ns", "ns"), ("us", "us"), ("µs", "us"), ("ms", "ms"), ("s", "s"),
-    ):
-        if token.endswith("_" + suffix) or token.endswith("(" + suffix + ")") \
-                or token.endswith("[" + suffix + "]"):
-            return canonical
-    return None
-
-
-def _infer_value_unit(column):
-    token = str(column or "").strip().lower()
-    for suffix, canonical in (
-        ("millivolts", "mV"), ("millivolt", "mV"),
-        ("microvolts", "uV"), ("microvolt", "uV"),
-        ("mv", "mV"), ("uv", "uV"), ("µv", "uV"),
-        ("volts", "V"), ("volt", "V"), ("v", "V"),
-    ):
-        if token.endswith("_" + suffix) or token.endswith("(" + suffix + ")") \
-                or token.endswith("[" + suffix + "]"):
-            return canonical
-    if token in ("tx", "rx", "logic", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"):
-        return "logic"
-    return None
+_infer_time_unit = infer_time_unit
+_infer_value_unit = infer_value_unit
 
 
 def _function_tokens(text):

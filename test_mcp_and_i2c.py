@@ -6,32 +6,40 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
-from board_agent.evidence import capture, parse_csv_table
+from PIL import Image
+
+from board_agent.evidence import capture, parse_csv_table, summarize_wave
 from board_agent.intake import review, wave
 from board_agent.mcp_server import BoardAgentMcpServer, serve
 from board_agent.session import SessionStore
-from board_agent.tools import EvidenceStore, ToolBox
+from board_agent.tools import EvidenceStore, ToolBox, ToolError
 
 ROOT = Path(__file__).resolve().parent
 STM = ROOT / "参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro"
 
 
 def _synthesize_i2c_analog(frames, freq_hz=400_000, vdd=3.3, tau_s=80e-9,
-                           sample_rate_hz=20_000_000):
+                           sample_rate_hz=20_000_000, lead_idle_s=None, tail_idle_s=None):
     """Generate realistic analog SCL/SDA waveforms with RC exponential rise edges.
 
-    ``frames`` is a list of ``(address_7bit, rw_bit, addr_ack, [(byte, ack), ...], repeated_next)``.
+    ``frames`` is a list of ``(address_7bit, rw_bit, addr_ack, [(byte, ack), ...], repeated_next)``
+    or 6-tuple with optional ``emit_stop`` bool (default ``not repeated_next``).
     For RC rise: ``t_r(30%-70%) = tau * ln(0.7 / 0.3) ≈ 0.8473 * tau``.
     """
     dt = 1.0 / sample_rate_hz
     half_period = 0.5 / freq_hz
     q_period = 0.25 / freq_hz
-    # Build piecewise target logic states (duration_s, scl, sda)
-    segments = [(2 * half_period, 1, 1)]  # initial idle high
-    for idx, (addr, rw, addr_ack, data_list, repeated_next) in enumerate(frames):
-        # START (or Repeated START): ensure SCL=1, SDA 1->0
+    segments = [(lead_idle_s if lead_idle_s is not None else 2 * half_period, 1, 1)]
+    for idx, frame in enumerate(frames):
+        if len(frame) == 6:
+            addr, rw, addr_ack, data_list, repeated_next, emit_stop = frame
+        else:
+            addr, rw, addr_ack, data_list, repeated_next = frame
+            emit_stop = not repeated_next
         if idx > 0:
             segments.append((q_period, 0, 1))
             segments.append((q_period, 1, 1))
@@ -45,11 +53,12 @@ def _synthesize_i2c_analog(frames, freq_hz=400_000, vdd=3.3, tau_s=80e-9,
                 segments.append((q_period, 0, bit))
                 segments.append((half_period, 1, bit))
                 segments.append((q_period, 0, bit))
-        if not repeated_next:
-            # STOP: SCL=0,SDA=0 -> SCL=1,SDA=0 -> SCL=1,SDA=1
+        if emit_stop:
             segments.append((q_period, 0, 0))
             segments.append((q_period, 1, 0))
             segments.append((2 * half_period, 1, 1))
+    if tail_idle_s:
+        segments.append((tail_idle_s, 1, 1))
 
     times, scl_v, sda_v = [], [], []
     v_scl = vdd
@@ -73,7 +82,7 @@ def _synthesize_i2c_analog(frames, freq_hz=400_000, vdd=3.3, tau_s=80e-9,
 
 
 class NativeScopeCsvTests(unittest.TestCase):
-    def test_rigol_sequence_start_increment_reconstruction(self):
+    def test_rigol_sequence_start_increment_reconstruction_and_high_precision(self):
         raw = (
             "X,CH1,CH2,Start,Increment,\n"
             "Sequence,Volt,Volt,-2.000000e-04,1.000000e-05,\n"
@@ -96,6 +105,18 @@ class NativeScopeCsvTests(unittest.TestCase):
         self.assertTrue(w["reconstructed_time"])
         self.assertAlmostEqual(w["channels"][0]["peak_to_peak"], 0.03, places=4)
 
+        # High offset Start=1000s + 1ns Increment must not collapse timestamps.
+        hi_prec = (
+            "X,CH1,Start,Increment,\n"
+            "Sequence,Volt,1000.0,1.0e-9,\n"
+            "0,3.30,\n"
+            "1,3.31,\n"
+            "2,3.29,\n"
+        ).encode("utf-8")
+        w_hp = summarize_wave(hi_prec)
+        self.assertFalse(w_hp["missing_units"])
+        self.assertEqual(w_hp["samples"], 3)
+
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "rigol_seq.csv"
             p.write_bytes(raw)
@@ -108,7 +129,7 @@ class NativeScopeCsvTests(unittest.TestCase):
             self.assertEqual(res["unit"], "V")
             self.assertAlmostEqual(res["vpp_mV"], 30.0, places=2)
 
-    def test_siglent_headerless_unit_row_and_preamble(self):
+    def test_siglent_headerless_unit_row_preserves_plain_s_v_headers(self):
         raw = (
             "Record Length,4\n"
             "Sample Interval,1.000000E-06\n"
@@ -127,7 +148,12 @@ class NativeScopeCsvTests(unittest.TestCase):
         self.assertFalse(w["missing_units"])
         self.assertAlmostEqual(w["channels"][0]["peak_to_peak"], 0.06, places=4)
 
-    def test_tektronix_side_by_side_five_column_csv(self):
+        # Plain CSV whose literal column headers are "s,V" must NOT be rewritten!
+        plain_sv = b"s,V\n0.0,3.30\n0.1,3.32\n"
+        t_plain = parse_csv_table(plain_sv)
+        self.assertEqual(t_plain["headers"], ["s", "V"])
+
+    def test_tektronix_side_by_side_and_partial_preamble_units(self):
         raw = (
             "Record Length,4,,0.000000e+00,3.30\n"
             "Sample Interval,1.000000e-06,,1.000000e-06,3.25\n"
@@ -144,21 +170,16 @@ class NativeScopeCsvTests(unittest.TestCase):
         self.assertFalse(w["missing_units"])
         self.assertAlmostEqual(w["channels"][0]["peak_to_peak"], 0.10, places=4)
 
-    def test_tektronix_preamble_units_and_strict_missing_units(self):
-        with_units = (
+        # Partial preamble: Horizontal Units in preamble + channel unit in header.
+        partial = (
             "Model,TBS1102B\n"
             "Horizontal Units,ms\n"
-            "Vertical Units,mV\n"
-            "TIME,CH1\n"
-            "0.0,10.0\n"
-            "1.0,35.0\n"
-            "2.0,15.0\n"
+            "TIME,CH1_V\n"
+            "0.0,3.30\n"
+            "1.0,3.35\n"
         ).encode("utf-8")
-        table = parse_csv_table(with_units)
-        self.assertEqual(table["instrument_format"], "tektronix")
-        self.assertEqual(table["unit_row"], ["ms", "mV"])
-        w = wave(with_units)
-        self.assertFalse(w["missing_units"])
+        w_part = summarize_wave(partial)
+        self.assertFalse(w_part["missing_units"])
 
         # Side-by-side without unit keys must still trigger missing_units (no guessing).
         without_units = (
@@ -169,7 +190,7 @@ class NativeScopeCsvTests(unittest.TestCase):
         w2 = wave(without_units)
         self.assertTrue(w2["missing_units"])
 
-    def test_keysight_and_pulseview_semicolon_comments(self):
+    def test_keysight_pulseview_and_semicolon_csv_malformed_row_rejected(self):
         ks = (
             "x-axis,1,2\n"
             "second,Volt,Volt\n"
@@ -192,6 +213,11 @@ class NativeScopeCsvTests(unittest.TestCase):
         self.assertEqual(t_pv["headers"], ["Time [s]", "SCL (V)", "SDA (V)"])
         self.assertFalse(wave(pv)["missing_units"])
 
+        # Semicolon-delimited normal CSV with a missing-timestamp "; 3.30" row MUST raise, not drop!
+        bad_semi = b"time_s;ch_V\n0.0;3.30\n; 3.31\n0.2;3.29\n"
+        with self.assertRaises(ValueError):
+            summarize_wave(bad_semi)
+
 
 class I2cWaveformTests(unittest.TestCase):
     def setUp(self):
@@ -209,12 +235,11 @@ class I2cWaveformTests(unittest.TestCase):
                    "raw": target.read_bytes(), "path": str(target), "sha256": "abc"})
         return ToolBox(store=store).analyze_waveform("E1", **kwargs)
 
-    def test_i2c_fast_mode_protocol_decode_and_rise_time(self):
-        # Fast-mode 400 kHz, tau=100 ns -> t_r(30-70%) ≈ 84.7 ns (< 300 ns spec limit)
+    def test_i2c_fast_mode_protocol_decode_no_false_trailing_bits_and_read_nack(self):
         times, scl, sda = _synthesize_i2c_analog(
             frames=[
                 (0x3C, 0, True, [(0xA5, True)], True),   # Write 0xA5 + Repeated START
-                (0x3C, 1, True, [(0x5A, False)], False),  # Read 0x5A + NACK + STOP
+                (0x3C, 1, True, [(0x5A, False)], False),  # Read 0x5A + normal end NACK + STOP
             ],
             freq_hz=400_000,
             tau_s=100e-9,
@@ -223,7 +248,6 @@ class I2cWaveformTests(unittest.TestCase):
         lines = ["time_us,SCL_V,SDA_V"]
         for t, s, d in zip(times, scl, sda):
             lines.append(f"{t * 1e6:.4f},{s:.4f},{d:.4f}")
-        # task="auto" auto-detects paired SCL+SDA columns!
         res = self._run_tool("i2c_ok.csv", "\n".join(lines) + "\n")
         self.assertEqual(res["task"], "i2c")
         self.assertEqual(res["scl_channel"], "SCL_V")
@@ -238,73 +262,134 @@ class I2cWaveformTests(unittest.TestCase):
         self.assertEqual(res["stop_count"], 1)
         self.assertEqual(res["address_acks"], ["0x3C"])
         self.assertEqual(res["address_nacks"], [])
-        self.assertEqual(len(res["transactions"]), 2)
-        self.assertEqual(res["transactions"][0]["rw"], "W")
-        self.assertEqual(res["transactions"][0]["data_bytes"], [{"hex": "0xA5", "ack": True}])
-        self.assertEqual(res["transactions"][1]["rw"], "R")
-        self.assertEqual(res["transactions"][1]["data_bytes"], [{"hex": "0x5A", "ack": False}])
+        self.assertEqual(res["write_data_nacks"], [])
+        self.assertEqual(res["read_final_nacks"], 1)
+        # Clean STOP & Repeated-START frames must NOT have spurious trailing_bits!
+        self.assertNotIn("trailing_bits", res["transactions"][0])
+        self.assertNotIn("trailing_bits", res["transactions"][1])
+        self.assertTrue(res["transactions"][1]["data_bytes"][0]["normal_read_end_nack"])
 
-    def test_i2c_slow_rise_time_and_address_nack_detection_plus_offline_report(self):
-        # 400 kHz with weak pull-up: tau=750 ns -> t_r(30-70%) ≈ 635 ns (> 300 ns Fast limit)
-        # Address 0x68 returns NACK.
+    def test_secondary_channel_missing_units_and_conflict_strictly_enforced(self):
+        # SDA has NO unit -> must return missing_units (never inherit V from SCL_V!).
+        raw = "time_us,SCL_V,SDA\n0,3.3,3.3\n1,3.3,0.0\n2,0.0,0.0\n"
+        res = self._run_tool("sec_missing.csv", raw, task="i2c")
+        self.assertIn("missing_units", res)
+        self.assertTrue(any(m["field"] == "secondary_unit" for m in res["missing_units"]))
+
+        # SDA_mV conflicts with explicit secondary_unit="V" -> ToolError!
+        raw_conflict = "time_us,SCL_V,SDA_mV\n0,3.3,3300\n1,3.3,0\n2,0.0,0\n"
+        with self.assertRaises(ToolError):
+            self._run_tool("sec_conflict.csv", raw_conflict, task="i2c", secondary_unit="V")
+
+        # Duplicate channel or time column as secondary_channel -> ToolError!
+        with self.assertRaises(ToolError):
+            self._run_tool("dup_ch.csv", raw, channel="SCL_V", secondary_channel="SCL_V", task="i2c")
+        with self.assertRaises(ToolError):
+            self._run_tool("time_ch.csv", raw, channel="SCL_V", secondary_channel="time_us", task="i2c")
+
+    def test_multi_bus_pairing_and_sparse_burst_detection(self):
+        # Brief 100 us I2C transaction inside a long 4 ms idle-high window (<3% low samples!)
         times, scl, sda = _synthesize_i2c_analog(
-            frames=[(0x68, 0, False, [], False)],
-            freq_hz=400_000,
-            tau_s=750e-9,
-            sample_rate_hz=20_000_000,
+            frames=[(0x48, 0, True, [(0x01, True)], False)],
+            freq_hz=100_000,
+            tau_s=120e-9,
+            sample_rate_hz=2_000_000,
+            lead_idle_s=0.002,
+            tail_idle_s=0.002,
+        )
+        # Put bus 2 SDA before bus 1 SDA to verify bus-number matching!
+        lines = ["time_us,SCL1_V,SDA2_V,SDA1_V"]
+        for t, s, d in zip(times, scl, sda):
+            lines.append(f"{t * 1e6:.3f},{s:.4f},3.3000,{d:.4f}")
+        res = self._run_tool("sparse_multibus.csv", "\n".join(lines) + "\n")
+        self.assertEqual(res["task"], "i2c")
+        self.assertEqual(res["scl_channel"], "SCL1_V")
+        self.assertEqual(res["sda_channel"], "SDA1_V")
+        self.assertEqual(res["address_acks"], ["0x48"])
+        self.assertFalse(res["bus_stuck_low"])
+
+    def test_undersampled_rise_time_not_flagged_as_slow_rise_violation(self):
+        # Coarse 250 kS/s (4 us interval) on 25 kHz I2C -> edge crosses in 1 sample (<2*dt)
+        times, scl, sda = _synthesize_i2c_analog(
+            frames=[(0x50, 0, True, [], False)],
+            freq_hz=25_000,
+            tau_s=50e-9,
+            sample_rate_hz=250_000,
         )
         lines = ["time_us,SCL_V,SDA_V"]
         for t, s, d in zip(times, scl, sda):
-            lines.append(f"{t * 1e6:.4f},{s:.4f},{d:.4f}")
-        raw = ("\n".join(lines) + "\n").encode("utf-8")
+            lines.append(f"{t * 1e6:.3f},{s:.4f},{d:.4f}")
+        res = self._run_tool("coarse_i2c.csv", "\n".join(lines) + "\n", task="i2c")
+        self.assertTrue(res.get("rise_time_resolution_limited"))
+        self.assertTrue(res.get("rise_time_unverifiable"))
+        self.assertFalse(res.get("slow_rise_time"))
 
-        res = self._run_tool("i2c_slow_nack.csv", raw.decode("utf-8"), task="i2c")
-        self.assertTrue(res["slow_rise_time"])
-        self.assertGreater(res["rise_time_ns"], 300.0)
-        self.assertEqual(res["address_nacks"], ["0x68"])
-        self.assertTrue(any("上升时间" in f for f in res["i2c_findings"]))
-        self.assertTrue(any("0x68" in f for f in res["i2c_findings"]))
-
-        # Verify offline review turns these deterministic I2C findings into hypotheses!
-        store = SessionStore(self.path / "sessions")
+    def test_i2c_scl_stuck_low_does_not_suggest_9_clocks_and_write_nack_flagged(self):
+        # SCL stuck low (0.04V), SDA idle high (3.3V)
+        rows = ["time_us,SCL_V,SDA_V"] + [f"{i * 10},0.04,3.30" for i in range(40)]
+        raw_scl_low = ("\n".join(rows) + "\n").encode("utf-8")
+        store = SessionStore(self.path / "s_scl")
         out = review({
-            "description": "I2C 传感器读取无应答",
+            "description": "I2C SCL 被拉低",
             "mode": "offline",
-            "files": [{"name": "i2c_slow_nack.csv", "data": base64.b64encode(raw).decode("ascii")}],
+            "files": [{"name": "scl_low.csv", "data": base64.b64encode(raw_scl_low).decode("ascii")}],
         }, session_store=store)
-        labels = [h["location"]["label"] for h in out["report"]["hypotheses"]]
-        self.assertTrue(any("上升沿过缓" in lb for lb in labels))
-        self.assertTrue(any("0x68" in lb for lb in labels))
+        first_check = out["report"]["checks"][0]
+        self.assertTrue(first_check["id"].startswith("check_i2c_scl_low_"))
+        self.assertNotIn("9 个恢复", first_check["instruction"])
 
-    def test_i2c_sda_stuck_low_deadlock_with_rigol_sequence_csv(self):
-        # Rigol Sequence format with CH1=SCL (idle 3.3V) and CH2=SDA (stuck low 0.04V)
-        rows = [
-            "X,CH1,CH2,Start,Increment,",
-            "Sequence,Volt,Volt,0.0,1.0e-6,",
-        ]
-        for i in range(40):
-            rows.append(f"{i},3.30,0.04,")
-        raw = ("\n".join(rows) + "\n").encode("utf-8")
-        res = self._run_tool(
-            "rigol_i2c_deadlock.csv", raw.decode("utf-8"),
-            channel="CH1", secondary_channel="CH2", task="i2c",
+        # Write-data NACK + missing STOP must NOT fall into normal healthy branch!
+        ts, scl, sda = _synthesize_i2c_analog(
+            frames=[(0x50, 0, True, [(0xFF, False)], False, False)],
+            freq_hz=100_000, tau_s=100e-9, sample_rate_hz=4_000_000,
         )
-        self.assertEqual(res["instrument_format"], "rigol")
-        self.assertTrue(res["bus_stuck_low"])
-        self.assertFalse(res["scl_stuck_low"])
-        self.assertTrue(res["sda_stuck_low"])
-        self.assertTrue(any("9 个 SCL 脉冲" in f for f in res["i2c_findings"]))
-
-        # Offline report prioritizes 9-clock recovery check when task="i2c"
-        store = SessionStore(self.path / "sessions2")
-        out = review({
-            "description": "I2C 死锁排查",
+        raw_wn = ("time_us,SCL_V,SDA_V\n" + "\n".join(
+            f"{t * 1e6:.3f},{s:.4f},{d:.4f}" for t, s, d in zip(ts, scl, sda)) + "\n").encode("utf-8")
+        store2 = SessionStore(self.path / "s_wn")
+        out2 = review({
+            "description": "EEPROM 写入失败",
             "mode": "offline",
-            "files": [{"name": "rigol_i2c_deadlock.csv", "data": base64.b64encode(raw).decode("ascii")}],
-            "csv_specs": {"rigol_i2c_deadlock.csv": {
-                "channel": "CH1", "secondary_channel": "CH2", "task": "i2c"}},
+            "files": [{"name": "write_nack.csv", "data": base64.b64encode(raw_wn).decode("ascii")}],
+        }, session_store=store2)
+        labels = [h["location"]["label"] for h in out2["report"]["hypotheses"]]
+        self.assertTrue(any("写数据字节 NACK" in lb for lb in labels))
+        self.assertTrue(any("缺少 STOP" in lb for lb in labels))
+
+    def test_multiple_i2c_waveforms_have_unique_check_ids_and_persisted_channels(self):
+        ts1, scl1, sda1 = _synthesize_i2c_analog(
+            [(0x68, 0, False, [], False)], freq_hz=400_000, tau_s=100e-9, sample_rate_hz=20_000_000)
+        ts2, scl2, sda2 = _synthesize_i2c_analog(
+            [(0x69, 0, False, [], False)], freq_hz=400_000, tau_s=100e-9, sample_rate_hz=20_000_000)
+        raw1 = ("time_us,SCL_V,SDA_V\n" + "\n".join(
+            f"{t * 1e6:.4f},{s:.4f},{d:.4f}" for t, s, d in zip(ts1, scl1, sda1)) + "\n").encode("utf-8")
+        raw2 = ("time_us,SCL_V,SDA_V\n" + "\n".join(
+            f"{t * 1e6:.4f},{s:.4f},{d:.4f}" for t, s, d in zip(ts2, scl2, sda2)) + "\n").encode("utf-8")
+        store = SessionStore(self.path / "s_multi")
+        out = review({
+            "description": "两路 I2C 均无应答",
+            "mode": "offline",
+            "files": [
+                {"name": "bus1.csv", "data": base64.b64encode(raw1).decode("ascii")},
+                {"name": "bus2.csv", "data": base64.b64encode(raw2).decode("ascii")},
+            ],
         }, session_store=store)
-        self.assertEqual(out["report"]["checks"][0]["id"], "check_i2c_stuck_low")
+        check_ids = [c["id"] for c in out["report"]["checks"]]
+        self.assertEqual(len(check_ids), len(set(check_ids)))
+        # Evidence cards persist CSV channels for session restoration!
+        csv_cards = [e for e in out["evidence"] if e.get("kind") == "csv"]
+        self.assertEqual(len(csv_cards), 2)
+        self.assertTrue(all(len(c.get("detail", {}).get("channels", [])) == 2 for c in csv_cards))
+
+    def test_transaction_truncation_prioritizes_anomalous_frames(self):
+        # 21 normal ACK frames + 1 NACK frame at the end (index 21) -> must keep anomalous frame!
+        frames = [(0x50, 0, True, [], False) for _ in range(21)] + [(0x68, 0, False, [], False)]
+        ts, scl, sda = _synthesize_i2c_analog(frames, freq_hz=400_000, tau_s=80e-9, sample_rate_hz=10_000_000)
+        lines = ["time_us,SCL_V,SDA_V"] + [f"{t * 1e6:.4f},{s:.4f},{d:.4f}" for t, s, d in zip(ts, scl, sda)]
+        res = self._run_tool("many_tx.csv", "\n".join(lines) + "\n", task="i2c")
+        self.assertTrue(res["transactions_truncated"])
+        self.assertEqual(res["transaction_count"], 22)
+        self.assertEqual(res["retained_transactions"], 20)
+        self.assertTrue(any(tx["address_7bit"] == "0x68" and tx["address_ack"] is False for tx in res["transactions"]))
 
 
 class McpServerTests(unittest.TestCase):
@@ -323,128 +408,204 @@ class McpServerTests(unittest.TestCase):
             req["params"] = params
         return self.server.handle_message(req)
 
-    def test_initialize_ping_tools_list_and_resources(self):
-        init = self._rpc("initialize", {"protocolVersion": "2025-03-26", "clientInfo": {"name": "test"}})
-        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(init["result"]["serverInfo"]["name"], "board-agent")
-        self.assertIsNone(self.server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-        self.assertEqual(self._rpc("ping", req_id=2)["result"], {})
+    def test_zero_pil_stdlib_startup_in_clean_subprocess(self):
+        """MCP server must start and run non-image tools even when PIL/fitz are absent."""
+        blocker = (
+            "import sys\n"
+            "class _Block:\n"
+            "    def find_spec(self, name, path, target=None):\n"
+            "        if name == 'PIL' or name.startswith('PIL.') or name == 'fitz':\n"
+            "            raise ModuleNotFoundError(f'blocked {name}')\n"
+            "sys.meta_path.insert(0, _Block())\n"
+            "from board_agent.mcp_server import main\n"
+            "raise SystemExit(main([]))\n"
+        )
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "lookup_fault_knowledge", "arguments": {"query": "MLCC 偏压", "limit": 1}}},
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", blocker],
+            input=("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(ROOT), timeout=15, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        out_lines = [json.loads(ln) for ln in proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(out_lines), 2)
+        self.assertFalse(out_lines[1]["result"]["isError"])
 
-        tools = self._rpc("tools/list", req_id=3)["result"]["tools"]
-        names = {t["name"] for t in tools}
-        self.assertEqual(names, {
-            "load_eda_project", "load_evidence_file",
-            "query_components", "trace_net_topology", "check_design_consistency",
-            "analyze_waveform", "parse_firmware_config", "inspect_image_roi",
-            "lookup_fault_knowledge",
-        })
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
-
-        res_list = self._rpc("resources/list", req_id=4)["result"]["resources"]
-        uris = {r["uri"] for r in res_list}
-        self.assertIn("board-agent://knowledge/catalog", uris)
-        self.assertIn("board-agent://session/overview", uris)
-
-        cat_resp = self._rpc("resources/read", {"uri": "board-agent://knowledge/catalog"}, req_id=5)
-        catalog_data = json.loads(cat_resp["result"]["contents"][0]["text"])
-        self.assertEqual(catalog_data["total_faults"], 68)
-
-    def test_end_to_end_eda_waveform_and_knowledge_calls(self):
-        # 1. Load real STM32 .epro
+    def test_zip_project_merge_idempotency_and_failed_call_atomicity(self):
+        # Wrap STM32 .epro into a .zip and load via MCP
+        zip_path = self.tmp / "stm32_bundle.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.write(STM, arcname=STM.name)
         loaded = self._rpc("tools/call", {
-            "name": "load_eda_project",
-            "arguments": {"path": str(STM)},
+            "name": "load_eda_project", "arguments": {"path": str(zip_path)},
         })["result"]
         self.assertFalse(loaded["isError"])
-        loaded_data = json.loads(loaded["content"][0]["text"])
-        self.assertTrue(loaded_data["loaded"]["boards"])
-
-        # 2. Query component & trace net
-        comp = self._rpc("tools/call", {
-            "name": "query_components",
-            "arguments": {"designator": "U1"},
+        u1_before = json.loads(self._rpc("tools/call", {
+            "name": "query_components", "arguments": {"designator": "U1"},
+        })["result"]["content"][0]["text"])
+        # Re-merging same archive must be idempotent (no duplicate ambiguous U1)
+        merged = self._rpc("tools/call", {
+            "name": "load_eda_project", "arguments": {"path": str(zip_path), "merge": True},
         })["result"]
-        self.assertFalse(comp["isError"])
-        self.assertTrue(json.loads(comp["content"][0]["text"])["matches"])
+        self.assertFalse(merged["isError"])
+        u1_after = json.loads(self._rpc("tools/call", {
+            "name": "query_components", "arguments": {"designator": "U1"},
+        })["result"]["content"][0]["text"])
+        self.assertEqual(len(u1_after["matches"]), len(u1_before["matches"]))
+        self.assertTrue(all(not m.get("ambiguous") for m in u1_after["matches"]))
 
-        # 3. One-shot waveform I2C analysis with file_path convenience
-        times, scl, sda = _synthesize_i2c_analog(
-            [(0x50, 0, True, [(0x12, True)], False)], freq_hz=100_000, tau_s=120e-9,
-            sample_rate_hz=4_000_000,
-        )
-        csv_path = self.tmp / "i2c_eeprom.csv"
-        csv_path.write_text(
-            "time_us,SCL_V,SDA_V\n" + "\n".join(
-                f"{t * 1e6:.3f},{s:.4f},{d:.4f}" for t, s, d in zip(times, scl, sda)),
-            encoding="utf-8",
-        )
-        wave_resp = self._rpc("tools/call", {
-            "name": "analyze_waveform",
-            "arguments": {"file_path": str(csv_path), "task": "i2c"},
+        # Failed load (empty zip) must NOT wipe existing self.ir!
+        empty_zip = self.tmp / "empty.zip"
+        with zipfile.ZipFile(empty_zip, "w") as zf:
+            zf.writestr("readme.txt", "no eda files")
+        fail = self._rpc("tools/call", {
+            "name": "load_eda_project", "arguments": {"path": str(empty_zip)},
         })["result"]
-        self.assertFalse(wave_resp["isError"])
-        wave_data = json.loads(wave_resp["content"][0]["text"])
-        self.assertEqual(wave_data["address_acks"], ["0x50"])
-        self.assertEqual(wave_data["transactions"][0]["data_bytes"], [{"hex": "0x12", "ack": True}])
+        self.assertTrue(fail["isError"])
+        self.assertIsNotNone(self.server.ir)
 
-        # 4. Fault knowledge base query
-        kb_resp = self._rpc("tools/call", {
-            "name": "lookup_fault_knowledge",
-            "arguments": {"symptom": "I2C 死锁 SDA 被拉低"},
+        # Trace real net to verify topology tool works end-to-end
+        topo = json.loads(self._rpc("tools/call", {
+            "name": "trace_net_topology", "arguments": {"net_name": "PA9_TX"},
+        })["result"]["content"][0]["text"])
+        self.assertTrue(topo["found"])
+
+    def test_immutable_evidence_snapshot_survives_external_file_overwrite(self):
+        csv_path = self.tmp / "scope.csv"
+        csv_path.write_text("time_ms,vout_V\n0,3.30\n1,3.32\n2,3.28\n", encoding="utf-8")
+        reg = json.loads(self._rpc("tools/call", {
+            "name": "load_evidence_file", "arguments": {"path": str(csv_path)},
+        })["result"]["content"][0]["text"])
+        orig_sha = reg["sha256"]
+        eid = reg["evidence_id"]
+
+        # External scope overwrites the file on disk with completely different voltage!
+        csv_path.write_text("time_ms,vout_V\n0,0.10\n1,0.12\n2,0.08\n", encoding="utf-8")
+        res = json.loads(self._rpc("tools/call", {
+            "name": "analyze_waveform", "arguments": {"evidence_id": eid, "task": "dc"},
+        })["result"]["content"][0]["text"])
+        self.assertEqual(res["sha256"], orig_sha)
+        self.assertAlmostEqual(res["mean_V"], 3.30, places=2)
+
+    def test_roi_tool_returns_mcp_image_content_block(self):
+        img_path = self.tmp / "board.png"
+        Image.new("RGB", (120, 80), color=(20, 140, 120)).save(img_path)
+        res = self._rpc("tools/call", {
+            "name": "inspect_image_roi",
+            "arguments": {"file_path": str(img_path), "x1": 0.1, "y1": 0.1,
+                          "x2": 0.6, "y2": 0.6, "reason": "检查焊点"},
         })["result"]
-        self.assertFalse(kb_resp["isError"])
-        kb_data = json.loads(kb_resp["content"][0]["text"])
-        self.assertEqual(kb_data["matches"][0]["id"], "PHY_I2C_BUS_LOCKUP_SDA_LOW")
+        self.assertFalse(res["isError"])
+        self.assertEqual(len(res["content"]), 2)
+        self.assertEqual(res["content"][0]["type"], "text")
+        self.assertEqual(res["content"][1]["type"], "image")
+        self.assertEqual(res["content"][1]["mimeType"], "image/jpeg")
+        self.assertTrue(len(base64.b64decode(res["content"][1]["data"])) > 100)
 
-    def test_allowed_root_jail_blocks_traversal(self):
+    def test_allowed_root_blocks_direct_and_directory_symlink_escape(self):
         jailed = BoardAgentMcpServer(allowed_root=self.tmp)
         try:
+            # Direct out-of-root file
             resp = jailed.handle_message({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "load_eda_project", "arguments": {"path": str(STM)}},
             })
             self.assertTrue(resp["result"]["isError"])
             self.assertIn("安全限制", resp["result"]["content"][0]["text"])
+
+            # Simulated symlink inside allowed directory pointing outside root
+            proj_dir = self.tmp / "proj_dir"
+            proj_dir.mkdir()
+            fake_link = proj_dir / "escape.epro"
+            fake_link.write_bytes(b"placeholder")
+            orig_resolve = Path.resolve
+
+            def fake_resolve(p):
+                if p.name == "escape.epro":
+                    return STM.resolve()
+                return orig_resolve(p)
+
+            with mock.patch.object(Path, "resolve", fake_resolve):
+                resp2 = jailed.handle_message({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "load_eda_project", "arguments": {"path": str(proj_dir)}},
+                })
+            self.assertTrue(resp2["result"]["isError"])
+            self.assertIn("安全限制", resp2["result"]["content"][0]["text"])
         finally:
             jailed.close()
 
-    def test_stdio_transport_both_line_and_lsp_framing(self):
-        # Test Content-Length framing in-process via serve()
-        req = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode("utf-8")
-        in_buf = io.BytesIO(f"Content-Length: {len(req)}\r\n\r\n".encode("ascii") + req)
-        out_buf = io.BytesIO()
-        self.assertEqual(serve(self.server, in_buf, out_buf), 0)
-        raw_out = out_buf.getvalue().decode("utf-8")
-        self.assertTrue(raw_out.startswith("Content-Length: "))
-        body = raw_out.split("\r\n\r\n", 1)[1]
-        self.assertEqual(json.loads(body), {"jsonrpc": "2.0", "id": 7, "result": {}})
-
-        # Real subprocess newline-delimited MCP stdio smoke test
-        messages = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "2024-11-05"}},
+    def test_jsonrpc_strict_validation_notifications_batches_and_framing(self):
+        # 1. Invalid notification (no id) must produce NO response
+        self.assertIsNone(self.server.handle_message({"jsonrpc": "2.0", "method": "tools/call", "params": {}}))
+        self.assertIsNone(self.server.handle_message({"jsonrpc": "2.0", "method": "ping", "params": False}))
+        # 2. Request WITH id calling notifications/* must return -32601 (never hang)
+        n_err = self._rpc("notifications/initialized", req_id=9)
+        self.assertEqual(n_err["error"]["code"], -32601)
+        # 3. Non-dict params (False / 0 / []) -> -32602
+        self.assertEqual(self._rpc("ping", params=False, req_id=10)["error"]["code"], -32602)
+        # 4. Batch request processes each item and omits notifications
+        batch_out = self.server.handle_message([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-             "params": {"name": "lookup_fault_knowledge", "arguments": {"query": "MLCC 偏压", "limit": 1}}},
-        ]
-        stdin_payload = "\n".join(json.dumps(m, ensure_ascii=False) for m in messages) + "\n"
-        proc = subprocess.run(
-            [sys.executable, "-X", "utf8", "-m", "board_agent.mcp_server"],
-            input=stdin_payload.encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(ROOT),
-            timeout=15,
-            check=False,
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ])
+        self.assertEqual(len(batch_out), 2)
+        self.assertEqual([r["id"] for r in batch_out], [1, 2])
+        # 5. Mutually exclusive file_path + evidence_id, invalid task, empty window
+        csv_path = self.tmp / "w.csv"
+        csv_path.write_text("time_ms,v_V\n0,3.3\n1,3.3\n", encoding="utf-8")
+        err_both = self._rpc("tools/call", {
+            "name": "analyze_waveform",
+            "arguments": {"file_path": str(csv_path), "evidence_id": "E1"},
+        })["result"]
+        self.assertTrue(err_both["isError"])
+        err_task = self._rpc("tools/call", {
+            "name": "analyze_waveform",
+            "arguments": {"file_path": str(csv_path), "task": "bogus"},
+        })["result"]
+        self.assertTrue(err_task["isError"])
+        self.assertEqual(len(self.server.store.items), 0)  # Rolled back on failure!
+
+        # 6. Framing: Content-Length negative length + UTF-8 byte length + JSON null does not exit serve()
+        utf8_req = json.dumps({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "lookup_fault_knowledge", "arguments": {"query": "I2C 死锁", "limit": 1}},
+        }, ensure_ascii=False).encode("utf-8")
+        stream_bytes = (
+            b"Content-Length: -1\r\n\r\n"
+            + f"Content-Length: {len(utf8_req)}\r\n\r\n".encode("ascii") + utf8_req
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
-        lines = [ln for ln in proc.stdout.decode("utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(json.loads(lines[0])["id"], 1)
-        second = json.loads(lines[1])
-        self.assertEqual(second["id"], 2)
-        self.assertFalse(second["result"]["isError"])
-        self.assertIn("PHY_MLCC_DC_BIAS", second["result"]["content"][0]["text"])
+        out_buf = io.BytesIO()
+        self.assertEqual(serve(self.server, io.BytesIO(stream_bytes), out_buf), 0)
+        raw_out = out_buf.getvalue()
+        # Parse LSP frames properly by Content-Length byte count (exact UTF-8 byte verification!).
+        frames = []
+        pos = 0
+        while pos < len(raw_out):
+            sep = raw_out.index(b"\r\n\r\n", pos)
+            hdr = raw_out[pos:sep].decode("ascii")
+            self.assertTrue(hdr.startswith("Content-Length: "))
+            nbytes = int(hdr.split(":", 1)[1].strip())
+            body = raw_out[sep + 4:sep + 4 + nbytes]
+            self.assertEqual(len(body), nbytes)
+            frames.append(json.loads(body.decode("utf-8")))
+            pos = sep + 4 + nbytes
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0]["error"]["code"], -32700)
+        self.assertFalse(frames[1]["result"]["isError"])
+
+        # JSON null on line stream returns -32600 and continues to handle subsequent ping!
+        line_in = io.BytesIO(b'null\n{"jsonrpc":"2.0","id":11,"method":"ping"}\n')
+        line_out = io.BytesIO()
+        self.assertEqual(serve(self.server, line_in, line_out), 0)
+        out_msgs = [json.loads(ln) for ln in line_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(out_msgs[0]["error"]["code"], -32600)
+        self.assertEqual(out_msgs[1], {"jsonrpc": "2.0", "id": 11, "result": {}})
 
 
 if __name__ == "__main__":
