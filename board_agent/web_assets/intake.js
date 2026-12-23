@@ -1338,11 +1338,18 @@ async function getJson(path, signal) {
 }
 async function loadSample(id) {
   if (busy) return;
-  clearWorkspaceState();
   setBusy(true);
   status("正在载入模拟数据…");
+  let sample;
   try {
-    const sample = await getJson("/api/sample/" + id);
+    sample = await getJson("/api/sample/" + id);
+  } catch (error) {
+    status("载入模拟数据失败 · " + error.message, true);
+    setBusy(false);
+    return;
+  }
+  clearWorkspaceState();
+  try {
     applyState({...sample, source: "synthetic"});
     description.value = sample.description;
     countCharacters();
@@ -1523,10 +1530,22 @@ for (const btn of document.querySelectorAll("#apiPresets [data-preset]")) {
   btn.onclick = () => {
     const preset = API_PRESETS[btn.dataset.preset];
     if (!preset) return;
+    const prevBase = el("apiBase").value.trim().replace(/\/+$/, "");
+    const nextBase = preset.base.replace(/\/+$/, "");
+    const switchedProvider = !!prevBase && prevBase !== nextBase;
+    const hadKey = !!el("apiKey").value.trim();
     el("mode").value = "openai_compat";
     el("apiBase").value = preset.base;
     el("apiModel").value = preset.model;
+    if (switchedProvider && hadKey) {
+      el("apiKey").value = "";
+      persistConfigIfChecked();
+    }
     syncModeFields();
+    if (switchedProvider && hadKey) {
+      el("configStatus").textContent = "已切换至 " + btn.textContent.trim() + "，原 API Key 已自动清空以防误发，请填写该厂商密钥。";
+      el("configStatus").className = "";
+    }
     (preset.base.includes("127.0.0.1") ? el("apiModel") : el("apiKey")).focus();
   };
 }

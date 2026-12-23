@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jlceda-board-agent"
-version = "2.1.0"
+version = "2.1.1"
 description = "首板故障反推与软硬物理联合诊断 Agent — 嘉立创 EDA 工程解析、示波器/逻辑分析仪原生波形与 I2C 协议诊断、零依赖 MCP Server 与本机 Web 工作台"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -38,8 +38,8 @@ dependencies = []
 
 [project.optional-dependencies]
 web = [
-  "Pillow>=10.0.0",
-  "PyMuPDF>=1.24.0",
+  "Pillow>=10,<14",
+  "PyMuPDF>=1.24.3,<3",
 ]
 
 [project.scripts]
@@ -58,6 +58,7 @@ include = ["board_agent*"]
 
 [tool.setuptools.package-data]
 board_agent = [
+  "bundled/*",
   "web_assets/*",
   "knowledge/*.json",
   "model_driver.cjs",

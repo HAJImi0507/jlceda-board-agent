@@ -1,38 +1,43 @@
 # 首板故障反推与软硬物理联合诊断 Agent（Board Agent）
 
-> **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目 ｜ [用户与评委操作手册](docs/USER_GUIDE.md) ｜ [立项方案](立项方案.md) ｜ [MIT License](LICENSE)
+> **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目（Codex × Gemini 联合打磨）
+>
+> **[▶ 观看 2 分钟演示视频（B站）](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[📦 下载 v2.1.1 插件与源码（Release）](https://github.com/HAJImi0507/jlceda-board-agent/releases)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](立项方案.md)** ｜ **[MIT License](LICENSE)**
 
-输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用七个只读工具核对焊盘、网络、走线、波形、固件配置与本地结构化 PCB 故障知识库，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
+板子打回来不工作——**串口明明配了 115200 却全是乱码？I²C 读传感器返回 NACK 或总线锁死？Buck 输出没电或纹波飙高？**
+
+直接把 **嘉立创 EDA 专业版工程（`.epro`/`.epro2`/`.eprj3`/`.esch2`/`.epcb2`）** + **主流示波器/逻辑分析仪原生 CSV（Rigol / Siglent / Tektronix / Keysight / Saleae / PulseView）** + **板照 / 固件配置** 拖进 Board Agent，它会自主调用 **7 个严格只读的确定性硬件工具与 68 类故障知识库** 反推漏件、虚焊、上升时间过慢与引脚配置错误，给出带 SHA-256 证据索引、严格区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的报告，并支持一键**反向高亮定位回嘉立创 EDA**。内置 3 个可离线复算的模拟验证案例，无需 API Key 即可开箱体验。
 
 一核四端：CLI、`/examples` 示例页、首页自由上传与标准 **MCP Server**（`python -X utf8 -m board_agent.mcp_server`）共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
 CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
 
 ## 打开网页诊断台
 
-在包含本 README 的目录打开 PowerShell。首次启动安装网页依赖，保持服务终端运行。
+在包含本 README 的目录打开 PowerShell（完整图片/PDF 解析需安装 `requirements-web.txt`；仅做 EDA 工程 + 示波器 CSV 离线诊断可纯标准库零依赖直接启动）：
 
 ```powershell
 python -m pip install -r requirements-web.txt
 python -X utf8 -m board_agent.web
 ```
 
-也可通过源码包直接安装命令行入口（支持 `board-agent`、`board-agent-web`、`board-agent-mcp`）：
+也可通过标准 Python 包安装命令行入口（`board-agent`、`board-agent-web`、`board-agent-mcp`）：
 
 ```powershell
-python -m pip install ".[web]"   # 或纯核心零依赖：python -m pip install .
+python -m pip install ".[web]"   # 完整 Web（含图片/PDF 解析）；纯核心零依赖：python -m pip install .
 board-agent-web --open           # 启动工作台并自动打开浏览器
-board-agent-mcp --root .         # 启动零依赖 MCP Server
+board-agent-mcp --root .         # 启动零依赖 MCP Server（图片 ROI 裁剪需 Pillow）
 ```
 
-> 若已安装 `uv`，也可直接从 GitHub 一行体验：
-> `uvx --from git+https://github.com/HAJImi0507/jlceda-board-agent.git board-agent-web --open`
+> 若已安装 `uv`，也可直接一行拉起工作台：
+> `uvx --with "Pillow>=10,<14" --with "PyMuPDF>=1.24.3,<3" --from git+https://github.com/HAJImi0507/jlceda-board-agent.git board-agent-web --open`
+> *(注：全局安装态不包含第三方参考 `.epro` 示例工程，如需体验内置三案例请克隆完整仓库运行。)*
 
 打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、固件配置（`.ioc`/`.c`/`.h`），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
 
 - CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`），并自动兼容 **Rigol（含 `Sequence/Start/Increment` 时间重建）、Siglent、Tektronix（含 5 列并排导出）、Keysight、Saleae Logic 2、PulseView/sigrok** 原生导出格式；支持 **DC / 纹波 / UART / I²C**（30%–70% 上升时间、死锁检测与双通道帧解码）。列名、单位行或仪器元信息缺单位时，工具返回 `missing_units` 而不输出任何数值。
 - 图片可在预览上拖拽框选 ROI；PDF 可逐份填写页码（`pdf_pages`），不填默认前 4 页。
 - 点击「分析故障」后，右侧实时显示 Agent 的工具调用轨迹（SSE）。报告卡片区分状态徽章与置信度，可导出 Markdown 报告和 JSON 证据包。
-- 「模型与后端」抽屉可切换 `自动 / DeepSeek Harness / OpenAI 兼容 API / Gemini API / 离线确定性模式`，并内置连通性测试。API Key 只保存在页面内存中，不落盘。
+- 「模型与后端」抽屉可切换 `自动 / DeepSeek Harness / OpenAI 兼容 API / Gemini API / 离线确定性模式`，并内置连通性测试。API Key 默认只保存在页面内存中，仅在主动勾选「记住配置」时保存在本机浏览器 `localStorage`（随时可一键清除）；切换不同 OpenAI 兼容厂商预设时会自动清空原密钥以防误发。
 - 每一轮诊断保存在 `.board_agent_sessions/<session_id>/`；同名附件按轮次编号保存（`R1-board.jpg`、`R2-board.jpg`），不会覆盖旧证据。
 - 第 2 轮起不需要重传文件：后端会按内容哈希把前几轮的工程、照片与波形合并回本轮证据表，刷新页面会按 `sessionId` 从 `/api/session/<id>` 恢复历史记录。
 - 「自动」模式按 DSH → OpenAI 兼容 API → Gemini 的顺序实际探测，全部不可用时才回退离线并在报告里写明原因。
@@ -62,7 +67,7 @@ python -X utf8 scripts/build_eext.py --check  # 只核验
 
 ## 接入 MCP Server（供其他 AI Agent / IDE 调用）
 
-Board Agent 提供零第三方依赖的标准 **MCP Server**（JSON-RPC 2.0 over stdio，支持换行分隔与 `Content-Length` 两种帧格式），可将嘉立创 EDA 工程解析、网络拓扑追踪、原理图↔PCB 一致性核对、仪器原生 CSV / I²C / UART / 纹波分析、固件引脚核对、ROI 裁剪与 68 类故障知识库直接暴露给 Claude Code、Cursor、Antigravity 等支持 MCP 的客户端：
+Board Agent 提供零第三方依赖启动的标准 **MCP Server**（JSON-RPC 2.0 over stdio，支持换行分隔与 `Content-Length` 两种帧格式；注：仅图片 ROI 裁剪工具 `inspect_image_roi` 需要 Pillow），可将嘉立创 EDA 工程解析、网络拓扑追踪、原理图↔PCB 一致性核对、仪器原生 CSV / I²C / UART / 纹波分析、固件引脚核对、ROI 裁剪与 68 类故障知识库直接暴露给 Claude Code、Cursor、Antigravity 等支持 MCP 的客户端：
 
 ```powershell
 python -X utf8 -m board_agent.mcp_server
@@ -136,8 +141,8 @@ python -X utf8 -m unittest -v
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 186 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、仪器原生 CSV 与 I²C 波形分析、68 条故障知识库、MCP Server、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
-| **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext` 内 `extension.json` 与 `dist/index.js` 逐字节一致（`ok: true`） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 191 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、仪器原生 CSV 与 I²C 波形分析、68 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext`（v0.2.1，含图标/README/CHANGELOG）与 `board_agent/bundled/board-agent.eext` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
 | **案例 C · 输出纹波** | `python -X utf8 -m board_agent examples/C/case.json --offline` 及追加 `followup.json` | 算出 `20.00 / 80.00 mVpp`；条件缺失拒绝直接对比（`align_setup`）；补齐匹配条件报告 `+60.00 mV`，报告见 `examples/C/` | ✅ 已达成 |
@@ -150,7 +155,7 @@ python -X utf8 -m unittest -v
 
 | 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（186 项全绿）及案例 A/B/C 全部报告复算 |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（191 项全绿）及案例 A/B/C 全部报告复算 |
 | **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 7 个只读硬件与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
 | **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`test_agent_loop.py`、`test_audit_regression.py`） |
 | **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |
@@ -164,7 +169,7 @@ python -X utf8 -m unittest -v
 ## 项目演示视频
 
 - **B站完整版介绍视频**（2分18秒 · 全程配音+中文字幕）：https://www.bilibili.com/video/BV1SgUSzbEu2/
-- **GitHub v2.1.0 Release**（附嘉立创 EDA 插件 `.eext` 与 Python 源码包）：https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.1.0
+- **GitHub v2.1.1 Release**（附嘉立创 EDA 插件 `.eext` v0.2.1 与 Python 分发包）：https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.1.1
 - 详细操作与评委验收步骤见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
 ## 开源协议

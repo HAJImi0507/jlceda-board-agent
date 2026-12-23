@@ -24,6 +24,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from ._console import configure_console
 from .eda_parser import DESIGN_SUFFIXES, BoardIR, ParseError, parse_files
 from .evidence import (
     TIME_ALIASES,
@@ -930,6 +931,7 @@ def serve(server: BoardAgentMcpServer, in_stream=None, out_stream=None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_console()
     parser = argparse.ArgumentParser(
         description="Board Agent 只读硬件诊断 MCP Server (JSON-RPC 2.0 over stdio)"
     )

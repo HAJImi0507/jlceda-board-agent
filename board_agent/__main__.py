@@ -5,6 +5,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+from ._console import configure_console
 from .diagnose import assess
 from .evidence import capture, project_evidence
 from .providers import ProviderError, build
@@ -197,6 +198,7 @@ def markdown(report):
 
 
 def main():
+    configure_console()
     parser = argparse.ArgumentParser(description="低压首板诊断 Agent")
     parser.add_argument("case", type=Path)
     parser.add_argument("--add", type=Path, action="append", default=[],

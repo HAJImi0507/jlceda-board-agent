@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -16,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .__main__ import diagnose, load, markdown
+from ._console import configure_console
 from .agent import ReviewCancelled
 from .eda_pair import SIZE_LIMIT, pair
 from .intake import review
@@ -67,15 +69,29 @@ def trigger_cancel(session_id: str = "", request_id: str = "") -> bool:
     return triggered
 
 
-def sample_bundle(case_id):
-    """Build a read-only allowlisted synthetic sample bundle for the home desk."""
+class MissingExampleError(ValueError):
+    def __init__(self):
+        super().__init__("当前安装环境未包含内置示例工程，请克隆完整仓库体验示例"
+                         "或直接上传您自己的 .epro/.csv 文件。")
+
+
+def _load_example(case_id):
     if case_id not in CASES:
         raise ValueError("未知样例编号")
     folder = ROOT / "examples" / case_id
-    case = load(folder / "case.json")
+    case_path = folder / "case.json"
+    if not case_path.is_file():
+        raise MissingExampleError()
+    case = load(case_path)
     proj_path = (folder / case["project"]).resolve()
     if ROOT.resolve() not in proj_path.parents or not proj_path.is_file():
-        raise ValueError("样例工程文件不可用")
+        raise MissingExampleError()
+    return folder, case, proj_path
+
+
+def sample_bundle(case_id):
+    """Build a read-only allowlisted synthetic sample bundle for the home desk."""
+    folder, case, proj_path = _load_example(case_id)
     files = [{
         "name": proj_path.name,
         "data": base64.b64encode(proj_path.read_bytes()).decode("ascii"),
@@ -148,8 +164,7 @@ def ensure_session_id(data):
 
 def case_preview(case_id):
     import csv
-    folder = ROOT / "examples" / case_id
-    case = load(folder / "case.json")
+    folder, case, _ = _load_example(case_id)
     series = []
     for name, spec in case["captures"].items():
         with (folder / spec["file"]).open(encoding="utf-8-sig", newline="") as source:
@@ -167,7 +182,7 @@ def run_case(data):
     stage = data["stage"]
     if case_id not in CASES or type(stage) is not int or not 0 <= stage < CASES[case_id]:
         raise ValueError("未知案例或轮次")
-    folder = ROOT / "examples" / case_id
+    folder, _, _ = _load_example(case_id)
     additions = []
     with TemporaryDirectory() as temp:
         if stage and case_id != "B":
@@ -302,13 +317,19 @@ class Handler(BaseHTTPRequestHandler):
                   "/app.js": ("app.js", "text/javascript"),
                   "/style.css": ("style.css", "text/css")}
         if route == "/board-agent.eext":
-            return self.reply(200, (ROOT / "eda_extension" / "board-agent.eext").read_bytes(),
-                              "application/octet-stream")
+            for folder in (ROOT / "eda_extension", Path(__file__).with_name("bundled")):
+                extension = folder / "board-agent.eext"
+                if extension.is_file():
+                    return self.reply(200, extension.read_bytes(), "application/octet-stream")
+            return self.reply(404, {"error": "当前安装环境未包含嘉立创 EDA 插件 board-agent.eext。"})
         if route in assets:
             file, mime = assets[route]
             return self.reply(200, (ASSETS / file).read_bytes(), mime + "; charset=utf-8")
         if route in {"/api/case/" + c for c in CASES}:
-            return self.reply(200, case_preview(route[-1]))
+            try:
+                return self.reply(200, case_preview(route[-1]))
+            except MissingExampleError as exc:
+                return self.reply(404, {"error": str(exc)})
         if route == "/api/config":
             return self.reply(200, {"modes": ["offline", "openai_compat", "gemini", "dsh"],
                                     "available": available_modes()})
@@ -490,6 +511,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.test_provider(data)
             else:
                 result = run_case(data)
+        except MissingExampleError as exc:
+            return self.reply(404, {"error": str(exc)})
         except (ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile) as exc:
             return self.reply(400, {"error": str(exc)})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, ProviderError) as exc:
@@ -564,15 +587,23 @@ def load_dotenv(path: Path) -> int:
 
 
 def main(argv=None) -> int:
+    configure_console()
     parser = argparse.ArgumentParser(description="Board Agent 本机 Web 联合诊断工作台")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=PORT, help=f"监听端口（默认 {PORT}）")
+    parser.add_argument("--env-file", type=Path, metavar="PATH",
+                        help="指定环境配置文件，默认仅在源码仓库加载根目录的 .env")
     parser.add_argument("--open", action="store_true", help="启动后自动用默认浏览器打开工作台")
     args = parser.parse_args(argv)
-    load_dotenv(ROOT / ".env")
-    cwd_env = Path.cwd() / ".env"
-    if cwd_env.resolve() != (ROOT / ".env").resolve():
-        load_dotenv(cwd_env)
+    if args.env_file is not None:
+        load_dotenv(args.env_file)
+    elif (ROOT / "pyproject.toml").is_file():
+        load_dotenv(ROOT / ".env")
+    if args.port != PORT:
+        print(f"提示：嘉立创 EDA 插件默认连接 127.0.0.1:{PORT}，当前监听端口为 {args.port}。",
+              file=sys.stderr)
+    if args.host not in ("127.0.0.1", "localhost"):
+        print("提示：本机 API 校验仅放行回环访问，请使用 127.0.0.1 或 localhost。", file=sys.stderr)
     url = f"http://{args.host}:{args.port}/"
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         print(f"Board Agent: {url}", flush=True)

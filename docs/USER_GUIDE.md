@@ -61,7 +61,7 @@ python -X utf8 -m board_agent.web
 | **Gemini API** | Google Gemini 多模态接口（支持原生函数调用） | 填写 `Gemini API Key` 与模型名（或配置 `GEMINI_API_KEY`） |
 | **DeepSeek Harness** | 本机已安装并登录 `dsh` 的环境 | 自动查找 `BOARD_AGENT_DSH`、`PATH` 或 `C:/dsh/resources/runtime/cli/bin/dsh.cmd` |
 
-> **隐私与安全说明**：在网页输入的 API Key 仅保存在当前标签页内存中，刷新即清除，不落盘；HTTP 请求不会复用或外泄服务端环境变量密钥，所有错误日志均先脱敏再截断。
+> **隐私与安全说明**：默认情况下，网页输入的 API Key 仅保存在当前标签页内存中，不落盘；仅当你主动勾选「记住配置」时才会保存在本机浏览器 `localStorage`（随时可点「清除配置」一键删除）。切换不同的 OpenAI 兼容厂商预设时会自动清空原 API Key 防止误发；HTTP 请求不会复用或外泄服务端环境变量密钥，所有错误日志均先脱敏再截断。
 
 ---
 

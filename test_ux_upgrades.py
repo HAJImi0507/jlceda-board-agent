@@ -1,13 +1,22 @@
 import base64
+import contextlib
+import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
+from board_agent import __main__ as cli, web
 from board_agent.agent import ReviewCancelled, build_briefing, run_agent
 from board_agent.evidence import capture, parse_csv_table
 from board_agent.intake import review, wave
@@ -304,6 +313,128 @@ class CancelHistoryAndSampleTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class InstallationTests(unittest.TestCase):
+    def test_offline_review_without_visual_dependencies(self):
+        script = textwrap.dedent("""
+            import sys
+            sys.modules["PIL"] = sys.modules["pymupdf"] = None
+            from board_agent import web, intake
+            from board_agent.session import SessionStore
+
+            store = SessionStore(sys.argv[1])
+            def check(files):
+                return intake.review({"description": "串口乱码", "mode": "offline",
+                                      "files": files}, session_store=store)
+
+            assert check([])["engine"] == "offline"
+            files = web.sample_bundle("B")["files"]
+            csv_only = [f for f in files if f["name"].endswith(".csv")]
+            assert any(e["kind"] == "csv" for e in check(csv_only)["evidence"])
+            result = check(files)
+            assert result["engine"] == "offline" and result["overview"]
+            for name, dependency in [("x.png", "Pillow"), ("x.pdf", "PyMuPDF>=1.24.3")]:
+                try:
+                    check([{"name": name, "data": "YWJj"}])
+                except ValueError as exc:
+                    assert dependency in str(exc) and "请安装" in str(exc), str(exc)
+                    assert "jlceda-board-agent[web]" in str(exc), str(exc)
+                else:
+                    raise AssertionError(name)
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run([sys.executable, "-X", "utf8", "-S", "-c", script, tmp],
+                                  cwd=Path(__file__).resolve().parent, capture_output=True,
+                                  encoding="utf-8", timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_case_b_on_gbk_console(self):
+        case = Path(__file__).resolve().parent / "examples/B/case.json"
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="gbk", errors="strict") as out, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                patch.object(sys, "argv", ["board-agent", str(case), "--offline"]):
+            self.assertEqual(cli.main(), 0)
+            out.flush()
+            self.assertIn("诊断报告", raw.getvalue().decode("gbk"))
+            self.assertEqual(out.errors, "replace")
+
+    def test_env_file_is_explicit_outside_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), \
+                patch.dict(os.environ), patch.object(web, "ThreadingHTTPServer"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            key = "BOARD_AGENT_MODEL"
+            os.environ.pop(key, None)
+            root = Path(tmp) / "installed"
+            root.mkdir()
+            (root / ".env").write_text(f"{key}=checkout", encoding="utf-8")
+            Path(".env").write_text(f"{key}=cwd", encoding="utf-8")
+            with patch.object(web, "ROOT", root):
+                web.main([])
+                self.assertNotIn(key, os.environ)
+                web.main(["--env-file", ".env"])
+                self.assertEqual(os.environ.pop(key), "cwd")
+                (root / "pyproject.toml").touch()
+                web.main([])
+                self.assertEqual(os.environ.pop(key), "checkout")
+                web.main(["--env-file", ".env"])
+                self.assertEqual(os.environ[key], "cwd")
+
+    def test_web_listen_warnings(self):
+        with patch.object(web, "ThreadingHTTPServer"), patch.object(web, "load_dotenv"), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            web.main(["--host", "localhost"])
+            self.assertEqual(err.getvalue(), "")
+            web.main(["--host", "0.0.0.0", "--port", "9000"])
+            self.assertIn("127.0.0.1:8765", err.getvalue())
+            self.assertIn("仅放行回环访问", err.getvalue())
+
+    def test_missing_examples_and_extension_fallback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(web, "ROOT", root))
+        self.enterContext(patch.object(web, "__file__", str(root / "board_agent/web.py")))
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        host, port = server.server_address
+
+        def request(path, data=None):
+            with contextlib.closing(HTTPConnection(host, port, timeout=5)) as conn:
+                headers = {"Origin": f"http://{host}:{port}", "Content-Type": "application/json"}
+                if data is None:
+                    conn.request("GET", path)
+                else:
+                    conn.request("POST", path, json.dumps(data), headers)
+                response = conn.getresponse()
+                return response.status, response.read()
+
+        data = {"case": "B", "stage": 0, "mode": "offline"}
+        for missing in ("case.json", "project.epro"):
+            with self.subTest(missing=missing):
+                if missing == "project.epro":
+                    folder = root / "examples/B"
+                    folder.mkdir(parents=True)
+                    (folder / "case.json").write_text('{"project":"project.epro"}', encoding="utf-8")
+                for func, arg in [(web.sample_bundle, "B"), (web.case_preview, "B"),
+                                  (web.run_case, data)]:
+                    with self.assertRaisesRegex(ValueError, "未包含内置示例工程"):
+                        func(arg)
+                for path in ("/api/case/B", "/api/sample/B", "/api/run"):
+                    status, body = request(path, data if path == "/api/run" else None)
+                    self.assertEqual(status, 404)
+                    self.assertIn("未包含内置示例工程", json.loads(body)["error"])
+        self.assertEqual(request("/api/run", dict(data, stage=-1))[0], 400)
+        status, body = request("/board-agent.eext")
+        self.assertEqual(status, 404)
+        self.assertIn("board-agent.eext", json.loads(body)["error"])
+        for folder in ("board_agent/bundled", "eda_extension"):
+            target = root / folder / "board-agent.eext"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(folder.encode())
+            self.assertEqual(request("/board-agent.eext"), (200, folder.encode()))
 
 
 if __name__ == "__main__":

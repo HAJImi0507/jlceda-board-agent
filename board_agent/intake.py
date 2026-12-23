@@ -17,8 +17,6 @@ import re
 import zipfile
 from pathlib import PurePosixPath
 
-from PIL import Image, ImageOps, UnidentifiedImageError
-
 from . import eda_parser
 from .agent import AgentError, ReviewCancelled, retry_once
 from .evidence import (TIME_ALIASES, VALUE_ALIASES, normalize_time_unit,
@@ -329,7 +327,16 @@ def uploads(entries):
     return UploadList(result, skipped=skipped)
 
 
+def _pillow():
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise ValueError("处理图片需要 Pillow，请安装 Pillow 或 jlceda-board-agent[web]。") from exc
+    return Image, ImageOps
+
+
 def image_payload(image, label):
+    Image, ImageOps = _pillow()
     image = ImageOps.exif_transpose(image)
     image.thumbnail((2400, 2400))
     rgb = Image.new("RGB", image.size, "white")
@@ -364,9 +371,8 @@ def _parse_pages(text, label):
     return list(dict.fromkeys(map(int, text.split(","))))
 
 
-def _region_bounds(region, image):
+def _region_bounds(region, oriented):
     """Accept a legacy quadrant name or a normalised ``[x1, y1, x2, y2]`` box."""
-    oriented = ImageOps.exif_transpose(image)
     width, height = oriented.size
     if isinstance(region, dict):
         region = region.get("box")
@@ -393,8 +399,6 @@ def _roi_bytes(image):
 def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=None,
             measurements=None, csv_specs=None):
     """Build the evidence table, the image payload and the parsed board model."""
-    import pymupdf
-
     regions = regions or {}
     pdf_pages = pdf_pages or {}
     meta = meta or {}
@@ -428,7 +432,12 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
         try:
             if ext in PHOTOS:
                 record["kind"] = "image"
-                with Image.open(io.BytesIO(raw)) as image:
+                Image, ImageOps = _pillow()
+                try:
+                    photo = Image.open(io.BytesIO(raw))
+                except Image.DecompressionBombError as exc:
+                    raise ValueError("图片超过 6500 万像素") from exc
+                with photo as image:
                     if image.width * image.height > 65_000_000:
                         raise ValueError("图片超过 6500 万像素")
                     record["detail"] = {"pixels": image.size,
@@ -436,8 +445,8 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                     attach(image, eid)
                     region = regions.get(name)
                     if region:
-                        bounds = _region_bounds(region, image)
                         oriented = ImageOps.exif_transpose(image)
+                        bounds = _region_bounds(region, oriented)
                         label = f"{eid}-ROI"
                         attach(oriented.crop(bounds), label)
                         sub = {"id": label, "name": f"{name} · ROI", "kind": "image",
@@ -446,6 +455,12 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                         evidence.append(sub)
                         store.add(sub)
             elif ext == ".pdf":
+                try:
+                    import pymupdf
+                except ImportError as exc:
+                    raise ValueError("处理 PDF 需要 PyMuPDF，请安装 PyMuPDF>=1.24.3 或 "
+                                     "jlceda-board-agent[web]。") from exc
+                Image, _ = _pillow()
                 record["kind"] = "pdf"
                 selected = _parse_pages(pdf_pages.get(name), f"{name} 的")
                 with pymupdf.open(stream=raw, filetype="pdf") as doc:
@@ -516,8 +531,7 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                     warnings.append(f"{eid} 文本摘录上限为 {TEXT_LIMIT_CHARS} 字符"
                                     f"（按字符计，当前 {len(text)} 字符，{encoding}）。")
         except (ValueError, KeyError, TypeError, IndexError, UnicodeError,
-                UnidentifiedImageError, Image.DecompressionBombError, csv.Error,
-                RuntimeError, OSError, zipfile.BadZipFile) as exc:
+                csv.Error, RuntimeError, OSError, zipfile.BadZipFile) as exc:
             raise ValueError(f"{name} 解析失败。{exc}") from exc
         evidence.append(record)
         store.add(record)

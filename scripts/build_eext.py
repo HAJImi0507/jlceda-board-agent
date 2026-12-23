@@ -20,7 +20,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "eda_extension"
 PACKAGE = SOURCE / "board-agent.eext"
-MEMBERS = ("extension.json", "dist/index.js")
+BUNDLED_PACKAGE = ROOT / "board_agent" / "bundled" / "board-agent.eext"
+MEMBERS = (
+    "extension.json",
+    "dist/index.js",
+    "images/logo.png",
+    "README.md",
+    "CHANGELOG.md",
+)
 
 
 def _sha(data: bytes) -> str:
@@ -34,6 +41,8 @@ def build() -> dict:
     with zipfile.ZipFile(PACKAGE, "w", zipfile.ZIP_DEFLATED) as archive:
         for member in MEMBERS:
             archive.write(SOURCE / member, member)
+    BUNDLED_PACKAGE.parent.mkdir(parents=True, exist_ok=True)
+    BUNDLED_PACKAGE.write_bytes(PACKAGE.read_bytes())
     return verify()
 
 
@@ -60,7 +69,10 @@ def verify() -> dict:
         item["registerFn"]
         for group in manifest["headerMenus"].values()
         for entry in group for item in entry.get("menuItems", []))
-    report["ok"] = all(m["identical"] for m in report["members"].values())
+    report["bundled_identical"] = (
+        BUNDLED_PACKAGE.is_file() and BUNDLED_PACKAGE.read_bytes() == PACKAGE.read_bytes()
+    )
+    report["ok"] = all(m["identical"] for m in report["members"].values()) and report["bundled_identical"]
     return report
 
 
