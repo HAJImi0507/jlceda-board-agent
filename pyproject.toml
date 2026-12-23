@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jlceda-board-agent"
+version = "2.1.0"
+description = "首板故障反推与软硬物理联合诊断 Agent — 嘉立创 EDA 工程解析、示波器/逻辑分析仪原生波形与 I2C 协议诊断、零依赖 MCP Server 与本机 Web 工作台"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "HAJImi0507" },
+]
+keywords = [
+  "jlceda",
+  "easyeda",
+  "pcb",
+  "hardware",
+  "oscilloscope",
+  "i2c",
+  "mcp",
+  "ai-agent",
+  "embedded",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+dependencies = []
+
+[project.optional-dependencies]
+web = [
+  "Pillow>=10.0.0",
+  "PyMuPDF>=1.24.0",
+]
+
+[project.scripts]
+board-agent = "board_agent.__main__:main"
+board-agent-web = "board_agent.web:main"
+board-agent-mcp = "board_agent.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/HAJImi0507/jlceda-board-agent"
+Repository = "https://github.com/HAJImi0507/jlceda-board-agent"
+Issues = "https://github.com/HAJImi0507/jlceda-board-agent/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["board_agent*"]
+
+[tool.setuptools.package-data]
+board_agent = [
+  "web_assets/*",
+  "knowledge/*.json",
+  "model_driver.cjs",
+]

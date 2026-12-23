@@ -16,6 +16,17 @@ python -m pip install -r requirements-web.txt
 python -X utf8 -m board_agent.web
 ```
 
+也可通过源码包直接安装命令行入口（支持 `board-agent`、`board-agent-web`、`board-agent-mcp`）：
+
+```powershell
+python -m pip install ".[web]"   # 或纯核心零依赖：python -m pip install .
+board-agent-web --open           # 启动工作台并自动打开浏览器
+board-agent-mcp --root .         # 启动零依赖 MCP Server
+```
+
+> 若已安装 `uv`，也可直接从 GitHub 一行体验：
+> `uvx --from git+https://github.com/HAJImi0507/jlceda-board-agent.git board-agent-web --open`
+
 打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、固件配置（`.ioc`/`.c`/`.h`），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
 
 - CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`），并自动兼容 **Rigol（含 `Sequence/Start/Increment` 时间重建）、Siglent、Tektronix（含 5 列并排导出）、Keysight、Saleae Logic 2、PulseView/sigrok** 原生导出格式；支持 **DC / 纹波 / UART / I²C**（30%–70% 上升时间、死锁检测与双通道帧解码）。列名、单位行或仪器元信息缺单位时，工具返回 `missing_units` 而不输出任何数值。

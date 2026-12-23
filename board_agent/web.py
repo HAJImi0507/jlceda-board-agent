@@ -1,4 +1,5 @@
 """Local interactive demo. Run python -m board_agent.web from the checkout."""
+import argparse
 import base64
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -561,8 +563,27 @@ def load_dotenv(path: Path) -> int:
     return loaded
 
 
-if __name__ == "__main__":
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Board Agent 本机 Web 联合诊断工作台")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=PORT, help=f"监听端口（默认 {PORT}）")
+    parser.add_argument("--open", action="store_true", help="启动后自动用默认浏览器打开工作台")
+    args = parser.parse_args(argv)
     load_dotenv(ROOT / ".env")
-    with ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
-        print(f"Board Agent: http://127.0.0.1:{PORT}/", flush=True)
-        server.serve_forever()
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.resolve() != (ROOT / ".env").resolve():
+        load_dotenv(cwd_env)
+    url = f"http://{args.host}:{args.port}/"
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        print(f"Board Agent: {url}", flush=True)
+        if args.open:
+            threading.Timer(0.6, webbrowser.open, args=(url,)).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
