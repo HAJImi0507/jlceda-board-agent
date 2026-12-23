@@ -169,6 +169,7 @@ python -X utf8 -m unittest -v
 ## 项目演示视频
 
 - **B站完整版介绍视频**（2分18秒 · 全程配音+中文字幕）：https://www.bilibili.com/video/BV1SgUSzbEu2/
+- **抖音完整版介绍视频**（4:3 & 3:4 原生双封面）：https://www.douyin.com/video/7722366076268465418
 - **GitHub v2.1.1 Release**（附嘉立创 EDA 插件 `.eext` v0.2.1 与 Python 分发包）：https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.1.1
 - 详细操作与评委验收步骤见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
