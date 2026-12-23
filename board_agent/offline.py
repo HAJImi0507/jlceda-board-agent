@@ -313,11 +313,13 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             result = toolbox.analyze_waveform(
                 item["id"],
                 channel=spec.get("channel"),
+                secondary_channel=spec.get("secondary_channel"),
                 task=spec.get("task") or "auto",
             )
             waveform_results[item["id"]] = result
             emit("analyze_waveform", {"evidence_id": item["id"],
                                       **({"channel": spec["channel"]} if spec.get("channel") else {}),
+                                      **({"secondary_channel": spec["secondary_channel"]} if spec.get("secondary_channel") else {}),
                                       **({"task": spec["task"]} if spec.get("task") else {})},
                  result)
         except ToolError as exc:
@@ -407,6 +409,90 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 "expected_if_false": f"接收端速率与 {baud:.0f} baud 一致，应转查接线与帧格式。",
             })
 
+    # Detect I2C physical-layer & protocol anomalies (deadlock, slow rise time, NACK).
+    i2cs = [(eid, r) for eid, r in waveform_results.items()
+            if not r.get("missing_units") and r.get("task") == "i2c"]
+    for eid, r in i2cs:
+        i2c_ev = list(dict.fromkeys([eid] + [d for d in design_ids[:1] if d != eid]))
+        label_base = r.get("point") or "/".join(
+            ch for ch in (r.get("scl_channel"), r.get("sda_channel")) if ch) or r["channel"]
+        if r.get("bus_stuck_low"):
+            stuck_lines = "、".join(
+                name for flag, name in ((r.get("sda_stuck_low"), "SDA"),
+                                        (r.get("scl_stuck_low"), "SCL")) if flag)
+            add_hyp(4, {
+                "category": "其他", "status": "hypothesis", "confidence": "high",
+                "location": {"label": f"{label_base} · I²C 总线 {stuck_lines} 拉低死锁"},
+                "observation": (f"{eid} 观测窗内 I²C 总线 {stuck_lines} 持续处于低电平（无翻转），"
+                                "符合从机拉死 SDA、时钟延展超时或对地短路特征。"),
+                "evidence": i2c_ev,
+                "counter_evidence": "也可能是上拉电阻漏焊/DNP、从机未供电导致 ESD 钳位拉低，或探头接错通道。",
+                "repair": "先由主控向 SCL 发送 9 个时钟脉冲 + STOP 尝试解锁；若仍为低，断电测总线对地阻值并逐颗隔离从机。",
+                "revision": "MCU 侧增加启动时 I²C 9-clock 总线恢复例程，必要时为从机增加独立复位脚或电源开关。",
+                "verify": "恢复后 SCL/SDA 空闲电平回到上拉轨电压且再次抓取可看到完整 START/ACK/STOP。",
+            })
+            checks.insert(0, {
+                "id": "check_i2c_stuck_low", "evidence": [eid],
+                "instruction": f"确认 {stuck_lines} 上拉电源正常后，向 SCL 发送 9 个恢复时钟脉冲并观察 {stuck_lines} 是否释放回高电平。",
+                "expected_if_true": "9 个时钟后总线释放回高电平，确认为从机状态机挂死（I²C 死锁）。",
+                "expected_if_false": "仍持续拉低则断电测对地阻值，排查短路、漏贴上拉或单颗损坏从机。",
+            })
+        if r.get("slow_rise_time"):
+            grade = r.get("speed_grade") or "Standard (≤100 kHz)"
+            add_hyp(6, {
+                "category": "设计缺陷", "status": "hypothesis", "confidence": "high",
+                "location": {"label": f"{label_base} · I²C 上升沿过缓"},
+                "observation": (f"{eid} 测得 {r.get('rise_time_channel') or label_base} 30%–70% 上升时间 "
+                                f"{r['rise_time_ns']:.1f} ns，超过 {grade} 规范上限 {r['rise_time_limit_ns']:.0f} ns"
+                                + (f"（SCL≈{r['scl_freq_kHz']:.1f} kHz）" if r.get("scl_freq_kHz") else "") + "。"),
+                "evidence": i2c_ev,
+                "counter_evidence": "若使用了 1X 高电容示波器探头或过长飞线，会人为抬高总线电容并拉长上升沿。",
+                "repair": "换用 10X 探头复测；若仍超标，减小上拉阻值（如 10 kΩ 改 2.2 kΩ–4.7 kΩ）或先降速至 100 kHz 验证。",
+                "revision": "按总线电容 Cb 与目标速率核算上拉阻值（保证 tr ≈ 0.8473·Rp·Cb 留余量且满足 IOL 灌电流上限）。",
+                "verify": "调整上拉阻值后用 10X 探头复测 30%–70% 上升时间，应回落至规范上限以内且通信无 NACK。",
+            })
+            checks.append({
+                "id": "check_i2c_pullup_tr", "evidence": [eid],
+                "instruction": "改用 10X 探头复测 30%–70% 上升时间，并临时并联 4.7 kΩ 上拉电阻观察边沿改善与通信结果。",
+                "expected_if_true": "并联上拉后上升时间明显缩短且通信恢复，确认为上拉不足或总线电容过大。",
+                "expected_if_false": "边沿改善后仍无应答，转查从机地址、供电与焊点。",
+            })
+        if r.get("address_nacks"):
+            nack_list = "、".join(r["address_nacks"])
+            add_hyp(7, {
+                "category": "引脚配置", "status": "hypothesis", "confidence": "high",
+                "location": {"label": f"{label_base} · I²C 地址 NACK（{nack_list}）"},
+                "observation": (f"{eid} 解码到 {r.get('start_count', 0)} 次 START，"
+                                f"7-bit 地址 {nack_list} 返回 NACK（总 ACK {r.get('ack_count', 0)} / NACK {r.get('nack_count', 0)}）。"),
+                "evidence": i2c_ev,
+                "counter_evidence": "部分器件在上电初始化或写入 EEPROM 忙周期内会短暂 NACK。",
+                "repair": "核对从机 7-bit 与 8-bit 地址是否漏移位、地址选择脚（A0/A1/AD0）电平、从机供电/复位以及 SCL/SDA 是否反接。",
+                "revision": "在原理图标注每颗 I²C 从机的 7-bit 硬件地址及地址脚上下拉状态。",
+                "verify": "修正地址或焊点后重抓 SCL+SDA 波形，目标 7-bit 地址第 9 拍应返回 ACK。",
+            })
+            checks.append({
+                "id": "check_i2c_nack", "evidence": [eid],
+                "instruction": f"核对目标从机数据手册 7-bit 地址、地址脚电平与供电，并用 I²C 扫描确认 {nack_list} 是否响应。",
+                "expected_if_true": "修正地址/供电/地址脚后收到 ACK，定位完成。",
+                "expected_if_false": "仍 NACK 则核查 SCL/SDA 反接、器件焊接虚焊或从机损坏。",
+            })
+        elif not r.get("bus_stuck_low") and not r.get("slow_rise_time"):
+            freq_s = f"SCL≈{r['scl_freq_kHz']:.1f} kHz（{r.get('speed_grade', '')}）" if r.get("scl_freq_kHz") else "单通道/无周期时钟"
+            tr_s = f"，30%–70% 上升时间 {r['rise_time_ns']:.1f} ns" if r.get("rise_time_ns") is not None else ""
+            addr_s = f"，已应答地址 {'、'.join(r['address_acks'])}" if r.get("address_acks") else ""
+            add_hyp(20, {
+                "category": "其他", "status": "hypothesis", "confidence": "low",
+                "location": {"label": f"{label_base} · I²C 波形"},
+                "observation": (f"{eid} I²C 分析：{freq_s}{tr_s}{addr_s}，"
+                                f"START {r.get('start_count', 0)} / STOP {r.get('stop_count', 0)}，"
+                                f"ACK {r.get('ack_count', 0)} / NACK {r.get('nack_count', 0)}。"),
+                "evidence": [eid],
+                "counter_evidence": "物理层与已捕获帧未见明显硬故障，异常可能发生在未触发的后续寄存器事务。",
+                "repair": "扩大抓窗或以错误标志/NACK 为触发条件抓取完整故障事务。",
+                "revision": "在 I²C 总线上预留便于双通道同时挂接的测试点与就近地针。",
+                "verify": "抓取到故障发生时刻的完整 SCL+SDA 帧并对照寄存器协议核验。",
+            })
+
     # Detect stuck-low / stuck-high / voltage-collapse captures.
     for eid, result in waveform_results.items():
         if result.get("missing_units"):
@@ -466,7 +552,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             "expected_if_true": "统一条件后差值仍稳定存在。",
             "expected_if_false": "统一条件后差值消失，原差异来自测量设置。",
         })
-    elif waveform_results and not uarts:
+    elif waveform_results and not uarts and not i2cs:
         first_id, first = list(waveform_results.items())[-1]
         if first.get("vpp_mV") is not None:
             freq_txt = (f"，估算频率 {first['estimated_freq_Hz']} Hz（占空比 {first.get('duty_cycle_pct')}%）"

@@ -355,7 +355,8 @@ class ToolBox:
     # ------------------------------------------------------------------ #
     # 4. analyze_waveform
     # ------------------------------------------------------------------ #
-    def analyze_waveform(self, evidence_id, channel=None, window=None, task="auto"):
+    def analyze_waveform(self, evidence_id, channel=None, secondary_channel=None,
+                         window=None, task="auto"):
         item = self.store.get(evidence_id)
         raw = item.get("raw")
         if raw is None:
@@ -377,6 +378,10 @@ class ToolBox:
             if len(columns) < 2:
                 raise ToolError("CSV 至少需要一列时间加一列通道。")
             spec["channel"] = columns[1]
+        if secondary_channel:
+            if secondary_channel not in columns:
+                raise ToolError(f"第二通道列 {secondary_channel} 不在 {evidence_id} 中；可用：{columns}")
+            spec["secondary_channel"] = secondary_channel
         if window:
             if len(window) != 2:
                 raise ToolError("window 必须是 [起点, 终点]。")
@@ -392,8 +397,13 @@ class ToolBox:
             spec["time_unit"] = _infer_time_unit(spec["time"]) or row_t
         if not spec.get("unit"):
             spec["unit"] = _infer_value_unit(spec["channel"]) or row_v
+        if spec.get("secondary_channel") and not spec.get("secondary_unit"):
+            sec_col = spec["secondary_channel"]
+            sec_idx = columns.index(sec_col) if sec_col in columns else -1
+            row_sec = unit_row[sec_idx] if unit_row and 0 <= sec_idx < len(unit_row) else None
+            spec["secondary_unit"] = _infer_value_unit(sec_col) or row_sec
         effective_task = task
-        if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart"):
+        if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c"):
             effective_task = spec["task"]
         source = Path(spec["file"])
         if not source.exists():
@@ -605,12 +615,13 @@ TOOL_SCHEMAS = [
      "description": "比对原理图与 PCB 的器件与网络差异，列出 DNP/不入 BOM（含关键路径 DNP）、单引脚悬空网络、PCB 未布通/疑似开路网络、近似网名拼写疑点、I2C 缺上拉/控制脚悬空、电源线宽过细及去耦缺失/过远。只读。",
      "parameters": {"type": "object", "properties": {}, "required": []}},
     {"name": "analyze_waveform",
-     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率）。缺少单位声明时返回 missing_units，不会输出无单位数值。只读。",
+     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率/I²C 30%–70% 上升时间、死锁检测与双通道帧解码），自动兼容 Rigol/Siglent/Tektronix/Keysight/Saleae/PulseView 原生导出格式。缺少单位声明时返回 missing_units，不会输出无单位数值。只读。",
      "parameters": {"type": "object", "properties": {
          "evidence_id": {"type": "string"},
          "channel": {"type": "string"},
+         "secondary_channel": {"type": "string", "description": "可选：I²C 双通道模式下的第二通道列名（如 SDA 或 SCL）"},
          "window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart"]}},
+         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart", "i2c"]}},
          "required": ["evidence_id"]}},
     {"name": "parse_firmware_config",
      "description": "解析 .ioc/.c/.h/.txt 固件配置，提取 GPIO 引脚复用与波特率，并与已加载工程的网络名交叉比对冲突。只读。",
@@ -683,6 +694,9 @@ def _csv_span(raw: bytes, time_column):
 def _infer_time_unit(column):
     token = str(column or "").strip().lower()
     for suffix, canonical in (
+        ("milliseconds", "ms"), ("millisecond", "ms"), ("msec", "ms"),
+        ("microseconds", "us"), ("microsecond", "us"), ("usec", "us"),
+        ("nanoseconds", "ns"), ("nanosecond", "ns"), ("nsec", "ns"),
         ("seconds", "s"), ("second", "s"), ("sec", "s"),
         ("ns", "ns"), ("us", "us"), ("µs", "us"), ("ms", "ms"), ("s", "s"),
     ):
@@ -695,6 +709,8 @@ def _infer_time_unit(column):
 def _infer_value_unit(column):
     token = str(column or "").strip().lower()
     for suffix, canonical in (
+        ("millivolts", "mV"), ("millivolt", "mV"),
+        ("microvolts", "uV"), ("microvolt", "uV"),
         ("mv", "mV"), ("uv", "uV"), ("µv", "uV"),
         ("volts", "V"), ("volt", "V"), ("v", "V"),
     ):

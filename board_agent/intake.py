@@ -218,10 +218,13 @@ def _validate_csv_specs(raw_specs):
             entry["unit"] = VALUE_ALIASES[str(norm_v).lower()]
         task = str(spec.get("task") or "").strip()
         if task:
-            if task not in ("auto", "dc", "ripple", "uart"):
+            if task not in ("auto", "dc", "ripple", "uart", "i2c"):
                 raise ValueError(f"不支持的波形分析模式：{task}")
             if task != "auto":
                 entry["task"] = task
+        sec_ch = str(spec.get("secondary_channel") or "").strip()
+        if sec_ch:
+            entry["secondary_channel"] = sec_ch[:120]
         channel = str(spec.get("channel") or "").strip()[:120]
         if channel:
             entry["channel"] = channel
@@ -390,6 +393,10 @@ def wave(raw, spec=None):
                "channels": [{"name": headers[i]} for i in range(1, len(headers))]}
         if table["skipped_preamble"]:
             out["skipped_preamble_lines"] = table["skipped_preamble"]
+        if table.get("instrument_format"):
+            out["instrument_format"] = table["instrument_format"]
+        if table.get("reconstructed_time"):
+            out["reconstructed_time"] = True
         return out
     out = {"samples": count, "start": first[0], "end": prev[0], "time_column": headers[0],
            "encoding": encoding, "missing_units": missing,
@@ -399,6 +406,10 @@ def wave(raw, spec=None):
            "first_channel_first_change_times": gaps}
     if table["skipped_preamble"]:
         out["skipped_preamble_lines"] = table["skipped_preamble"]
+    if table.get("instrument_format"):
+        out["instrument_format"] = table["instrument_format"]
+    if table.get("reconstructed_time"):
+        out["reconstructed_time"] = True
     return out
 
 

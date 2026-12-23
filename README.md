@@ -4,7 +4,7 @@
 
 输入嘉立创 EDA 专业版工程（`.epro` / `.epro2` 或 `.eprj3` + `.esch2` + `.epcb2`）、故障描述和测量文件，Agent 自主调用七个只读工具核对焊盘、网络、走线、波形、固件配置与本地结构化 PCB 故障知识库，给出带证据引用、区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的诊断报告。补测后再次运行同一案例可得到更新后的判断。软件自测使用真实工程与明确标记的模拟数据。
 
-一核三端：CLI、`/examples` 示例页、首页自由上传共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
+一核四端：CLI、`/examples` 示例页、首页自由上传与标准 **MCP Server**（`python -X utf8 -m board_agent.mcp_server`）共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
 CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
 
 ## 打开网页诊断台
@@ -18,7 +18,7 @@ python -X utf8 -m board_agent.web
 
 打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、固件配置（`.ioc`/`.c`/`.h`），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
 
-- CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`）。列名或声明缺单位时，工具返回 `missing_units` 而不输出任何数值。
+- CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`），并自动兼容 **Rigol（含 `Sequence/Start/Increment` 时间重建）、Siglent、Tektronix（含 5 列并排导出）、Keysight、Saleae Logic 2、PulseView/sigrok** 原生导出格式；支持 **DC / 纹波 / UART / I²C**（30%–70% 上升时间、死锁检测与双通道帧解码）。列名、单位行或仪器元信息缺单位时，工具返回 `missing_units` 而不输出任何数值。
 - 图片可在预览上拖拽框选 ROI；PDF 可逐份填写页码（`pdf_pages`），不填默认前 4 页。
 - 点击「分析故障」后，右侧实时显示 Agent 的工具调用轨迹（SSE）。报告卡片区分状态徽章与置信度，可导出 Markdown 报告和 JSON 证据包。
 - 「模型与后端」抽屉可切换 `自动 / DeepSeek Harness / OpenAI 兼容 API / Gemini API / 离线确定性模式`，并内置连通性测试。API Key 只保存在页面内存中，不落盘。
@@ -48,6 +48,29 @@ python -X utf8 -m board_agent.web
 python -X utf8 scripts/build_eext.py          # 打包 + 逐字节核验
 python -X utf8 scripts/build_eext.py --check  # 只核验
 ```
+
+## 接入 MCP Server（供其他 AI Agent / IDE 调用）
+
+Board Agent 提供零第三方依赖的标准 **MCP Server**（JSON-RPC 2.0 over stdio，支持换行分隔与 `Content-Length` 两种帧格式），可将嘉立创 EDA 工程解析、网络拓扑追踪、原理图↔PCB 一致性核对、仪器原生 CSV / I²C / UART / 纹波分析、固件引脚核对、ROI 裁剪与 68 类故障知识库直接暴露给 Claude Code、Cursor、Antigravity 等支持 MCP 的客户端：
+
+```powershell
+python -X utf8 -m board_agent.mcp_server
+# 可选：限定只读根目录并预加载工程
+python -X utf8 -m board_agent.mcp_server --root . --project 参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro
+```
+
+MCP 客户端配置示例（`mcpServers`）：
+
+```json
+{
+  "board-agent": {
+    "command": "python",
+    "args": ["-X", "utf8", "-m", "board_agent.mcp_server", "--root", "."]
+  }
+}
+```
+
+共暴露 9 个只读工具（`load_eda_project`、`load_evidence_file` + 7 个确定性硬件分析与知识库工具，均标记 `readOnlyHint: true`）与 2 个只读资源（`board-agent://knowledge/catalog`、`board-agent://session/overview`）。
 
 ## 运行串口示例
 
@@ -102,7 +125,7 @@ python -X utf8 -m unittest -v
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 169 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、68 条故障知识库、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 181 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、仪器原生 CSV 与 I²C 波形分析、68 条故障知识库、MCP Server、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
 | **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext` 内 `extension.json` 与 `dist/index.js` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
@@ -116,7 +139,7 @@ python -X utf8 -m unittest -v
 
 | 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（169 项全绿）及案例 A/B/C 全部报告复算 |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（181 项全绿）及案例 A/B/C 全部报告复算 |
 | **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 7 个只读硬件与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
 | **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`test_agent_loop.py`、`test_audit_regression.py`） |
 | **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |
