@@ -163,7 +163,8 @@ python -X utf8 -m unittest -v
 
 ## 项目演示视频
 
-- 演示视频链接：*（录制上传后补充 B 站 / 视频平台公开链接，标题与简介保留 `#嘉立创EDA AI生态热身赛`）*
+- **B站完整版介绍视频**（2分18秒 · 全程配音+中文字幕）：https://www.bilibili.com/video/BV1SgUSzbEu2/
+- **GitHub v2.1.0 Release**（附嘉立创 EDA 插件 `.eext` 与 Python 源码包）：https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.1.0
 - 详细操作与评委验收步骤见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
 ## 开源协议
