@@ -18,7 +18,7 @@ from board_agent.mcp_server import BoardAgentMcpServer, serve
 from board_agent.session import SessionStore
 from board_agent.tools import EvidenceStore, ToolBox, ToolError
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 STM = ROOT / "参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro"
 
 

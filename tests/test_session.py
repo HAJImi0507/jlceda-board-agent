@@ -13,7 +13,7 @@ from board_agent.__main__ import diagnose, load
 from board_agent.intake import extract, prepare, uploads
 from board_agent.session import SessionStore
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class SessionTests(unittest.TestCase):

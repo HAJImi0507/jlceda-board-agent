@@ -345,12 +345,12 @@ class InstallationTests(unittest.TestCase):
         """)
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.run([sys.executable, "-X", "utf8", "-S", "-c", script, tmp],
-                                  cwd=Path(__file__).resolve().parent, capture_output=True,
+                                  cwd=Path(__file__).resolve().parent.parent, capture_output=True,
                                   encoding="utf-8", timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_case_b_on_gbk_console(self):
-        case = Path(__file__).resolve().parent / "examples/B/case.json"
+        case = Path(__file__).resolve().parent.parent / "examples/B/case.json"
         raw = io.BytesIO()
         with io.TextIOWrapper(raw, encoding="gbk", errors="strict") as out, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \

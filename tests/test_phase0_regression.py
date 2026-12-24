@@ -22,7 +22,7 @@ from board_agent.providers import ScriptedProvider
 from board_agent.report import validate
 from board_agent.tools import EvidenceStore, ToolBox, _strip_comments
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 TX_CSV = ROOT / "examples/B/tx.csv"
 
 

@@ -9,7 +9,7 @@ from board_agent.diagnose import assess
 from board_agent.evidence import capture, project_evidence
 
 
-ROOT = Path(__file__).resolve().parent / "examples"
+ROOT = Path(__file__).resolve().parent.parent / "examples"
 
 
 def run(case, *extra):

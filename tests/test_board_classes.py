@@ -17,7 +17,7 @@ from board_agent.providers import GeminiProvider, ProviderError, ScriptedProvide
 from board_agent.report import ReportError, validate
 from board_agent.tools import EvidenceStore, ToolBox, ToolError
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 TPS = ROOT / "参考工程/TPS54331-DCDC/ProPrj_TPS54331降压 DCDC 3.3V_2026-12-07.epro"
 STM = ROOT / "参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro"
 

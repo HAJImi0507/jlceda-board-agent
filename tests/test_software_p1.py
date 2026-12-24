@@ -28,7 +28,7 @@ from board_agent.runtime import analyze_runtime_evidence, parse_symbol_map
 from board_agent.session import SessionStore
 from board_agent.tools import TOOL_NAMES, EvidenceStore, ToolBox
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _b64(raw: bytes) -> str:

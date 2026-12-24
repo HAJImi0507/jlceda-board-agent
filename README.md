@@ -2,7 +2,7 @@
 
 > **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目（Codex × Gemini 联合打磨）
 >
-> **[▶ 观看 2 分钟演示视频（B站）](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[📦 下载 v2.1.1 插件与源码（Release）](https://github.com/HAJImi0507/jlceda-board-agent/releases)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](立项方案.md)** ｜ **[MIT License](LICENSE)**
+> **[▶ 观看 2 分钟演示视频（B站）](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[📦 下载 v2.1.1 插件与源码（Release）](https://github.com/HAJImi0507/jlceda-board-agent/releases)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](docs/立项方案.md)** ｜ **[MIT License](LICENSE)**
 
 板子打回来不工作——**串口明明配了 115200 却全是乱码？I²C 读传感器返回 NACK 或总线锁死？Buck 输出没电或纹波飙高？**
 
@@ -141,13 +141,13 @@ python -X utf8 -m unittest -v
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 191 项全部通过（不依赖本机 DSH 安装，覆盖解析、工具、仪器原生 CSV 与 I²C 波形分析、68 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 232 项全部通过（集中于 `tests/`，不依赖本机 DSH 安装，覆盖解析、9 个只读工具、仪器原生 CSV 与 I²C/SPI/PWM/复位波形分析、STM32 固件与 HardFault/ESP32/.map 运行态联合诊断、82 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
 | **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext`（v0.2.1，含图标/README/CHANGELOG）与 `board_agent/bundled/board-agent.eext` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
 | **案例 C · 输出纹波** | `python -X utf8 -m board_agent examples/C/case.json --offline` 及追加 `followup.json` | 算出 `20.00 / 80.00 mVpp`；条件缺失拒绝直接对比（`align_setup`）；补齐匹配条件报告 `+60.00 mV`，报告见 `examples/C/` | ✅ 已达成 |
 | **三端波形复算（案例 B）** | CLI、`/examples`、首页 `/` 上传 | 三端一致算出位宽 `104.00 µs / 9615 baud`；CLI 与 `/examples` 绑定 `H4-15 / PA9_TX`，首页由描述或 Agent 工具关联物理测点 | ✅ 已达成 |
-| **双工程与安全防线** | 首页上传两份 `.epro`；反例见 `test_audit_regression.py` | 完整解析两份工程（含前置 `FOOTPRINT` 的第二块 PCB）；双 `-` 位号报歧义；静态材料不可标 `confirmed`；跨板触发 `CROSS_BOARD_WARNING` | ✅ 已达成 |
+| **双工程与安全防线** | 首页上传两份 `.epro`；反例见 `tests/test_audit_regression.py` | 完整解析两份工程（含前置 `FOOTPRINT` 的第二块 PCB）；双 `-` 位号报歧义；静态材料不可标 `confirmed`；跨板触发 `CROSS_BOARD_WARNING` | ✅ 已达成 |
 
 ## 模型接入与兼容性验证记录
 
@@ -155,9 +155,9 @@ python -X utf8 -m unittest -v
 
 | 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（191 项全绿）及案例 A/B/C 全部报告复算 |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（232 项全绿）及案例 A/B/C/D/E/F1/F2 全部复算 |
 | **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 7 个只读硬件与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
-| **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`test_agent_loop.py`、`test_audit_regression.py`） |
+| **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`tests/test_agent_loop.py`、`tests/test_audit_regression.py`） |
 | **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |
 
 ## 现有限制与适用边界
