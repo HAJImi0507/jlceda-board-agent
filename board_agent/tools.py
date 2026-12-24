@@ -1,12 +1,13 @@
-"""Seven strictly read-only, deterministic hardware analysis tools.
+"""Nine strictly read-only, deterministic hardware & software analysis tools.
 
-The same toolbox is used by the CLI, the web desk and the agent tool loop, so a
-number produced in one surface is by construction identical in the others.
+The same toolbox is used by the CLI, the web desk, the MCP server and the agent
+tool loop, so a number or finding produced in one surface is by construction
+identical in the others.
 
-No tool can execute shell commands, write to the project, or reach the network.
-The single exception to "read-only" is :meth:`ToolBox.inspect_image_roi`, which
-registers a new *evidence* sub-item inside the current session folder — it never
-mutates any user file.
+No tool can execute shell commands, compile/run firmware, write to the project,
+or reach the network.  The single exception to "read-only" is
+:meth:`ToolBox.inspect_image_roi`, which registers a new *evidence* sub-item
+inside the current session folder — it never mutates any user file.
 """
 from __future__ import annotations
 
@@ -22,15 +23,24 @@ from .eda_parser import (GROUND_NET, POWER_NODES, SUPPLY_RAIL_NET,
                          AmbiguousDesignator, net_topology, decoupling_hints,
                          pcb_connectivity_hints, similar_net_candidates)
 from .evidence import capture, infer_time_unit, infer_value_unit, parse_csv_table
+from .firmware import (
+    FUNCTION_TOKENS,
+    PIN_TOKEN,
+    decode_text as _decode_text,
+    parse_firmware,
+    read_firmware_snippet,
+    strip_comments_preserve_lines as _strip_comments,
+    uart_instance_key,
+    uart_instance_label,
+)
 from .knowledge import lookup_fault_knowledge as _lookup_fault_knowledge
+from .runtime import analyze_runtime_evidence, parse_symbol_map
+from .software_rules import cross_check as _run_cross_check
 
-READ_ONLY_NOTE = "所有工具只读：不得执行命令、写入工程文件或访问网络。"
+READ_ONLY_NOTE = "所有工具只读：不得执行命令、编译/运行固件、写入工程文件或访问网络。"
 
-FIRMWARE_SUFFIXES = {".ioc", ".c", ".h", ".txt"}
-PIN_TOKEN = re.compile(r"\b(P[A-G]\d{1,2}|GPIO_NUM_\d{1,2})\b")
-FUNCTION_TOKENS = ("TX", "RX", "SCL", "SDA", "SCK", "MOSI", "MISO", "NSS", "PWM",
-                   "TIM", "ADC", "DAC", "EXTI", "WKUP", "MCO", "NRST", "BOOT",
-                   "SWDIO", "SWCLK", "CAN", "USB")
+FIRMWARE_SUFFIXES = {".ioc", ".c", ".h", ".cpp", ".hpp", ".txt"}
+RUNTIME_LOG_SUFFIXES = {".log", ".jsonl", ".crash", ".dump"}
 I2C_NET = re.compile(r"(?:^|[_-])(?:I2C\d*_|IIC\d*_)?(SDA|SCL)(?:$|[_-])", re.I)
 CONTROL_NET = re.compile(r"^(?:EN|ENABLE|CE|SHDN|NRST|NRESET|RESET|RST|BOOT0|BOOT1)$", re.I)
 CRITICAL_DNP_NET = re.compile(
@@ -90,6 +100,83 @@ class ToolBox:
             if item.get("kind") in ("measured", "retest") and item.get("verified") is True
         }
         self.verified_waveform_modes: dict[str, set[tuple[str, str]]] = {}
+        self.waveform_analyses: dict[str, dict] = {}
+        self.firmware_analyses: dict[str, dict] = {}
+        self.runtime_analyses: dict[str, dict] = {}
+        self._runtime_cache_sig: dict[str, tuple] = {}
+        self.symbol_maps: dict[str, dict] = {}
+        self.cross_check_findings: list[dict] = []
+        self.verified_facts: dict[str, dict] = {}
+        self._fact_counter = [0]
+
+    def evidence_context(self) -> dict[str, dict]:
+        """Return verified per-evidence analysis metadata for report validation."""
+        ctx: dict[str, dict] = {}
+        for eid, item in self.store.items.items():
+            kind = item.get("kind", "text")
+            detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+            entry: dict = {"kind": kind, "name": item.get("name", "")}
+            if item.get("sha256"):
+                entry["sha256"] = item["sha256"]
+            if kind == "csv":
+                modes = sorted(self.verified_waveform_modes.get(eid, ()))
+                entry["tasks"] = sorted({task for _, task in modes if task})
+                entry["channels"] = sorted({ch for ch, _ in modes if ch})
+                if spec.get("point"):
+                    entry["point"] = spec["point"]
+                if spec.get("channel") and spec["channel"] not in entry["channels"]:
+                    entry["channels"].append(spec["channel"])
+            elif kind in ("firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "symbol_map", "text"):
+                raw = item.get("raw")
+                if isinstance(raw, (bytes, bytearray)):
+                    entry["line_count"] = len(_decode_text(bytes(raw)).splitlines())
+                if eid in self.firmware_analyses:
+                    fa = self.firmware_analyses[eid]
+                    entry["line_count"] = fa.get("total_lines", entry.get("line_count", 0))
+                    entry["functions"] = [f["name"] for f in fa.get("functions") or ()]
+                elif eid in self.runtime_analyses:
+                    entry["line_count"] = self.runtime_analyses[eid].get(
+                        "total_lines", entry.get("line_count", 0)
+                    )
+            elif kind in ("measured", "retest"):
+                entry["verified"] = bool(item.get("verified", False))
+                if detail.get("metric"):
+                    entry["metric"] = detail["metric"]
+                if detail.get("point"):
+                    entry["point"] = detail["point"]
+                if detail.get("metric") == "uart_rx":
+                    entry["has_receiver_baud"] = (
+                        isinstance(detail.get("receiver_baud"), int)
+                        and not isinstance(detail.get("receiver_baud"), bool)
+                        and detail["receiver_baud"] > 0
+                    )
+                    entry["only_receiver_changed"] = detail.get("only_receiver_changed") is True
+                    if detail.get("capture_sha256"):
+                        entry["capture_sha256"] = detail["capture_sha256"]
+                elif detail.get("metric") == "sw_retest":
+                    entry["only_target_changed"] = detail.get("only_target_changed") is True
+                    entry["passed"] = detail.get("passed") is True
+                    if detail.get("capture_sha256"):
+                        entry["capture_sha256"] = detail["capture_sha256"]
+            ctx[eid] = entry
+        eligible = [
+            {
+                "rule_id": f.get("rule_id"),
+                "category": f.get("category"),
+                "target": f.get("target"),
+                "evidence_ids": list(f.get("evidence_ids") or ()),
+                "fact_ids": list(f.get("fact_ids") or ()),
+            }
+            for f in self.cross_check_findings
+            if f.get("eligible_for_confirmation") is True
+        ]
+        if eligible or self.verified_facts:
+            ctx["__meta__"] = {
+                "eligible_confirmations": eligible,
+                "verified_fact_ids": sorted(self.verified_facts),
+            }
+        return ctx
 
     # ------------------------------------------------------------------ #
     # 1. query_components
@@ -363,8 +450,8 @@ class ToolBox:
     # ------------------------------------------------------------------ #
     def analyze_waveform(self, evidence_id, channel=None, secondary_channel=None,
                          secondary_unit=None, window=None, task="auto"):
-        if task not in ("auto", "dc", "ripple", "uart", "i2c"):
-            raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c")
+        if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
+            raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c / spi / pwm / reset")
         item = self.store.get(evidence_id)
         raw = item.get("raw")
         if raw is None:
@@ -422,22 +509,27 @@ class ToolBox:
             row_sec = unit_row[sec_idx] if unit_row and 0 <= sec_idx < len(unit_row) else None
             spec["secondary_unit"] = _infer_value_unit(sec_col) or row_sec
         effective_task = task
-        if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c"):
+        if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
             effective_task = spec["task"]
         try:
             meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw)
         except (KeyError, ValueError, OSError) as exc:
-            # A forced failure on this file must not let a prior unrelated mode
-            # masquerade as verified evidence for the failed request.
+            # Clear stale cached waveform analyses and modes on forced failure so
+            # downstream cross_check_interface cannot reuse invalidated results.
             if task != "auto" or channel is not None or secondary_channel is not None:
                 self.verified_evidence.discard(evidence_id)
+                self.waveform_analyses.pop(evidence_id, None)
+                self.verified_waveform_modes.pop(evidence_id, None)
             raise ToolError(f"波形分析失败：{exc}") from exc
         if meta.get("missing_units"):
             self.verified_evidence.discard(evidence_id)
+            self.waveform_analyses.pop(evidence_id, None)
+            self.verified_waveform_modes.pop(evidence_id, None)
         else:
             self.verified_evidence.add(evidence_id)
             self.verified_waveform_modes.setdefault(evidence_id, set()).add(
                 (spec["channel"], meta.get("task", effective_task)))
+            self.waveform_analyses[evidence_id] = meta
         meta["evidence_id"] = evidence_id
         meta["columns"] = columns
         return meta
@@ -445,82 +537,27 @@ class ToolBox:
     # ------------------------------------------------------------------ #
     # 5. parse_firmware_config
     # ------------------------------------------------------------------ #
-    def parse_firmware_config(self, evidence_id):
+    def parse_firmware_config(self, evidence_id, query=None, function=None,
+                              start_line=None, end_line=None):
         item = self.store.get(evidence_id)
+        if item.get("kind") not in ("firmware", "text"):
+            raise ToolError(f"证据 {evidence_id}（类型 {item.get('kind')}）不是固件或文本源码文件。")
         raw = item.get("raw")
         if raw is None:
             raise ToolError(f"证据 {evidence_id} 没有可读取的固件文本。")
-        text = _decode_text(raw)
-        # Comments routinely contain example baud rates and pin names that are
-        # not what the build actually uses; strip them before extracting.
-        code = _strip_comments(text)
-        pins, baud, macros, clocks = {}, [], {}, {}
-        if item["name"].lower().endswith(".ioc"):
-            for line in text.splitlines():
-                if "=" not in line or line.lstrip().startswith("#"):
-                    continue
-                key, _, value = line.partition("=")
-                key, value = key.strip(), value.strip()
-                macros[key] = value
-                if "BaudRate" in key:
-                    try:
-                        baud.append({"key": key, "baud": int(value)})
-                    except ValueError:
-                        pass
-                if key.startswith("RCC.") and any(t in key for t in ("HSE", "HSI", "LSE", "SYSCLK", "APB", "PLL")):
-                    clocks[key] = value
-                match = re.match(r"^(P[A-G]\d{1,2})\.(Mode|Signal|GPIO_Label)$", key)
-                if match:
-                    pins.setdefault(match.group(1), {})[match.group(2)] = value
-        else:
-            for match in re.finditer(r"#define\s+(\w*(?:Baud|BAUD)\w*)\s+(\d+)", code):
-                macros[match.group(1)] = match.group(2)
-                baud.append({"key": match.group(1), "baud": int(match.group(2))})
-            for match in re.finditer(r"(\w*(?:BaudRate|Baud)\w*)\s*=\s*(\d+)", code):
-                macros[match.group(1)] = match.group(2)
-                baud.append({"key": match.group(1), "baud": int(match.group(2))})
-            # Bind the port from the HAL_GPIO_Init call that actually consumes
-            # this pin assignment, never from a blind character window.
-            for match in re.finditer(
-                    r"GPIO_InitStruct\.Pin\s*=\s*((?:GPIO_PIN_\d+\s*\|\s*)*GPIO_PIN_\d+)",
-                    code):
-                tail = code[match.end():match.end() + 600]
-                port = re.search(r"HAL_GPIO_Init\s*\(\s*GPIO([A-G])", tail)
-                if not port:
-                    continue
-                for number in re.findall(r"GPIO_PIN_(\d{1,2})", match.group(1)):
-                    pins.setdefault(f"P{port.group(1)}{number}", {})["Mode"] = "GPIO"
-            for match in PIN_TOKEN.finditer(code):
-                pins.setdefault(match.group(1), {})
-
-        conflicts = []
-        records = {}
-        if self.ir is not None:
-            for pin, config in sorted(pins.items()):
-                pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(pin) + r"(?![0-9])",
-                                     re.I)
-                nets = sorted({n for c in self.ir.components() for n in
-                               list(c.pins.values()) + [p.get("net") for p in c.pads.values()]
-                               if n and pattern.search(n)})
-                signal = config.get("Signal") or config.get("Mode") or ""
-                declared = _function_tokens(signal)
-                actual = _function_tokens(" ".join(nets))
-                record = {"pin": pin, "firmware": config, "board_nets": nets}
-                if declared and actual and not (declared & actual):
-                    record["conflict"] = True
-                    conflicts.append(record)
-                elif nets:
-                    record["conflict"] = False
-                records[pin] = record
-        else:
-            records = {pin: {"pin": pin, "firmware": config, "board_nets": []}
-                       for pin, config in sorted(pins.items())}
-        return {"evidence_id": evidence_id, "file": item["name"],
-                "sha256": item.get("sha256"), "pins": records, "baud": baud,
-                "clocks": clocks,
-                "macros": dict(list(macros.items())[:60]),
-                "conflicts": conflicts,
-                "note": "固件文本只作为证据；已剔除注释；未出现的引脚或外设不得当作不存在。"}
+        result = parse_firmware(
+            evidence_id, item["name"], raw,
+            sha256=item.get("sha256"), ir=self.ir,
+        )
+        self.firmware_analyses[evidence_id] = result
+        if any(v is not None for v in (query, function, start_line, end_line)):
+            result = dict(result)
+            result["snippet"] = read_firmware_snippet(
+                evidence_id, item["name"], raw,
+                query=query, function=function,
+                start_line=start_line, end_line=end_line,
+            )
+        return result
 
     # ------------------------------------------------------------------ #
     # 6. inspect_image_roi
@@ -591,6 +628,147 @@ class ToolBox:
             raise ToolError(str(exc)) from exc
 
     # ------------------------------------------------------------------ #
+    # 8. analyze_runtime
+    # ------------------------------------------------------------------ #
+    def analyze_runtime(self, evidence_ids=None, evidence_id=None,
+                        task="auto", peripheral=None):
+        if task not in ("auto", "boot", "errors", "clocks", "i2c", "uart", "fault", "reset"):
+            raise ToolError(f"不支持的运行日志分析模式：{task}")
+        # Parse any uploaded .map symbol tables once so crash PC/LR/backtrace can resolve symbols.
+        for mid, mitem in self.store.items.items():
+            if mitem.get("kind") == "symbol_map" and mid not in self.symbol_maps:
+                mraw = mitem.get("raw")
+                if mraw is not None:
+                    self.symbol_maps[mid] = parse_symbol_map(
+                        mid, mitem["name"], mraw, sha256=mitem.get("sha256"),
+                    )
+
+        targets: list[str] = []
+        if evidence_id is not None:
+            if not isinstance(evidence_id, str) or not evidence_id.strip():
+                raise ToolError("evidence_id 必须是非空字符串。")
+            targets.append(evidence_id.strip())
+        if evidence_ids is not None:
+            if not isinstance(evidence_ids, list) or not all(isinstance(x, str) and x.strip() for x in evidence_ids):
+                raise ToolError("evidence_ids 必须是非空字符串数组。")
+            for x in evidence_ids:
+                if x.strip() not in targets:
+                    targets.append(x.strip())
+        if not targets:
+            targets = [
+                eid for eid, item in self.store.items.items()
+                if item.get("kind") in ("runtime_log", "runtime_trace", "crash_dump", "register_snapshot")
+            ]
+        if not targets:
+            raise ToolError("本轮没有可分析的运行日志、崩溃转储、寄存器快照或 JSONL 事件流证据。")
+        results = []
+        for eid in targets[:8]:
+            item = self.store.get(eid)
+            raw = item.get("raw")
+            if raw is None:
+                raise ToolError(f"证据 {eid} 没有可读取的日志文本内容。")
+            if item.get("kind") not in ("runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "text"):
+                raise ToolError(f"证据 {eid}（类型 {item.get('kind')}）不是运行日志、崩溃转储或文本文件。")
+            res = analyze_runtime_evidence(
+                eid, item["name"], raw,
+                sha256=item.get("sha256"), task=task, peripheral=peripheral,
+                symbol_maps=self.symbol_maps or None,
+            )
+            self.runtime_analyses[eid] = res
+            self._runtime_cache_sig[eid] = (peripheral, tuple(sorted(self.symbol_maps)))
+            results.append(res)
+        if evidence_id is not None and evidence_ids is None and len(results) == 1:
+            return results[0]
+        return {
+            "count": len(results),
+            "results": results,
+            "symbol_maps_loaded": sorted(self.symbol_maps),
+            "total_boots": sum(r.get("boot_count", 0) for r in results),
+            "total_errors": sum(len(r.get("errors") or ()) for r in results),
+            "note": "运行日志、崩溃转储与符号反查仅表示程序已记录的执行事实，不能单独替代实测确认根因。",
+        }
+
+    # ------------------------------------------------------------------ #
+    # 9. cross_check_interface
+    # ------------------------------------------------------------------ #
+    def cross_check_interface(self, peripheral="auto", firmware_ids=None,
+                              runtime_ids=None, waveform_ids=None,
+                              board=None, device_ref=None):
+        def _select_ids(explicit, allowed_kinds):
+            if explicit is not None:
+                if not isinstance(explicit, list) or not all(isinstance(x, str) for x in explicit):
+                    raise ToolError("证据编号列表必须是字符串数组。")
+                for eid in explicit:
+                    it = self.store.get(eid)
+                    if it.get("kind") not in allowed_kinds:
+                        raise ToolError(
+                            f"证据 {eid}（类型 {it.get('kind')}）不匹配所需证据类别 {sorted(allowed_kinds)}。"
+                        )
+                return list(dict.fromkeys(explicit))
+            return [eid for eid, it in self.store.items.items() if it.get("kind") in allowed_kinds]
+
+        fw_ids = _select_ids(firmware_ids, ("firmware",))
+        rt_ids = _select_ids(runtime_ids, ("runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "text"))
+        wf_ids = _select_ids(waveform_ids, ("csv",))
+
+        fw_map = {}
+        for fid in fw_ids:
+            if fid not in self.firmware_analyses:
+                self.parse_firmware_config(fid)
+            fw_map[fid] = self.firmware_analyses[fid]
+
+        # Re-run runtime analysis if symbol_maps changed or cached under a narrowed peripheral filter
+        current_map_sig = tuple(sorted(
+            mid for mid, mit in self.store.items.items() if mit.get("kind") == "symbol_map"
+        ))
+        rt_map = {}
+        for rid in rt_ids:
+            item_r = self.store.get(rid)
+            if item_r.get("kind") == "text" and runtime_ids is None:
+                # Auto-selection only pulls structured runtime files (explicit or offline-tagged logs handled via runtime_ids)
+                if rid not in self.runtime_analyses:
+                    continue
+            if rid not in self.runtime_analyses or self._runtime_cache_sig.get(rid) != (None, current_map_sig):
+                self.analyze_runtime(evidence_id=rid)
+            rt_map[rid] = self.runtime_analyses[rid]
+
+        wf_map = {}
+        for wid in wf_ids:
+            if wid not in self.waveform_analyses:
+                item = self.store.get(wid)
+                spec = item.get("spec") or {}
+                try:
+                    self.analyze_waveform(
+                        wid,
+                        channel=spec.get("channel"),
+                        secondary_channel=spec.get("secondary_channel"),
+                        secondary_unit=spec.get("secondary_unit"),
+                        task=spec.get("task") or "auto",
+                    )
+                except ToolError:
+                    continue
+            if wid in self.waveform_analyses:
+                wf_map[wid] = self.waveform_analyses[wid]
+
+        outcome = _run_cross_check(
+            peripheral,
+            firmware_analyses=fw_map,
+            runtime_analyses=rt_map,
+            waveform_analyses=wf_map,
+            store_items=self.store.items,
+            ir=self.ir,
+            board=board,
+            device_ref=device_ref,
+            fact_counter=self._fact_counter,
+        )
+        for fact in outcome.get("verified_facts") or ():
+            self.verified_facts[fact["fact_id"]] = fact
+        for finding in outcome.get("findings") or ():
+            if finding not in self.cross_check_findings:
+                self.cross_check_findings.append(finding)
+        return outcome
+
+    # ------------------------------------------------------------------ #
     def call(self, name, arguments):
         handler = getattr(self, name, None)
         if handler is None or name.startswith("_") or name not in TOOL_NAMES:
@@ -603,9 +781,11 @@ class ToolBox:
             raise ToolError(f"工具 {name} 参数不匹配：{exc}") from exc
 
 
-TOOL_NAMES = {"query_components", "trace_net_topology", "check_design_consistency",
-              "analyze_waveform", "parse_firmware_config", "inspect_image_roi",
-              "lookup_fault_knowledge"}
+TOOL_NAMES = {
+    "query_components", "trace_net_topology", "check_design_consistency",
+    "analyze_waveform", "parse_firmware_config", "inspect_image_roi",
+    "lookup_fault_knowledge", "analyze_runtime", "cross_check_interface",
+}
 
 TOOL_SCHEMAS = [
     {"name": "query_components",
@@ -625,19 +805,24 @@ TOOL_SCHEMAS = [
      "description": "比对原理图与 PCB 的器件与网络差异，列出 DNP/不入 BOM（含关键路径 DNP）、单引脚悬空网络、PCB 未布通/疑似开路网络、近似网名拼写疑点、I2C 缺上拉/控制脚悬空、电源线宽过细及去耦缺失/过远。只读。",
      "parameters": {"type": "object", "properties": {}, "required": []}},
     {"name": "analyze_waveform",
-     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率/I²C 30%–70% 上升时间、死锁检测与双通道帧解码），自动兼容 Rigol/Siglent/Tektronix/Keysight/Saleae/PulseView 原生导出格式。缺少单位声明时返回 missing_units，不会输出无单位数值。只读。",
+     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率/I²C 上升时间与帧解码/SPI CPOL与CS提前拉高/PWM 频率占空比/NRST 周期复位与电源跌落对照），自动兼容主流仪器导出格式。缺少单位声明时返回 missing_units。只读。",
      "parameters": {"type": "object", "properties": {
          "evidence_id": {"type": "string"},
          "channel": {"type": "string"},
-         "secondary_channel": {"type": "string", "description": "可选：I²C 双通道模式下的第二通道列名（如 SDA 或 SCL，必须与主通道和时间列不同）"},
+         "secondary_channel": {"type": "string", "description": "可选：双通道模式（I²C/SPI/复位+电源轨）下的第二通道列名"},
          "secondary_unit": {"type": "string", "enum": ["V", "mV", "uV", "logic"], "description": "可选：显式声明第二通道的电压或逻辑单位"},
          "window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart", "i2c"]}},
+         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"]}},
          "required": ["evidence_id"]}},
     {"name": "parse_firmware_config",
-     "description": "解析 .ioc/.c/.h/.txt 固件配置，提取 GPIO 引脚复用与波特率，并与已加载工程的网络名交叉比对冲突。只读。",
+     "description": "解析 .ioc/.c/.h/.cpp/.hpp 固件配置，按外设实例提取 GPIO、UART、I²C（含 HAL 地址左移）、SPI（CPOL/CPHA/异步CS）、RCC、NVIC/ISR 阻塞、DMA 方向/CCMRAM 与看门狗配置及行号定位，并支持受控只读源码切片。只读。",
      "parameters": {"type": "object", "properties": {
-         "evidence_id": {"type": "string"}}, "required": ["evidence_id"]}},
+         "evidence_id": {"type": "string"},
+         "query": {"type": "string", "description": "可选：按关键词查看带行号的只读源码上下文"},
+         "function": {"type": "string", "description": "可选：按 C 函数名查看受控源码切片"},
+         "start_line": {"type": "integer", "description": "可选：切片起始行号（1-based）"},
+         "end_line": {"type": "integer", "description": "可选：切片结束行号（1-based）"}},
+         "required": ["evidence_id"]}},
     {"name": "inspect_image_roi",
      "description": "按归一化坐标从原始高清板照或波形截图裁剪局部高分辨率图像，注册为新证据子项供下一轮视觉推理使用。",
      "parameters": {"type": "object", "properties": {
@@ -647,35 +832,38 @@ TOOL_SCHEMAS = [
          "reason": {"type": "string"}},
          "required": ["evidence_id", "x1", "y1", "x2", "y2", "reason"]}},
     {"name": "lookup_fault_knowledge",
-     "description": "检索本地结构化 PCB/PCBA 故障知识库（覆盖常见设计/焊接/软硬故障与小众疑难杂症：如寄生供电倒灌、MLCC偏压与啸叫、LDO ESR振荡、I2C锁死、晶振负阻、WLCSP光敏、BGA枕头效应、沉金黑盘、CAF、锡须、助焊剂漏电与探头伪故障），返回机理、区分实验、反证与实验室升级边界。只读，不产生实测确认依据。",
+     "description": "检索本地结构化 PCB/PCBA 与软硬接口故障知识库（含设计/焊接/器件物理/固件配置/驱动协议与测试伪故障），返回机理、区分实验、反证与实验室升级边界。只读，不产生实测确认依据。",
      "parameters": {"type": "object", "properties": {
-         "symptom": {"type": "string", "description": "故障现象描述，例如 断电微亮 残留电压 或 常温正常受热死机"},
+         "symptom": {"type": "string", "description": "故障现象描述，例如 断电微亮 残留电压 或 I2C 地址 NACK"},
          "query": {"type": "string", "description": "补充关键词或故障ID"},
          "board_class": {"type": "string", "description": "可选：A_shoddy / B_broken / C_silent"},
          "domain": {"type": "string", "description": "可选：schematic / pcb_layout / assembly / fab_reliability / device_physics / firmware_interface / measurement_artifact"},
-         "component_or_net": {"type": "string", "description": "可选：关联器件或总线，如 MLCC、LDO、BGA、I2C、USB-C"},
+         "component_or_net": {"type": "string", "description": "可选：关联器件或总线，如 MLCC、LDO、BGA、I2C、USART1"},
          "include_niche": {"type": "boolean", "description": "是否包含小众疑难杂症，默认 true"},
          "limit": {"type": "integer", "description": "返回条目数（1..10），默认 5"}},
+         "required": []}},
+    {"name": "analyze_runtime",
+     "description": "只读解析串口日志（.log/.txt）、JSONL 事件流（.jsonl）、崩溃转储（.crash/.dump）与寄存器快照（.snapshot.json），自动脱敏凭据，解码 Cortex-M HardFault（CFSR/HFSR/MMFAR/BFAR/PC/LR）与 ESP32 Panic，并结合已上传 .map 符号表反查函数区间（不伪造源码行号）。只读，不单独授予 confirmed 资格。",
+     "parameters": {"type": "object", "properties": {
+         "evidence_id": {"type": "string", "description": "单份日志/崩溃证据编号"},
+         "evidence_ids": {"type": "array", "items": {"type": "string"}, "description": "批量日志/崩溃证据编号列表"},
+         "task": {"type": "string", "enum": ["auto", "boot", "errors", "clocks", "i2c", "uart", "fault", "reset"]},
+         "peripheral": {"type": "string", "description": "可选：按目标外设过滤，如 I2C1 / USART1 / SPI1"}},
+         "required": []}},
+    {"name": "cross_check_interface",
+     "description": "将固件配置、运行日志/崩溃转储/.map 符号、板级拓扑与实测波形按外设实例先绑定再交叉核对（覆盖 I²C 地址移位与推挽错配、时钟树缩放、看门狗 vs 硬件欠压掉电、HardFault/Panic 解码、SPI CPOL/CS 提前拉高、NVIC/ISR 阻塞、DMA 方向/CCMRAM 与 HAL_BUSY 卡死），产出后端 verified_facts。只读。",
+     "parameters": {"type": "object", "properties": {
+         "peripheral": {"type": "string", "description": "目标外设或域，如 I2C1 / USART1 / SPI1 / RCC / RESET / FAULT / NVIC / DMA / auto"},
+         "firmware_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：限定参与比对的固件证据编号"},
+         "runtime_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：限定参与比对的运行日志/崩溃证据编号"},
+         "waveform_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：限定参与比对的波形 CSV 证据编号"},
+         "board": {"type": "string", "description": "可选：限定目标板名"},
+         "device_ref": {"type": "string", "description": "可选：限定目标芯片位号"}},
          "required": []}},
 ]
 
 
 # --------------------------------------------------------------------------- #
-def _decode_text(raw: bytes) -> str:
-    for encoding in ("utf-8-sig", "gb18030"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
-def _strip_comments(text: str) -> str:
-    """Remove ``/* … */`` and ``// …`` comments while keeping line structure."""
-    without_block = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
-    return re.sub(r"//[^\n]*", "", without_block)
-
-
 def _csv_columns(raw: bytes):
     return parse_csv_table(raw)["headers"]
 

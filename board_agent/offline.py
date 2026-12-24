@@ -11,7 +11,7 @@ import json
 import re
 
 from .agent import ReviewCancelled
-from .tools import ToolError
+from .tools import ToolError, uart_instance_key, uart_instance_label
 
 BAUD_TOLERANCE = 0.05
 
@@ -360,16 +360,134 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 "verify": "按固件配置实测该引脚波形，与预期外设功能一致即通过。",
             })
 
+    # 3.5. runtime logs / crash dumps / register snapshots / JSONL traces ----- #
+    runtime_results = {}
+    _txt_log_hint = re.compile(
+        r"\b(?:SYSTEM\s+BOOT|CFSR|HFSR|HardFault|Guru\s+Meditation|HAL_ERROR|HAL_BUSY|HAL_TIMEOUT|IWDGRST|BORRST|RCC_CSR)\b",
+        re.I,
+    )
+    for item in list(store.items.values()):
+        k_item = item.get("kind")
+        is_txt_runtime = (
+            k_item == "text"
+            and item.get("id") != "E0"
+            and item.get("raw") is not None
+            and bool(_txt_log_hint.search(str(item.get("detail") or "")))
+        )
+        if k_item not in ("runtime_log", "runtime_trace", "crash_dump", "register_snapshot") and not is_txt_runtime:
+            continue
+        check_cancelled()
+        try:
+            rt_res = toolbox.analyze_runtime(evidence_id=item["id"])
+            runtime_results[item["id"]] = rt_res
+            emit("analyze_runtime", {"evidence_id": item["id"]}, rt_res)
+        except ToolError as exc:
+            emit("analyze_runtime", {"evidence_id": item["id"]}, {},
+                 ok=False, error=str(exc))
+
+    # 3.6. deterministic hardware-software cross-check ------------------------ #
+    cross_findings = []
+    has_p1_waves = any(
+        (not r.get("missing_units")) and r.get("task") in ("spi", "reset")
+        for r in waveform_results.values()
+    )
+    if firmware_results or runtime_results or has_p1_waves:
+        check_cancelled()
+        try:
+            cc = toolbox.cross_check_interface(peripheral="auto")
+            emit("cross_check_interface", {"peripheral": "auto"}, cc)
+            cross_findings = list(cc.get("findings") or ())
+        except ToolError as exc:
+            emit("cross_check_interface", {"peripheral": "auto"}, {},
+                 ok=False, error=str(exc))
+
+    explained_clock_rules = {f.get("rule_id") for f in cross_findings}
+    for cf in cross_findings:
+        is_conf = cf.get("eligible_for_confirmation") is True
+        rule_id = cf.get("rule_id") or ""
+        prio = 1 if is_conf else (3 if rule_id == "HW_BROWNOUT_POWER_DROP" else 4)
+        loc_obj = {"label": f"{cf.get('target') or '软件接口'} · {cf.get('rule_id')}"}
+        if cf.get("software_locations"):
+            loc_obj["software"] = cf["software_locations"]
+        hyp_obj = {
+            "category": cf.get("category") or "固件配置",
+            "status": "confirmed" if is_conf else "hypothesis",
+            "confidence": "high" if is_conf or cf.get("result") == "conflict" else "medium",
+            "location": loc_obj,
+            "observation": cf["observation"],
+            "evidence": cf.get("evidence_ids") or ["E0"],
+            "counter_evidence": "；".join(cf.get("alternatives") or ()) or "仍需结合板载实际烧录版本与受控复测核实。",
+            "repair": cf["repair"],
+            "revision": cf["revision"],
+            "verify": cf["verify"],
+        }
+        if cf.get("rule_id"):
+            hyp_obj["rule_id"] = cf["rule_id"]
+        if cf.get("fact_ids"):
+            hyp_obj["fact_ids"] = cf["fact_ids"]
+        add_hyp(prio, hyp_obj)
+        if not is_conf:
+            checks.insert(0, {
+                "id": f"check_{(cf.get('rule_id') or 'sw').lower()}",
+                "evidence": cf.get("evidence_ids") or ["E0"],
+                "instruction": cf["repair"],
+                "expected_if_true": cf["verify"],
+                "expected_if_false": "复测未恢复则排查硬件供电、焊接或板上实际运行固件版本不一致。",
+            })
+
     # Cross-check firmware baud rates against measured UART waveform!
     uarts = [(eid, r) for eid, r in waveform_results.items() if r.get("baud")]
-    fw_bauds = [(fid, b["key"], b["baud"])
+    fw_bauds = [(fid, b["key"], b["baud"], uart_instance_key(b.get("instance") or b["key"]))
                 for fid, fr in firmware_results.items()
                 for b in fr.get("baud", ()) if b.get("baud")]
-    if uarts:
+    pin_to_uart_inst = {}
+    for fr in firmware_results.values():
+        for pin_name, rec in (fr.get("pins") or {}).items():
+            fw_cfg = rec.get("firmware") or {}
+            sig = " ".join(str(fw_cfg.get(k) or "") for k in ("Signal", "Alternate", "Mode", "GPIO_Label"))
+            inst = uart_instance_key(sig)
+            if inst:
+                pin_to_uart_inst[pin_name.upper()] = inst
+
+    def _infer_waveform_uart_inst(eid_w, wave_res):
+        item_w = store.items.get(eid_w) or {}
+        candidates = (wave_res.get("point"), wave_res.get("channel"), item_w.get("name"))
+        for text in candidates:
+            inst = uart_instance_key(text)
+            if inst:
+                return inst
+        for text in candidates:
+            for pin_tok in re.findall(r"(?<![A-Z0-9])(P[A-G]\d{1,2})(?![0-9])", str(text or "").upper()):
+                if pin_tok in pin_to_uart_inst:
+                    return pin_to_uart_inst[pin_tok]
+        return None
+
+    if uarts and "FW_CLOCK_TREE_SCALE_MISMATCH" not in explained_clock_rules:
         eid, result = uarts[-1]
         baud = result["baud"]
+        wave_inst = _infer_waveform_uart_inst(eid, result)
+        comparable_fw = []
+        multi_uart_ambiguous = False
+        if fw_bauds:
+            if wave_inst is not None:
+                same_inst = [entry for entry in fw_bauds if entry[3] == wave_inst]
+                if same_inst:
+                    comparable_fw = same_inst
+                else:
+                    generic_fw = [entry for entry in fw_bauds if entry[3] is None]
+                    other_named = [entry for entry in fw_bauds if entry[3] is not None]
+                    if generic_fw and not other_named:
+                        comparable_fw = generic_fw
+            else:
+                distinct_named = {entry[3] for entry in fw_bauds if entry[3] is not None}
+                distinct_rates = {entry[2] for entry in fw_bauds}
+                if len(distinct_named) > 1 and len(distinct_rates) > 1:
+                    multi_uart_ambiguous = True
+                else:
+                    comparable_fw = fw_bauds
+
         mismatch_fw = next(
-            ((fid, key, fb) for fid, key, fb in fw_bauds
+            ((fid, key, fb) for fid, key, fb, _ in comparable_fw
              if abs(baud / fb - 1.0) > BAUD_TOLERANCE),
             None,
         )
@@ -391,6 +509,29 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 "instruction": f"核对固件 {key}={fb} 对应的系统时钟源与晶振实测频率，并与 {baud:.0f} baud 比对。",
                 "expected_if_true": "实际系统时钟与固件假定值成比例偏差，修正时钟树后波特率恢复一致。",
                 "expected_if_false": "时钟正确则排查目标串口通道映射或固件未烧录到最新构建。",
+            })
+        elif multi_uart_ambiguous:
+            inst_summary = "、".join(
+                f"{uart_instance_label(key) or key}={fb}" for _, key, fb, _ in fw_bauds[:4]
+            )
+            fw_ev = list(dict.fromkeys([eid] + [fid for fid, _, _, _ in fw_bauds[:2]]))
+            add_hyp(9, {
+                "category": "引脚配置", "status": "hypothesis", "confidence": "low",
+                "location": {"label": f"{result.get('point') or result['channel']} · 多串口实例未绑定"},
+                "observation": (f"实测波形 {eid} 位宽 {result['bit_us']:.2f} µs（约 {baud:.0f} baud），"
+                                f"固件包含多个不同波特率的串口配置（{inst_summary}），"
+                                "当前波形未声明对应串口实例或引脚，禁止跨实例比对。"),
+                "evidence": fw_ev,
+                "counter_evidence": "明确测点所属串口实例后，其波特率可能与对应配置完全一致。",
+                "repair": "为该波形声明测点引脚或外设实例（如 USART1_TX / PA9_TX）后重新比对。",
+                "revision": "采集波形时同步记录测点网络名与对应外设实例编号。",
+                "verify": "绑定具体串口实例后再核对实测波特率与该实例固件配置是否一致。",
+            })
+            checks.append({
+                "id": "check_uart_instance_bind", "evidence": fw_ev,
+                "instruction": f"明确 {eid} 探测的是哪一路串口（如 USART1 / USART2 对应引脚），并与该实例的固件配置及接收端波特率比对。",
+                "expected_if_true": "绑定实例后该路实测波特率与固件配置偏差超过 5%。",
+                "expected_if_false": "该实例固件与波形一致，转查接收端设置或接线。",
             })
         else:
             add_hyp(9, {
@@ -721,20 +862,31 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 })
         elif metric == "uart_rx" and d.get("kind") == "retest":
             tokens = (d.get("rx_hex") or "").split()
-            baud_match = True
-            matched_uarts = [eid_u for eid_u, ur in uarts
-                             if not d.get("receiver_baud")
-                             or abs(ur["baud"] / d["receiver_baud"] - 1.0) <= BAUD_TOLERANCE]
-            if uarts and not matched_uarts:
-                baud_match = False
-            if d.get("only_receiver_changed") and len(tokens) >= 3 and all(t == "55" for t in tokens) and baud_match:
-                ev_list = [eid] + (matched_uarts[:1] if matched_uarts else [])
+            rx_baud = d.get("receiver_baud")
+            has_rx_baud = isinstance(rx_baud, int) and not isinstance(rx_baud, bool) and rx_baud > 0
+            bound_sha = d.get("capture_sha256")
+            retest_inst = uart_instance_key(point)
+            candidate_uarts = [
+                (eid_u, ur) for eid_u, ur in uarts
+                if (not bound_sha or (store.items.get(eid_u) or {}).get("sha256") == bound_sha)
+                and (retest_inst is None
+                     or _infer_waveform_uart_inst(eid_u, ur) in (None, retest_inst))
+            ]
+            matched_uarts = [
+                eid_u for eid_u, ur in candidate_uarts
+                if has_rx_baud and abs(ur["baud"] / rx_baud - 1.0) <= BAUD_TOLERANCE
+            ]
+            if (d.get("only_receiver_changed") is True
+                    and has_rx_baud
+                    and matched_uarts
+                    and len(tokens) >= 3 and all(t == "55" for t in tokens)):
+                ev_list = [eid, matched_uarts[0]]
                 add_hyp(1, {
                     "category": "引脚配置", "status": "confirmed", "confidence": "high",
                     "location": {"label": f"{point} · 串口复测验收通过"},
                     "observation": (f"受控复测 {eid} 在仅调整接收端配置"
-                                    f"（{d.get('receiver_baud') or '匹配速率'} baud）后连续收到 "
-                                    f"{d['rx_hex']}，证实此前乱码由收发速率失配引起且已恢复。"),
+                                    f"（{rx_baud} baud）后连续收到 "
+                                    f"{d['rx_hex']}，并与发送波形 {matched_uarts[0]} 匹配，证实此前乱码由收发速率失配引起且已恢复。"),
                     "evidence": ev_list,
                     "counter_evidence": "若后续更换线缆或长帧通信仍有误码，需另测晶振误差与共地噪声。",
                     "repair": "本板已按匹配波特率验证通过，无需改动硬件。",
@@ -742,15 +894,27 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                     "verify": "长时间连续收发混合测试帧，误码率为 0 即闭环归档。",
                 })
             else:
+                missing_parts = []
+                if not uarts:
+                    missing_parts.append("缺少对应的 TX 波形捕获")
+                elif bound_sha and not candidate_uarts:
+                    missing_parts.append("绑定的原始 TX 波形未解析出有效波特率")
+                if not has_rx_baud:
+                    missing_parts.append("缺少接收端波特率设置")
+                if d.get("only_receiver_changed") is not True:
+                    missing_parts.append("未确认仅修改接收端单一变量")
+                if uarts and has_rx_baud and not matched_uarts:
+                    missing_parts.append("接收端波特率与实测 TX 波形偏差超过 5%")
+                reason_txt = "（" + "；".join(missing_parts) + "）" if missing_parts else ""
                 add_hyp(4, {
                     "category": "引脚配置", "status": "hypothesis", "confidence": "medium",
                     "location": {"label": f"{point} · 复测尚未完全恢复"},
-                    "observation": f"复测 {eid} 记录接收字节为 {d.get('rx_hex')}（工况：{cond}），尚未满足受控复测验收条件。",
+                    "observation": f"复测 {eid} 记录接收字节为 {d.get('rx_hex')}（工况：{cond}），尚未满足受控复测确认条件{reason_txt}。",
                     "evidence": [eid],
-                    "counter_evidence": "可能仍存在帧格式（校验/停止位）、波特率偏差或未仅改单一变量。",
-                    "repair": "核对接收端波特率、8N1 帧格式与共地连接，确保仅改单一变量后重测。",
+                    "counter_evidence": "可能仍缺少绑定的 TX 波形、接收波特率、帧格式（校验/停止位）核对或未仅改单一变量。",
+                    "repair": "补齐对应的 TX 波形捕获与接收端波特率记录，核对 8N1 帧格式与共地连接，确保仅改单一变量后重测。",
                     "revision": "统一收发端串口初始化参数。",
-                    "verify": "固定发送 0x55，仅调整接收端后连续收到至少 3 字节 55。",
+                    "verify": "固定发送 0x55，保留绑定 TX 波形并填写接收波特率，仅调整接收端后连续收到至少 3 字节 55。",
                 })
         elif metric == "voltage" and d.get("value_V") is not None:
             v_val = d["value_V"]
@@ -909,7 +1073,8 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     from .report import validate
     kinds = {item["id"]: item.get("kind", "text") for item in store.items.values()}
     cleaned, extra = validate(report, store.ids(), ir, kinds,
-                              verified_evidence_ids=toolbox.verified_evidence)
+                              verified_evidence_ids=toolbox.verified_evidence,
+                              evidence_context=toolbox.evidence_context())
     warnings.extend(extra)
     return {"report": cleaned, "trace": trace, "warnings": warnings}
 

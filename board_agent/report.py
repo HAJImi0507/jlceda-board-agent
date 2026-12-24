@@ -6,7 +6,12 @@ and then falls back to the deterministic evidence it already extracted.
 """
 from __future__ import annotations
 
-CATEGORIES = ("漏件", "虚焊", "设计缺陷", "引脚配置", "其他")
+import re
+
+CATEGORIES = (
+    "漏件", "虚焊", "设计缺陷", "引脚配置",
+    "固件配置", "驱动与协议", "运行逻辑", "其他",
+)
 STATUSES = ("confirmed", "hypothesis", "ruled_out")
 CONFIDENCES = ("high", "medium", "low")
 CONCLUSIONS = ("confirmed", "hypothesis", "out_of_scope")
@@ -14,8 +19,183 @@ MAX_HYPOTHESES = 4
 MAX_CHECKS = 4
 # Evidence that can support a confirmed conclusion: only electrical
 # measurements, controlled comparisons or retest captures — never E0, static
-# design files, PDFs, firmware text, or photos alone.
+# design files, PDFs, firmware text, runtime logs, or photos alone.
 MEASURED_KINDS = ("csv", "measured", "retest")
+
+_DOMAIN_PATTERNS = {
+    "uart": re.compile(
+        r"(?:uart|usart|lpuart|串口|波特率|baud|位宽|8n1|rx_hex|收发速率|\btx\b|\brx\b|_tx\b|_rx\b)",
+        re.I,
+    ),
+    "i2c": re.compile(
+        r"(?:i2c|i²c|iic|scl|sda|nack|ack|上拉|上升时间|死锁|时钟延展|地址左移|地址移位)",
+        re.I,
+    ),
+    "clock_tree": re.compile(
+        r"(?:时钟树|sysclk|hse_value|hse|hsi|pll|分频|倍频|\brcc\b|晶振频率)",
+        re.I,
+    ),
+    "spi": re.compile(
+        r"(?:\bspi\d*\b|mosi|miso|sclk|cpol|cpha|片选|\bcs\d*\b)",
+        re.I,
+    ),
+    "dma": re.compile(
+        r"(?:\bdma\d*\b|直接内存|传输计数|ccmram|d-?cache)",
+        re.I,
+    ),
+    "software_runtime": re.compile(
+        r"(?:hardfault|memmanage|busfault|usagefault|看门狗|iwdg|wwdg|watchdog|nvic|中断|rtos|栈溢出|状态机|panic|backtrace)",
+        re.I,
+    ),
+    "power_elec": re.compile(
+        r"(?:短路|低阻|阻值|开路|通断|虚焊|连锡|纹波|峰峰值|vpp|电压|电流|供电|电源|使能|\ben\b|vin|vout|vcc|vdd|3v3|5v|电平|跌落|压降|去耦|过流|限流|电阻|电容|漏件)",
+        re.I,
+    ),
+}
+_GENERIC_TARGET_TOKENS = {"ch1", "ch2", "ch3", "ch4", "x", "y", "data", "value", "out", "in", "signal"}
+
+
+def _hypothesis_domains(location: dict, observation: str) -> set[str]:
+    text = " ".join(str(x) for x in (
+        location.get("label", ""), location.get("net", ""),
+        location.get("ref", ""), observation or "",
+    ) if x)
+    return {dom for dom, pat in _DOMAIN_PATTERNS.items() if pat.search(text)}
+
+
+_SOFTWARE_ROOT_CAUSE_CATEGORIES = ("固件配置", "驱动与协议", "运行逻辑")
+_LOCATABLE_SOFTWARE_KINDS = ("firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot")
+
+
+def _evidence_domains(meta: dict) -> set[str]:
+    domains: set[str] = set()
+    kind = meta.get("kind")
+    if kind == "csv":
+        for task in meta.get("tasks") or ():
+            if task == "uart":
+                domains.add("uart")
+            elif task == "i2c":
+                domains.add("i2c")
+            elif task == "spi":
+                domains.add("spi")
+            elif task == "pwm":
+                domains.add("clock_tree")
+            elif task == "reset":
+                # Reset/rail waveform directly measures physical power/reset behavior, never arbitrary software crashes
+                domains.add("power_elec")
+            elif task in ("dc", "ripple"):
+                domains.add("power_elec")
+    elif kind in ("measured", "retest"):
+        metric = meta.get("metric")
+        if metric == "uart_rx":
+            domains.add("uart")
+        elif metric in ("resistance", "continuity", "voltage", "current"):
+            domains.add("power_elec")
+        # Note: sw_retest alone never unlocks domain-level confirmation without backend eligible_confirmations!
+    return domains
+
+
+def _evidence_targets(meta: dict) -> list[str]:
+    raw_items = [meta.get("point")] + list(meta.get("channels") or ())
+    out = []
+    for item in raw_items:
+        tok = str(item or "").strip()
+        if len(tok) >= 2 and tok.lower() not in _GENERIC_TARGET_TOKENS:
+            out.append(tok)
+    return out
+
+
+def _evidence_supports_hypothesis(location: dict, observation: str,
+                                  measured_ids: list[str],
+                                  evidence_context: dict | None,
+                                  *, category: str = "",
+                                  rule_id: str | None = None,
+                                  fact_ids: list[str] | None = None,
+                                  all_evidence: list[str] | None = None) -> tuple[bool, str | None]:
+    if evidence_context is None:
+        return True, None
+    hyp_text = " ".join(str(x) for x in (
+        location.get("label", ""), location.get("net", ""),
+        location.get("ref", ""), observation or "",
+    ) if x)
+    sw_locs = location.get("software") or []
+    is_software_root_cause = (
+        category in _SOFTWARE_ROOT_CAUSE_CATEGORIES
+        or bool(sw_locs)
+        or (bool(rule_id) and str(rule_id).startswith("FW_"))
+    )
+
+    # Backend-verified cross-check confirmation eligibility requires strict match on:
+    # rule_id, category, evidence subset, target relevance, and fact_ids subset.
+    meta_block = evidence_context.get("__meta__") if isinstance(evidence_context, dict) else None
+    if isinstance(meta_block, dict) and rule_id:
+        cited = set(all_evidence or measured_ids)
+        for elig in meta_block.get("eligible_confirmations") or ():
+            if elig.get("rule_id") != rule_id:
+                continue
+            if elig.get("category") and category and elig["category"] != category:
+                continue
+            elig_ev = set(elig.get("evidence_ids") or ())
+            if not (elig_ev and elig_ev.issubset(cited)):
+                continue
+            elig_target = str(elig.get("target") or "").strip()
+            if elig_target:
+                target_ok = (
+                    bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(elig_target) + r"(?![A-Za-z0-9_])", hyp_text, re.I))
+                    or any(str(s.get("peripheral") or "").upper() == elig_target.upper() for s in sw_locs)
+                )
+                if not target_ok:
+                    continue
+            elig_facts = set(elig.get("fact_ids") or ())
+            if fact_ids and elig_facts and not (set(fact_ids) & elig_facts):
+                continue
+            return True, None
+
+    # Software root-cause claims (固件配置/驱动与协议/运行逻辑 or software-located claims) MUST
+    # pass a backend-verified controlled retest rule; single waveforms or unbound sw_retest never suffice.
+    if is_software_root_cause:
+        return False, "软件根因确认必须匹配后端已验证的受控单变量复测闭环规则（含有效 rule_id、目标与绑定波形哈希）"
+
+    hyp_domains = _hypothesis_domains(location, observation)
+    active_uart_csvs = {
+        eid: meta for eid, meta in evidence_context.items()
+        if isinstance(meta, dict) and meta.get("kind") == "csv" and "uart" in (meta.get("tasks") or ())
+    }
+    saw_known_context = False
+    for eid in measured_ids:
+        meta = evidence_context.get(eid)
+        if not isinstance(meta, dict):
+            continue
+        saw_known_context = True
+        if meta.get("kind") == "retest" and meta.get("metric") == "uart_rx":
+            if not (meta.get("has_receiver_baud") and meta.get("only_receiver_changed")):
+                continue
+            if not active_uart_csvs:
+                continue
+            bound_sha = meta.get("capture_sha256")
+            if bound_sha and not any(m.get("sha256") == bound_sha for m in active_uart_csvs.values()):
+                continue
+        if meta.get("kind") == "retest" and meta.get("metric") == "sw_retest":
+            # sw_retest alone without matching a backend eligible_confirmation cannot bypass confirmation gates.
+            continue
+        ev_domains = _evidence_domains(meta)
+        ev_targets = _evidence_targets(meta)
+        target_hit = any(
+            re.search(r"(?<![A-Za-z0-9_])" + re.escape(tok) + r"(?![A-Za-z0-9_])", hyp_text, re.I)
+            for tok in ev_targets
+        )
+        if hyp_domains:
+            if hyp_domains & ev_domains:
+                return True, None
+            continue
+        if target_hit:
+            return True, None
+    if not saw_known_context:
+        return True, None
+    if hyp_domains:
+        dom_str = "、".join(sorted(hyp_domains))
+        return False, f"所引用的已校验实测证据与该假设声称的故障域（{dom_str}）不匹配或缺少必要绑定条件"
+    return False, "所引用的已校验实测证据未与该假设的测点或故障域建立明确对应关系"
 
 
 class ReportError(ValueError):
@@ -41,7 +221,61 @@ def _evidence_list(value, field, ids):
     return out
 
 
-def _location(value, field, ir):
+def _software_locations(value, field, evidence_ids, evidence_context):
+    if not isinstance(value, list) or len(value) > 8:
+        raise ReportError(f"{field}.software 必须是最多 8 项的数组")
+    cleaned = []
+    for idx, entry in enumerate(value):
+        sub = f"{field}.software[{idx}]"
+        if not isinstance(entry, dict):
+            raise ReportError(f"{sub} 必须是对象")
+        eid = _text(entry.get("evidence_id"), f"{sub}.evidence_id")
+        if evidence_ids is not None and eid not in evidence_ids:
+            raise ReportError(f"{sub}.evidence_id 引用了本轮不存在的证据 {eid}")
+        line_start = entry.get("line_start")
+        if isinstance(line_start, bool) or not isinstance(line_start, int) or line_start < 1:
+            raise ReportError(f"{sub}.line_start 必须是正整数")
+        line_end = entry.get("line_end", line_start)
+        if isinstance(line_end, bool) or not isinstance(line_end, int) or line_end < line_start:
+            raise ReportError(f"{sub}.line_end 必须是大于等于 line_start 的整数")
+        ctx_meta = (evidence_context or {}).get(eid) if isinstance(evidence_context, dict) else None
+        if isinstance(ctx_meta, dict):
+            ev_kind = ctx_meta.get("kind")
+            if ev_kind not in _LOCATABLE_SOFTWARE_KINDS:
+                raise ReportError(
+                    f"{sub}.evidence_id {eid}（类型 {ev_kind}）不支持源码/日志行号定位"
+                )
+            if not ctx_meta.get("line_count"):
+                raise ReportError(f"{sub} 无法核验证据 {eid} 的真实行数")
+            max_ln = int(ctx_meta["line_count"])
+            if line_start > max_ln or line_end > max_ln:
+                raise ReportError(
+                    f"{sub} 行号 {line_start}–{line_end} 超出证据 {eid} 实际行数（{max_ln}）"
+                )
+            if entry.get("file") not in (None, "") and ctx_meta.get("name"):
+                declared_f = str(entry["file"]).strip().replace("\\", "/")
+                actual_f = str(ctx_meta["name"]).strip().replace("\\", "/")
+                if declared_f != actual_f and declared_f != actual_f.rsplit("/", 1)[-1]:
+                    raise ReportError(
+                        f"{sub}.file {declared_f} 与证据 {eid} 真实文件名 {actual_f} 不符"
+                    )
+            if entry.get("function") not in (None, "") and ctx_meta.get("functions") is not None:
+                decl_fn = str(entry["function"]).strip()
+                if decl_fn not in ctx_meta["functions"]:
+                    raise ReportError(
+                        f"{sub}.function {decl_fn} 未在证据 {eid} 解析出的函数列表中找到"
+                    )
+        out_entry = {"evidence_id": eid, "line_start": line_start, "line_end": line_end}
+        for key in ("file", "function", "peripheral", "field"):
+            if entry.get(key) not in (None, ""):
+                out_entry[key] = str(entry[key]).strip()[:120]
+        if "file" not in out_entry and isinstance(ctx_meta, dict) and ctx_meta.get("name"):
+            out_entry["file"] = ctx_meta["name"]
+        cleaned.append(out_entry)
+    return cleaned
+
+
+def _location(value, field, ir, evidence_ids=None, evidence_context=None):
     if isinstance(value, str):
         raise ReportError(f"{field} 必须是对象，包含 label/ref/pin/net")
     if not isinstance(value, dict):
@@ -56,6 +290,10 @@ def _location(value, field, ir):
                 not all(isinstance(o, str) for o in value["object_ids"]):
             raise ReportError(f"{field}.object_ids 必须是字符串数组")
         out["object_ids"] = list(value["object_ids"])
+    if value.get("software") is not None:
+        out["software"] = _software_locations(
+            value["software"], field, evidence_ids, evidence_context
+        )
     if ir is not None:
         _check_location_consistency(out, field, ir)
     return out
@@ -170,7 +408,8 @@ def _check_location_consistency(location, field, ir):
             "禁止跨板定位；请补充 document_uuid 或 object_ids 以消除歧义。")
 
 
-def validate(report, evidence_ids, ir=None, evidence_kinds=None, verified_evidence_ids=None):
+def validate(report, evidence_ids, ir=None, evidence_kinds=None,
+             verified_evidence_ids=None, evidence_context=None):
     """Return ``(cleaned, warnings)`` or raise :class:`ReportError`."""
     if not isinstance(report, dict):
         raise ReportError("报告必须是 JSON 对象")
@@ -201,6 +440,20 @@ def validate(report, evidence_ids, ir=None, evidence_kinds=None, verified_eviden
         if confidence not in CONFIDENCES:
             raise ReportError(f"{field}.confidence 必须属于 {CONFIDENCES}")
         evidence = _evidence_list(item.get("evidence"), f"{field}.evidence", evidence_ids)
+        location = _location(item.get("location"), f"{field}.location", ir,
+                             evidence_ids=evidence_ids, evidence_context=evidence_context)
+        observation = _text(item.get("observation"), f"{field}.observation")
+        rule_id = str(item.get("rule_id") or "").strip()[:80] or None
+        fact_ids = None
+        if item.get("fact_ids") is not None:
+            if not isinstance(item["fact_ids"], list) or not all(isinstance(f, str) for f in item["fact_ids"]):
+                raise ReportError(f"{field}.fact_ids 必须是字符串数组")
+            fact_ids = [f.strip() for f in item["fact_ids"] if f.strip()][:16]
+            if isinstance(evidence_context, dict):
+                known_facts = set((evidence_context.get("__meta__") or {}).get("verified_fact_ids") or ())
+                unknown_facts = [fid for fid in fact_ids if fid not in known_facts]
+                if unknown_facts:
+                    raise ReportError(f"{field}.fact_ids 包含未经后端工具产出的事实编号：{unknown_facts}")
         if status == "confirmed":
             measured = []
             for e in evidence:
@@ -215,17 +468,32 @@ def validate(report, evidence_ids, ir=None, evidence_kinds=None, verified_eviden
                 warnings.append(
                     f"{field} 标为 confirmed 但没有引用任何已完成校验的实测/对照/复测证据"
                     "（只引用了描述、静态设计文件、未校验备注或未计算/缺单位的波形），已自动降级为 hypothesis。")
-        cleaned_h.append({
+            else:
+                supported, reason = _evidence_supports_hypothesis(
+                    location, observation, measured, evidence_context,
+                    category=category, rule_id=rule_id, fact_ids=fact_ids, all_evidence=evidence,
+                )
+                if not supported:
+                    status = "hypothesis"
+                    warnings.append(
+                        f"{field} 标为 confirmed 但{reason}，已自动降级为 hypothesis。"
+                    )
+        cleaned_item = {
             "category": category, "status": status, "confidence": confidence,
-            "location": _location(item.get("location"), f"{field}.location", ir),
-            "observation": _text(item.get("observation"), f"{field}.observation"),
+            "location": location,
+            "observation": observation,
             "evidence": evidence,
             "counter_evidence": _text(item.get("counter_evidence") or "无",
                                        f"{field}.counter_evidence"),
             "repair": _text(item.get("repair"), f"{field}.repair"),
             "revision": _text(item.get("revision"), f"{field}.revision"),
             "verify": _text(item.get("verify"), f"{field}.verify"),
-        })
+        }
+        if rule_id:
+            cleaned_item["rule_id"] = rule_id
+        if fact_ids:
+            cleaned_item["fact_ids"] = fact_ids
+        cleaned_h.append(cleaned_item)
 
     checks = report.get("checks")
     if not isinstance(checks, list) or not checks:
@@ -300,12 +568,29 @@ def markdown(report, evidence_cards=None, warnings=None):
             lines.append(f"### {item['category']} · {location['label']} "
                          f"（{STATUS_LABELS.get(item['status'], item['status'])}，"
                          f"置信度 {item['confidence']}）")
-            lines += ["", f"- 观察：{item['observation']}",
-                      f"- 证据：{'、'.join(item['evidence'])}",
-                      f"- 反证：{item['counter_evidence']}",
-                      f"- 本板处理：{item['repair']}",
-                      f"- 下版对策：{item['revision']}",
-                      f"- 复测验收：{item['verify']}", ""]
+            sw_locs = location.get("software") or []
+            if sw_locs:
+                sw_parts = []
+                for s in sw_locs:
+                    ln = (f"L{s['line_start']}" if s.get("line_end", s["line_start"]) == s["line_start"]
+                          else f"L{s['line_start']}–L{s['line_end']}")
+                    extra = " · ".join(str(s[k]) for k in ("function", "peripheral", "field") if s.get(k))
+                    fname = s.get("file") or s["evidence_id"]
+                    sw_parts.append(f"{fname}:{ln}" + (f"（{extra}）" if extra else ""))
+                lines += ["", f"- 软件定位：{'；'.join(sw_parts)}"]
+                lines += [f"- 观察：{item['observation']}",
+                          f"- 证据：{'、'.join(item['evidence'])}",
+                          f"- 反证：{item['counter_evidence']}",
+                          f"- 本板处理：{item['repair']}",
+                          f"- 下版对策：{item['revision']}",
+                          f"- 复测验收：{item['verify']}", ""]
+            else:
+                lines += ["", f"- 观察：{item['observation']}",
+                          f"- 证据：{'、'.join(item['evidence'])}",
+                          f"- 反证：{item['counter_evidence']}",
+                          f"- 本板处理：{item['repair']}",
+                          f"- 下版对策：{item['revision']}",
+                          f"- 复测验收：{item['verify']}", ""]
     lines += ["## 下一步检查", ""]
     for check in report["checks"]:
         lines += [f"### {check['id']}", "", f"- 操作：{check['instruction']}",

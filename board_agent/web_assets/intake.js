@@ -77,13 +77,33 @@ document.addEventListener("keydown", e => {
 /* A check belongs to its original round, even after a newer report arrives. */
 const units = {voltage: ["V", "mV"], resistance: ["Ω", "kΩ", "MΩ"], current: ["mA", "A"]};
 const metric = el("measurementMetric"), readingKind = el("measurementKind");
+function syncSwRetestCaptures() {
+  const sel = el("swRetestCapture");
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = [node("option", "不绑定（仅作待验证记录）")];
+  opts[0].value = "";
+  for (const [name, entry] of files) {
+    if (!/\.csv$/i.test(name) || !entry.sha) continue;
+    const o = node("option", name + " (" + entry.sha.slice(0, 8) + ")");
+    o.value = entry.sha;
+    opts.push(o);
+  }
+  sel.replaceChildren(...opts);
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+}
 function syncReadingFields() {
   const choices = units[metric.value] || [];
   el("valueField").hidden = el("unitField").hidden = !choices.length;
   el("measurementUnit").replaceChildren(...choices.map(u => node("option", u)));
   el("continuityField").hidden = metric.value !== "continuity";
   el("uartFields").hidden = metric.value !== "uart_rx";
+  el("swRetestFields").hidden = metric.value !== "sw_retest";
   el("noteField").hidden = metric.value !== "other";
+  if (metric.value === "sw_retest") {
+    readingKind.value = "retest";
+    syncSwRetestCaptures();
+  }
   el("measurementError").textContent = "";
 }
 function syncReadingKind() {
@@ -111,7 +131,12 @@ function resetReading() {
   syncReadingKind();
 }
 function readingInput() {
-  return el(({continuity: "continuityValue", uart_rx: "rxHex", other: "measurementNote"})[metric.value] || "measurementValue");
+  return el(({
+    continuity: "continuityValue",
+    uart_rx: "rxHex",
+    sw_retest: "swChangeSummary",
+    other: "measurementNote"
+  })[metric.value] || "measurementValue");
 }
 function checkPoint(check) {
   if (check.point) return check.point;
@@ -140,9 +165,12 @@ function renderMeasurements() {
   el("measurementCount").textContent = measurements.length;
   for (const [index, m] of measurements.entries()) {
     const item = node("li", undefined, "row");
-    const value = m.metric === "other" ? m.value || m.note : m.metric === "uart_rx"
-      ? [m.rx_hex, m.receiver_baud && m.receiver_baud + " baud", m.only_receiver_changed && "仅改接收端"].filter(Boolean).join(" · ")
-      : [m.value, m.unit].join(" ").trim();
+    const value = m.metric === "other" ? m.value || m.note
+      : m.metric === "uart_rx"
+        ? [m.rx_hex, m.receiver_baud && m.receiver_baud + " baud", m.only_receiver_changed && "仅改接收端"].filter(Boolean).join(" · ")
+        : m.metric === "sw_retest"
+          ? [m.change_summary || m.value, m.passed ? "复测通过" : "未通过", m.only_target_changed && "单变量"].filter(Boolean).join(" · ")
+          : [m.value, m.unit].join(" ").trim();
     const label = node("div");
     label.append(node("strong", [m.point, value].filter(Boolean).join(" · ")),
       node("small", [m.id, m.kind === "retest" ? "返修后复测" : "实测读数", m.condition,
@@ -185,6 +213,14 @@ el("addMeasurement").onclick = () => {
     }
     if (baud.value) m.receiver_baud = baud.valueAsNumber;
     m.only_receiver_changed = m.kind === "retest" && el("onlyReceiverChanged").checked;
+  } else if (m.metric === "sw_retest") {
+    m.kind = "retest";
+    m.change_summary = value;
+    m.observed_result = el("swObservedResult").value.trim();
+    m.only_target_changed = el("swOnlyTargetChanged").checked;
+    m.passed = el("swRetestPassed").checked;
+    const capSha = el("swRetestCapture")?.value || "";
+    if (capSha) m.capture_sha256 = capSha;
   } else {
     m.value = m.note = value;
     m.unit = "";
@@ -433,7 +469,7 @@ function csvSettings(li, name, entry) {
     input.id = "csv-" + key + "-" + prop;
     input.dataset.spec = prop;
     if (choices) {
-      const labels = prop === "task" ? {dc: "直流", ripple: "纹波", uart: "UART", i2c: "I²C"}
+      const labels = prop === "task" ? {dc: "直流", ripple: "纹波", uart: "UART", i2c: "I²C", spi: "SPI", pwm: "PWM", reset: "复位/电源"}
         : (prop === "unit" || prop === "secondary_unit") ? {logic: "逻辑 0-1"} : {};
       for (const value of ["", ...choices]) {
         const option = node("option", Object.hasOwn(labels, value) ? labels[value] : value || "自动");
@@ -481,7 +517,7 @@ function csvSettings(li, name, entry) {
     if (channels.length > 1 || spec.secondary_channel || spec.secondary_unit) {
       field("第二通道单位", "secondary_unit", ["V", "mV", "logic"]);
     }
-    field("分析模式", "task", ["dc", "ripple", "uart", "i2c"]);
+    field("分析模式", "task", ["dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"]);
     field("测点名", "point");
     if (entry.settingsOpen === undefined && (info?.missing || channels.length > 1)) details.open = true;
   }
@@ -553,6 +589,7 @@ function showIdentity(boards = []) {
 
 function renderFiles() {
   syncOfflineWarning();
+  syncSwRetestCaptures();
   const list = el("filesList");
   list.replaceChildren();
   el("fileCount").textContent = files.size;
@@ -984,7 +1021,7 @@ function checklist(items, references, round) {
   return section;
 }
 
-function candidate(h, references, images) {
+function candidate(h, references, images, snippets) {
   const card = node("section", undefined, "card card--" + (h.status || "hypothesis"));
   const loc = h.location || {};
   const tags = node("div", undefined, "actions");
@@ -997,6 +1034,29 @@ function candidate(h, references, images) {
       ["改版对策", h.revision, "revision"],
       ["复测验收", h.verify, "verify"]
     ]));
+  if (Array.isArray(loc.software) && loc.software.length) {
+    const swWrap = node("details", undefined, "record");
+    const summaryParts = loc.software.map(s => {
+      const ln = s.line_end && s.line_end !== s.line_start ? "L" + s.line_start + "-" + s.line_end : "L" + s.line_start;
+      return (s.file || s.evidence_id) + ":" + ln + (s.function ? " (" + s.function + ")" : "");
+    });
+    swWrap.append(node("summary", "查看源码/日志定位 · " + summaryParts.join("；")));
+    for (const s of loc.software) {
+      const key = s.evidence_id + ":" + s.line_start + "-" + (s.line_end || s.line_start);
+      const snip = snippets && snippets[key];
+      if (snip && Array.isArray(snip.lines) && snip.lines.length) {
+        const pre = node("pre");
+        pre.textContent = snip.lines.map(item => {
+          const mark = item.line >= s.line_start && item.line <= (s.line_end || s.line_start) ? ">" : " ";
+          return mark + " " + String(item.line).padStart(4, " ") + " | " + item.text;
+        }).join("\n");
+        swWrap.append(pre);
+      } else {
+        swWrap.append(node("small", (s.file || s.evidence_id) + " 第 " + s.line_start + " 行" + (s.peripheral ? " · " + s.peripheral : "")));
+      }
+    }
+    card.append(swWrap);
+  }
   for (const image of images) {
     if (!h.evidence.includes(image.id)) continue;
     const img = node("img", undefined, "roi");
@@ -1053,7 +1113,7 @@ function show(result, descriptionText) {
   for (const message of warnings) article.append(node("p", message, "warningBanner"));
   if (result.consistency) article.append(consistencyPanel(result.consistency));
   article.append(checklist(r.checks, references, rounds), node("h3", "候选原因 · " + r.hypotheses.length));
-  for (const h of r.hypotheses) article.append(candidate(h, references, result.roi_images || []));
+  for (const h of r.hypotheses) article.append(candidate(h, references, result.roi_images || [], result.software_snippets || {}));
   if (!r.hypotheses.length) article.append(node("small", "现有证据不足以列出候选原因，请按检查清单补测。"));
   if (r.out_of_scope_notes?.length) {
     const lab = node("section", undefined, "labCard");
@@ -1169,8 +1229,11 @@ function dataOf(file, signal) {
     reader.readAsDataURL(file);
   });
 }
-function rememberUploads(pending, cards) {
+function rememberUploads(pending, cards, memoryOnlyShas = []) {
+  const memSet = new Set(memoryOnlyShas || []);
   for (const [name, entry] of pending) {
+    // Keep memory-only software attachments unsent so subsequent rounds in this tab resend them.
+    if (memSet.has(entry.sha)) continue;
     // ZIP and some .eprj3 uploads are stored as individual members.
     const members = cards.filter(card => card.sha256 && card.name.startsWith(name + "/"));
     const hashes = [entry.sha, ...members.map(card => card.sha256)];
@@ -1224,6 +1287,7 @@ el("form").onsubmit = async e => {
     measurements: measurements.filter(m => !m.id), excluded_measurement_ids: [...excludedMeasurementIds],
     files: [], excluded_shas: [...excluded], regions, pdf_pages: pdfPages,
     eda_meta: Object.fromEntries(edaMeta), session_id: sessionId,
+    memory_only_software: Boolean(el("memoryOnlySoftware")?.checked),
     mode: el("mode").value, provider_config: providerConfig()
   };
   setBusy(true);
@@ -1235,7 +1299,7 @@ el("form").onsubmit = async e => {
     }
     const result = await streamReview(payload, controller.signal);
     controller.signal.throwIfAborted();
-    rememberUploads(pending, result.evidence || []);
+    rememberUploads(pending, result.evidence || [], result.memory_only_shas || []);
     rememberSession(result.session_id || sessionId);
     applyState(result);
     renderFiles();

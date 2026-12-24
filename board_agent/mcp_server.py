@@ -51,8 +51,11 @@ MAX_HEADER_COUNT = 32
 DESIGN_EXTS = {".epro", ".epro2", ".eprj3", ".esch", ".esch2", ".epcb", ".epcb2", ".esym", ".efoo", ".zip"}
 ARCHIVE_EXTS = {".epro", ".epro2", ".zip"}
 FIRMWARE_EXTS = {".ioc", ".c", ".h", ".cpp", ".hpp", ".txt", ".dts", ".dtsi", ".conf", ".ini"}
+RUNTIME_LOG_EXTS = {".log", ".jsonl"}
+CRASH_DUMP_EXTS = {".crash", ".dump"}
+SYMBOL_MAP_EXTS = {".map"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
-FILE_BACKED_TOOLS = {"analyze_waveform", "parse_firmware_config", "inspect_image_roi"}
+FILE_BACKED_TOOLS = {"analyze_waveform", "parse_firmware_config", "inspect_image_roi", "analyze_runtime"}
 
 READ_ONLY_ANNOTATIONS = {
     "readOnlyHint": True,
@@ -75,15 +78,51 @@ def _require_str(value, field: str, allow_empty: bool = False) -> str:
 
 def _detect_evidence_kind(path: Path) -> str:
     ext = path.suffix.lower()
+    if path.name.lower().endswith(".snapshot.json"):
+        return "register_snapshot"
     if ext == ".csv":
         return "csv"
+    if ext == ".jsonl":
+        return "runtime_trace"
+    if ext == ".log":
+        return "runtime_log"
+    if ext in CRASH_DUMP_EXTS:
+        return "crash_dump"
+    if ext in SYMBOL_MAP_EXTS:
+        return "symbol_map"
     if ext in FIRMWARE_EXTS:
         return "firmware"
     if ext in IMAGE_EXTS:
         return "image"
     raise ValueError(
-        f"不支持的证据文件类型 {ext or '(无扩展名)'}；支持波形 .csv、固件 .ioc/.c/.h/.txt 或板照 .png/.jpg/.webp。"
+        f"不支持的证据文件类型 {ext or '(无扩展名)'}；支持波形 .csv、固件 .ioc/.c/.h/.cpp/.hpp/.txt、"
+        "运行日志/崩溃 .log/.jsonl/.crash/.dump/.snapshot.json、符号表 .map 或板照 .png/.jpg/.webp。"
     )
+
+
+def _assert_kind_extension_compatible(path: Path, resolved_kind: str) -> None:
+    """Prevent explicit kind overrides from reading arbitrary disallowed file types."""
+    ext = path.suffix.lower()
+    name_low = path.name.lower()
+    allowed_by_kind = {
+        "csv": {".csv"},
+        "firmware": FIRMWARE_EXTS,
+        "runtime_log": RUNTIME_LOG_EXTS | CRASH_DUMP_EXTS | {".txt"},
+        "runtime_trace": {".jsonl", ".log", ".txt"},
+        "crash_dump": CRASH_DUMP_EXTS | {".log", ".txt"},
+        "register_snapshot": {".json"},
+        "symbol_map": SYMBOL_MAP_EXTS,
+        "image": IMAGE_EXTS,
+    }
+    allowed = allowed_by_kind.get(resolved_kind)
+    if allowed is None:
+        raise ValueError(f"不支持的证据类型：{resolved_kind}")
+    if resolved_kind == "register_snapshot" and not (name_low.endswith(".snapshot.json") or ext == ".json"):
+        raise ValueError(f"文件 {path.name} 扩展名与 register_snapshot 不兼容。")
+    if ext not in allowed:
+        raise ValueError(
+            f"文件 {path.name}（扩展名 {ext or '无'}）与显式声明类型 {resolved_kind} 不兼容，已拒绝读取。"
+        )
 
 
 def _check_zip_budget(raw: bytes, label: str) -> None:
@@ -170,7 +209,7 @@ def _mcp_tool_definitions() -> list[dict]:
                     "path": {"type": "string", "description": "证据文件路径"},
                     "kind": {
                         "type": "string",
-                        "enum": ["auto", "csv", "firmware", "image"],
+                        "enum": ["auto", "csv", "firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "symbol_map", "image"],
                         "description": "证据类型，默认按扩展名自动判断",
                     },
                     "channel": {"type": "string", "description": "可选（CSV）：主通道列名"},
@@ -195,7 +234,7 @@ def _mcp_tool_definitions() -> list[dict]:
                     },
                     "task": {
                         "type": "string",
-                        "enum": ["auto", "dc", "ripple", "uart", "i2c"],
+                        "enum": ["auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"],
                         "description": "可选（CSV）：波形分析模式",
                     },
                     "point": {"type": "string", "description": "可选（CSV）：物理测点标签，如 R7-1 / SCL"},
@@ -423,7 +462,7 @@ class BoardAgentMcpServer:
             spec["secondary_unit"] = VALUE_ALIASES[str(nsu).lower()]
         if task is not None:
             tk = _require_str(task, "task")
-            if tk not in ("auto", "dc", "ripple", "uart", "i2c"):
+            if tk not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
                 raise ValueError(f"不支持的波形分析模式：{task}")
             if tk != "auto":
                 spec["task"] = tk
@@ -447,8 +486,9 @@ class BoardAgentMcpServer:
             raise ValueError("证据文件超过 48 MiB 限制。")
         kind_s = _require_str(kind, "kind")
         resolved_kind = _detect_evidence_kind(resolved) if kind_s == "auto" else kind_s
-        if resolved_kind not in ("csv", "firmware", "image"):
+        if resolved_kind not in ("csv", "firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "symbol_map", "image"):
             raise ValueError(f"不支持的证据类型：{resolved_kind}")
+        _assert_kind_extension_compatible(resolved, resolved_kind)
 
         spec = (
             self._validate_csv_spec_args(
@@ -471,6 +511,10 @@ class BoardAgentMcpServer:
             existing = self.store.get(existing_id)
             if spec:
                 existing["spec"] = {**(existing.get("spec") or {}), **spec}
+                # Invalidate cached waveform analyses when CSV spec overrides change.
+                self.toolbox.waveform_analyses.pop(existing_id, None)
+                self.toolbox.verified_waveform_modes.pop(existing_id, None)
+                self.toolbox.verified_evidence.discard(existing_id)
             out = {
                 "evidence_id": existing_id,
                 "name": existing["name"],
@@ -568,7 +612,7 @@ class BoardAgentMcpServer:
 
         if has_file_path and has_eid:
             raise ValueError("file_path 与 evidence_id 不能同时提供，请二选一。")
-        if not has_file_path and not has_eid:
+        if name != "analyze_runtime" and not has_file_path and not has_eid:
             raise ValueError(f"工具 {name} 必须提供 evidence_id 或 file_path。")
 
         file_path = call_args.pop("file_path", None)
@@ -592,6 +636,7 @@ class BoardAgentMcpServer:
                 "analyze_waveform": "csv",
                 "parse_firmware_config": "firmware",
                 "inspect_image_roi": "image",
+                "analyze_runtime": "auto",
             }[name]
             loaded = self.load_evidence_file(
                 file_path,

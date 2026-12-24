@@ -1,0 +1,14 @@
+{
+  "id": "Case-E-Clock-Tree-UART",
+  "kind": "software_clock_tree_uart",
+  "runner": "intake_upload",
+  "runner_note": "供联合诊断台自由上传、ToolBox/MCP 及回归测试使用，不走旧版 CLI 单槽位 A/B/C 入口。",
+  "source": "synthetic",
+  "symptom": "串口发送端源码与上位机接收端都配置为 115200 8N1，但接收端持续乱码，怀疑串口芯片或晶振损坏。",
+  "project": "../../参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro",
+  "board": "Board1",
+  "points": {
+    "tx": ["H4", "15"],
+    "gnd": ["H4", "2"]
+  }
+}

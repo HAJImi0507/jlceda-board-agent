@@ -1,0 +1,18 @@
+{
+  "id": "Case-D-I2C-Address-Shift",
+  "kind": "software_i2c_address_shift",
+  "runner": "intake_upload",
+  "runner_note": "供联合诊断台自由上传、ToolBox/MCP 及回归测试使用，不走旧版 CLI 单槽位 A/B/C 入口。",
+  "source": "synthetic",
+  "symptom": "STM32F103 最小系统板电源与上拉正常，PB6/PB7 外接 0x50 EEPROM/传感器模块始终返回 NACK，怀疑从机虚焊或损坏。",
+  "project": "../../参考工程/STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro",
+  "board": "Board1",
+  "points": {
+    "scl": ["H4", "7"],
+    "sda": ["H4", "6"],
+    "gnd": ["H4", "2"]
+  },
+  "notes": {
+    "external_device": "模拟外接 7-bit 地址 0x50 器件（含外部 4.7k 上拉至 3V3），原工程仅引出 PB6/PB7 排针。"
+  }
+}

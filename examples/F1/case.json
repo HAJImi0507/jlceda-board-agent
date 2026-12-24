@@ -1,0 +1,9 @@
+{
+  "id": "F1",
+  "runner": "intake_upload",
+  "runner_note": "供联合诊断台自由上传、ToolBox/MCP 及回归测试使用，不走旧版 CLI 单槽位 A/B/C 入口。",
+  "source": "synthetic",
+  "title": "Case F1 · 周期重启对照（Buck 供电带载跌落 / 硬件欠压 BOR）",
+  "description": "首板上电后每 1 秒左右反复重启，串口反复打印 BOOT。已上传串口日志及 3V3+NRST 双通道示波器波形，请判断是软件看门狗超时还是硬件供电带载跌落。",
+  "expected_rule": "HW_BROWNOUT_POWER_DROP"
+}

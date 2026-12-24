@@ -39,6 +39,11 @@ VALUE_ALIASES = {
 }
 SCL_COL_RE = re.compile(r"(?<![a-z0-9])(i2c\d*_)?scl\d*(?![a-z0-9])", re.I)
 SDA_COL_RE = re.compile(r"(?<![a-z0-9])(i2c\d*_)?sda\d*(?![a-z0-9])", re.I)
+SPI_CLK_COL_RE = re.compile(r"(?<![a-z0-9])(spi\d*_)?(?:sclk|sck)\d*(?![a-z0-9])", re.I)
+SPI_DATA_COL_RE = re.compile(r"(?<![a-z0-9])(spi\d*_)?(?:mosi|miso|sdo|sdi)\d*(?![a-z0-9])", re.I)
+SPI_CS_COL_RE = re.compile(r"(?<![a-z0-9])(spi\d*_)?(?:n?cs|n?ss|ssel)\d*(?![a-z0-9])", re.I)
+RESET_COL_RE = re.compile(r"(?<![a-z0-9])(?:n?rst|n?reset|reset_n)\d*(?![a-z0-9])", re.I)
+RAIL_COL_RE = re.compile(r"(?<![a-z0-9])(?:3v3|5v|1v8|vdd|vcc|vout|vin|pwr|rail)\d*(?![a-z0-9])", re.I)
 
 
 def normalize_time_unit(unit):
@@ -1194,16 +1199,407 @@ def _i2c_analysis(times, primary_name, primary_values, primary_unit,
     return out
 
 
+def _binarize_digital(values, unit):
+    """Convert a logic or voltage waveform into 0/1 levels for SPI/PWM/reset analysis."""
+    if unit == "logic":
+        if any(v not in (0, 1) for v in values):
+            raise ValueError("逻辑通道只接受 0 和 1")
+        return [int(v) for v in values], {"unit": "logic", "vmin_V": None, "vmax_V": None}
+    vmin, vmax = min(values), max(values)
+    swing = vmax - vmin
+    if swing < 0.5:
+        mean_v = statistics.fmean(values)
+        lvl = 1 if mean_v >= 0.8 else 0
+        return [lvl] * len(values), {
+            "unit": unit, "vmin_V": round(vmin, 4), "vmax_V": round(vmax, 4),
+            "swing_V": round(swing, 4), "stuck": "high" if lvl == 1 else "low",
+        }
+    vlow = _percentile(values, 0.1)
+    vhigh = _percentile(values, 0.9)
+    if vhigh - vlow < 0.4:
+        vlow, vhigh = vmin, vmax
+    mid = (vlow + vhigh) / 2.0
+    return [1 if v >= mid else 0 for v in values], {
+        "unit": unit, "vmin_V": round(vmin, 4), "vmax_V": round(vmax, 4),
+        "threshold_V": round(mid, 4),
+    }
+
+
+def _pwm_analysis(times, values, unit):
+    """Measure PWM frequency, duty cycle, pulse width, and period jitter."""
+    logic, info = _binarize_digital(values, unit)
+    out = {
+        "signal_info": info,
+        "high_ratio_pct": round(sum(logic) / max(len(logic), 1) * 100.0, 2),
+        "duty_cycle_pct": round(sum(logic) / max(len(logic), 1) * 100.0, 2),
+    }
+    if unit != "logic":
+        out.update(
+            mean_V=round(statistics.fmean(values), 4),
+            min_V=round(min(values), 4),
+            max_V=round(max(values), 4),
+            vpp_mV=round((max(values) - min(values)) * 1000.0, 2),
+        )
+    rising = [times[i] for i in range(1, len(logic)) if logic[i - 1] == 0 and logic[i] == 1]
+    falling = [times[i] for i in range(1, len(logic)) if logic[i - 1] == 1 and logic[i] == 0]
+    out["rising_edges"] = len(rising)
+    out["falling_edges"] = len(falling)
+    if not rising and not falling:
+        out["stuck_state"] = "stuck_high" if logic[0] == 1 else "stuck_low"
+        out["pwm_findings"] = [f"PWM 通道无跳变，呈现 {'常高' if logic[0] == 1 else '常低'}。"]
+        return out
+
+    periods = [b - a for a, b in zip(rising, rising[1:]) if b > a]
+    if periods:
+        med_p = statistics.median(periods)
+        out["period_us"] = round(med_p * 1e6, 3)
+        out["estimated_freq_Hz"] = round(1.0 / med_p, 3) if med_p > 0 else None
+        if len(periods) >= 2 and med_p > 0:
+            jitter = (max(periods) - min(periods)) / med_p * 100.0
+            out["freq_jitter_pct"] = round(jitter, 3)
+
+    # High pulse widths between each rising edge and the next falling edge
+    high_widths = []
+    f_idx = 0
+    for r_t in rising:
+        while f_idx < len(falling) and falling[f_idx] <= r_t:
+            f_idx += 1
+        if f_idx < len(falling):
+            high_widths.append(falling[f_idx] - r_t)
+    if high_widths:
+        med_hi = statistics.median(high_widths)
+        out["high_pulse_us"] = round(med_hi * 1e6, 3)
+        if periods and statistics.median(periods) > 0:
+            out["duty_cycle_pct"] = round(med_hi / statistics.median(periods) * 100.0, 2)
+    out["pwm_findings"] = []
+    return out
+
+
+def _spi_analysis(times, named_channels):
+    """Analyze SPI SCLK/MOSI/MISO/CS channels for CPOL, clock rate, and CS timing hazards."""
+    sclk_ch = None
+    cs_ch = None
+    data_channels = []
+    unlabelled = []
+    for ch_name, vals, u in named_channels:
+        if sclk_ch is None and SPI_CLK_COL_RE.search(ch_name):
+            sclk_ch = (ch_name, vals, u)
+        elif cs_ch is None and SPI_CS_COL_RE.search(ch_name):
+            cs_ch = (ch_name, vals, u)
+        elif SPI_DATA_COL_RE.search(ch_name):
+            data_channels.append((ch_name, vals, u))
+        else:
+            unlabelled.append((ch_name, vals, u))
+    # Fallback assignment ONLY from unlabelled channels (never misassign MISO/MOSI as CS!)
+    if sclk_ch is None and unlabelled:
+        sclk_ch = unlabelled.pop(0)
+    data_ch = data_channels[0] if data_channels else (unlabelled.pop(0) if unlabelled else None)
+    if cs_ch is None and unlabelled:
+        cs_ch = unlabelled.pop(0)
+
+    out: dict = {
+        "sclk_channel": sclk_ch[0] if sclk_ch else None,
+        "data_channel": data_ch[0] if data_ch else None,
+        "data_channels": [c[0] for c in data_channels] or ([data_ch[0]] if data_ch else []),
+        "cs_channel": cs_ch[0] if cs_ch else None,
+    }
+    if sclk_ch is None:
+        out["spi_findings"] = ["缺少 SCLK 时钟通道，无法执行 SPI 分析。"]
+        return out
+
+    sclk_logic, sclk_info = _binarize_digital(sclk_ch[1], sclk_ch[2])
+    cs_logic = _binarize_digital(cs_ch[1], cs_ch[2])[0] if cs_ch else None
+    data_logic = _binarize_digital(data_ch[1], data_ch[2])[0] if data_ch else None
+
+    rising_idx = [i for i in range(1, len(sclk_logic)) if sclk_logic[i - 1] == 0 and sclk_logic[i] == 1]
+    falling_idx = [i for i in range(1, len(sclk_logic)) if sclk_logic[i - 1] == 1 and sclk_logic[i] == 0]
+    all_edges = sorted(rising_idx + falling_idx)
+    out["sclk_rising_edges"] = len(rising_idx)
+    out["sclk_falling_edges"] = len(falling_idx)
+    out["sclk_pulse_count"] = min(len(rising_idx), len(falling_idx))
+
+    # Infer CPOL from CS-high idle samples (or longest static segment when CS absent)
+    if cs_logic is not None:
+        idle_sclk = [sclk_logic[i] for i in range(len(sclk_logic)) if cs_logic[i] == 1]
+    else:
+        idle_sclk = []
+    if idle_sclk:
+        cpol = 1 if sum(idle_sclk) > len(idle_sclk) / 2.0 else 0
+    elif all_edges:
+        # Use longest static run (usually before first or after last clock pulse)
+        runs = [(times[all_edges[0]] - times[0], sclk_logic[0]),
+                (times[-1] - times[all_edges[-1]], sclk_logic[-1])]
+        cpol = max(runs, key=lambda item: item[0])[1]
+    else:
+        cpol = sclk_logic[0]
+    out["inferred_cpol"] = cpol
+
+    if not all_edges:
+        out["stuck_state"] = "stuck_high" if sclk_logic[0] == 1 else "stuck_low"
+        out["spi_findings"] = ["SCLK 在观测窗内无时钟翻转。"]
+        return out
+
+    # Estimate SCLK frequency from intra-burst clock periods
+    edge_times = [times[i] for i in (rising_idx if cpol == 0 else falling_idx)]
+    periods = [b - a for a, b in zip(edge_times, edge_times[1:]) if b > a]
+    if periods:
+        # Filter out inter-frame idle gaps (> 4x minimum period)
+        min_p = min(periods)
+        burst_p = [p for p in periods if p <= min_p * 4.0] or periods
+        med_p = statistics.median(burst_p)
+        if med_p > 0:
+            out["sclk_freq_kHz"] = round(1.0 / med_p / 1e3, 3)
+
+    findings = []
+    # Analyze CS active-low windows and premature deassertion
+    if cs_logic is not None:
+        cs_windows = []
+        in_cs = False
+        start_i = 0
+        for i, lvl in enumerate(cs_logic):
+            if not in_cs and lvl == 0:
+                in_cs = True
+                start_i = i
+            elif in_cs and lvl == 1:
+                in_cs = False
+                cs_windows.append((start_i, i))
+        if in_cs:
+            cs_windows.append((start_i, len(cs_logic) - 1))
+
+        out["cs_window_count"] = len(cs_windows)
+        out["cs_never_asserted"] = len(cs_windows) == 0
+        premature = False
+        win_details = []
+        active_edges = rising_idx if cpol == 0 else falling_idx
+        for w_idx, (s_i, e_i) in enumerate(cs_windows):
+            pulses_in = sum(1 for idx in active_edges if s_i <= idx <= e_i)
+            next_win_start = cs_windows[w_idx + 1][0] if (w_idx + 1) < len(cs_windows) else len(cs_logic)
+            # Only count SCLK toggles that actually happen while CS is HIGH before the next CS window!
+            post_edges = [
+                idx for idx in all_edges
+                if e_i < idx < next_win_start and cs_logic[idx] == 1
+                and (times[idx] - times[e_i]) <= max((times[e_i] - times[s_i]) * 2.0, 50e-6)
+            ]
+            if post_edges or (pulses_in > 0 and pulses_in % 8 != 0):
+                premature = True
+            win_details.append({
+                "start_us": round(times[s_i] * 1e6, 2),
+                "end_us": round(times[e_i] * 1e6, 2),
+                "clocks_during_cs_low": pulses_in,
+                "post_cs_sclk_edges": len(post_edges),
+            })
+        sclk_while_cs_high = sum(1 for idx in active_edges if cs_logic[idx] == 1)
+        out["cs_windows"] = win_details[:16]
+        out["sclk_pulses_with_cs_high"] = sclk_while_cs_high
+        out["cs_premature_deassert"] = premature or (sclk_while_cs_high > 0)
+        if out["cs_never_asserted"] and sclk_while_cs_high > 0:
+            findings.append(
+                f"检测到 SPI 片选 {cs_ch[0]} 全程保持高电平（未拉低选中从机），但 SCLK 仍发出了 {sclk_while_cs_high} 个时钟脉冲。"
+            )
+        elif out["cs_premature_deassert"]:
+            findings.append(
+                f"检测到 SPI 片选 {cs_ch[0]} 提前拉高（CS 为高期间仍有 {sclk_while_cs_high} 个 SCLK 脉冲，或 CS 低电平内时钟非 8-bit 整数倍），"
+                "典型原因为异步 DMA/中断启动后未等待传输完成回调即拉高软件 CS。"
+            )
+
+    # Decode bytes under CPHA=0 (leading edge) and CPHA=1 (trailing edge)
+    if data_logic is not None:
+        lead_edges = rising_idx if cpol == 0 else falling_idx
+        trail_edges = falling_idx if cpol == 0 else rising_idx
+        if cs_logic is not None:
+            lead_edges = [i for i in lead_edges if cs_logic[i] == 0]
+            trail_edges = [i for i in trail_edges if cs_logic[i] == 0]
+
+        def _sample_bytes(edge_indices):
+            bits = [data_logic[i] for i in edge_indices]
+            out_b = []
+            for pos in range(0, len(bits) - 7, 8):
+                val = 0
+                for b in bits[pos:pos + 8]:
+                    val = (val << 1) | b
+                out_b.append(f"0x{val:02X}")
+            return out_b
+
+        out["decoded_bytes_cpha0"] = _sample_bytes(lead_edges)[:32]
+        out["decoded_bytes_cpha1"] = _sample_bytes(trail_edges)[:32]
+
+    out["spi_findings"] = findings
+    return out
+
+
+def _reset_analysis(times, primary_name, primary_values, primary_unit,
+                    secondary_name, secondary_values, secondary_unit):
+    """Analyze periodic NRST reset pulses and optional synchronized power-rail dips."""
+    # Assign NRST vs power rail roles
+    rst_name, rst_vals, rst_unit = primary_name, primary_values, primary_unit
+    rail_name, rail_vals, rail_unit = secondary_name, secondary_values, secondary_unit
+    if secondary_name is not None and secondary_values is not None:
+        if RAIL_COL_RE.search(primary_name) and RESET_COL_RE.search(secondary_name):
+            rst_name, rst_vals, rst_unit = secondary_name, secondary_values, secondary_unit
+            rail_name, rail_vals, rail_unit = primary_name, primary_values, primary_unit
+        elif RAIL_COL_RE.search(primary_name) and not RAIL_COL_RE.search(secondary_name) and not RESET_COL_RE.search(primary_name):
+            rst_name, rst_vals, rst_unit = secondary_name, secondary_values, secondary_unit
+            rail_name, rail_vals, rail_unit = primary_name, primary_values, primary_unit
+
+    rst_logic, rst_info = _binarize_digital(rst_vals, rst_unit)
+    high_ratio = sum(rst_logic) / max(len(rst_logic), 1)
+    nrst_stuck_low = high_ratio < 0.1
+    nrst_released = (not nrst_stuck_low) and (rst_logic[-1] == 1) and (high_ratio >= 0.5)
+    pulses = []
+    in_low = False
+    start_i = 0
+    for i, lvl in enumerate(rst_logic):
+        if not in_low and lvl == 0:
+            in_low = True
+            start_i = i
+        elif in_low and lvl == 1:
+            in_low = False
+            if start_i > 0 or i < len(rst_logic) - 1:
+                pulses.append((start_i, i))
+    if in_low and start_i > 0:
+        pulses.append((start_i, len(rst_logic) - 1))
+
+    pulse_records = []
+    starts = []
+    for s_i, e_i in pulses:
+        w_us = round((times[e_i] - times[s_i]) * 1e6, 2)
+        starts.append(times[s_i])
+        pulse_records.append({
+            "start_ms": round(times[s_i] * 1e3, 3),
+            "end_ms": round(times[e_i] * 1e3, 3),
+            "width_us": w_us,
+        })
+
+    intervals_ms = [round((b - a) * 1e3, 2) for a, b in zip(starts, starts[1:]) if b > a]
+    period_ms = round(statistics.median(intervals_ms), 2) if intervals_ms else None
+    is_periodic = False
+    if len(intervals_ms) >= 2 and period_ms and period_ms > 0:
+        max_dev = max(abs(iv - period_ms) / period_ms for iv in intervals_ms)
+        is_periodic = max_dev <= 0.12
+    window_dur_ms = round((times[-1] - times[0]) * 1e3, 3) if len(times) >= 2 else 0.0
+
+    out: dict = {
+        "reset_channel": rst_name,
+        "rail_channel": rail_name,
+        "reset_pulse_count": len(pulse_records),
+        "reset_pulses": pulse_records[:20],
+        "reset_intervals_ms": intervals_ms[:16],
+        "reset_period_ms": period_ms,
+        "is_periodic": is_periodic,
+        "nrst_stuck_low": nrst_stuck_low,
+        "nrst_released": nrst_released,
+        "window_duration_ms": window_dur_ms,
+        "reset_signal_info": rst_info,
+    }
+    findings = []
+    if nrst_stuck_low:
+        findings.append(f"复位线 {rst_name} 在观测窗内几乎全程被拉低（未释放），MCU 可能一直处于复位态。")
+    elif len(pulse_records) >= 2:
+        p_txt = f"，周期约 {period_ms:.1f} ms" if period_ms else ""
+        findings.append(f"在 {rst_name} 捕获到 {len(pulse_records)} 次低有效复位脉冲{p_txt}。")
+
+    if rail_name is not None and rail_vals is not None and rail_unit != "logic":
+        rail_nom = _percentile(rail_vals, 0.75)
+        rail_min = min(rail_vals)
+        rail_max = max(rail_vals)
+        global_max_dip = max(0.0, rail_nom - rail_min)
+        # Inspect rail voltage strictly around each reset pulse (within +/- 3% of window or +/- 25ms)
+        win_margin = min(max((times[-1] - times[0]) * 0.03, 1e-3), 0.05)
+        near_mins = []
+        near_dips = []
+        for s_i, e_i in pulses:
+            t0 = times[s_i] - win_margin
+            t1 = times[e_i] + win_margin
+            seg = [rail_vals[k] for k in range(len(times)) if t0 <= times[k] <= t1]
+            if seg:
+                seg_min = min(seg)
+                near_mins.append(seg_min)
+                near_dips.append(max(0.0, rail_nom - seg_min))
+        if pulses and near_dips:
+            near_dip = max(near_dips)
+            near_min = min(near_mins)
+            brownout = (near_dip >= 0.45) or (rail_nom >= 1.5 and near_min < rail_nom * 0.82)
+            stable = (not brownout) and (near_dip <= 0.20) and (rail_nom >= 1.5)
+        else:
+            near_dip = global_max_dip
+            near_min = rail_min
+            brownout = (global_max_dip >= 0.45) or (rail_nom >= 1.5 and rail_min < rail_nom * 0.82)
+            stable = (not brownout) and (global_max_dip <= 0.20) and (rail_nom >= 1.5)
+        out.update({
+            "rail_nominal_V": round(rail_nom, 4),
+            "rail_min_V": round(near_min, 4),
+            "rail_global_min_V": round(rail_min, 4),
+            "rail_max_V": round(rail_max, 4),
+            "rail_vpp_mV": round((rail_max - rail_min) * 1000.0, 2),
+            "rail_max_dip_V": round(global_max_dip, 4),
+            "rail_dip_near_reset_V": round(near_dip, 4),
+            "rail_brownout_detected": brownout,
+            "rail_stable_during_reset": stable,
+        })
+        if brownout:
+            findings.append(
+                f"复位瞬间电源轨 {rail_name} 从标称 {rail_nom:.2f} V 跌落至最低 {near_min:.2f} V（跌落 {near_dip:.2f} V），"
+                "强指向硬件供电带载跌落/欠压掉电复位（BOR），而非单纯软件看门狗。"
+            )
+        elif stable and len(pulse_records) >= 1:
+            findings.append(
+                f"复位发生期间电源轨 {rail_name} 保持平稳（标称 {rail_nom:.2f} V，复位邻域最低 {near_min:.2f} V，最大跌落 {near_dip * 1000:.0f} mV），"
+                "基本排除电源欠压掉电，应优先排查看门狗超时、软件复位或 NRST 外部干扰。"
+            )
+    out["reset_findings"] = findings
+    return out
+
+
+def _spi_bus_key(column):
+    m = re.search(r"(?<![a-z0-9])(spi\d+)_", str(column or ""), re.I)
+    return m.group(1).lower() if m else None
+
+
+def _infer_spi_partner_channels(headers, primary):
+    """Return additional SPI channels (prioritizing same-bus CS, SCLK, DATA) up to 3 partners."""
+    if not (SPI_CLK_COL_RE.search(primary) or SPI_DATA_COL_RE.search(primary) or SPI_CS_COL_RE.search(primary)):
+        return []
+    primary_bus = _spi_bus_key(primary)
+    sclk_cands, cs_cands, data_cands = [], [], []
+    for h in headers:
+        if h == primary:
+            continue
+        h_bus = _spi_bus_key(h)
+        if primary_bus and h_bus and h_bus != primary_bus:
+            continue
+        if SPI_CLK_COL_RE.search(h):
+            sclk_cands.append(h)
+        elif SPI_CS_COL_RE.search(h):
+            cs_cands.append(h)
+        elif SPI_DATA_COL_RE.search(h):
+            data_cands.append(h)
+    # Prioritize SCLK + CS + MOSI/MISO so 4-wire CSVs never drop CS!
+    ordered = sclk_cands[:1] + cs_cands[:1] + data_cands[:2]
+    return ordered[:3]
+
+
+def _infer_reset_partner_channel(headers, primary):
+    """Auto-pair NRST/RESET with a power rail channel (3V3/VDD/VCC/VOUT) if present."""
+    if RESET_COL_RE.search(primary):
+        rails = [h for h in headers if h != primary and RAIL_COL_RE.search(h)]
+        return rails[0] if len(rails) == 1 else None
+    if RAIL_COL_RE.search(primary):
+        rsts = [h for h in headers if h != primary and RESET_COL_RE.search(h)]
+        return rsts[0] if len(rsts) == 1 else None
+    return None
+
+
 def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     """Read an inclusive time window. Headers, units and probe identity are explicit.
 
     ``task`` selects the analysis: ``auto`` decides from the declared unit and
-    I2C column pairing, ``dc`` / ``ripple`` / ``uart`` / ``i2c`` force one.
+    bus column pairing, ``dc`` / ``ripple`` / ``uart`` / ``i2c`` / ``spi`` /
+    ``pwm`` / ``reset`` force one.
     A missing time or value unit is reported as ``missing_units`` instead of
     silently producing unitless numbers.  Passing ``raw_bytes`` ensures the
     analysis uses a single immutable snapshot without re-reading disk.
     """
-    if task not in ("auto", "dc", "ripple", "uart", "i2c"):
+    if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
         raise ValueError(f"不支持的波形分析模式：{task}")
     if raw_bytes is None:
         path = Path(base) / spec["file"]
@@ -1221,8 +1617,9 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     if unit_row and spec.get("channel") in headers:
         row_val_unit = unit_row[headers.index(spec["channel"])]
 
-    # Auto-detect paired SCL+SDA columns when task="i2c" or task="auto" with both present.
+    # Auto-detect paired SCL+SDA, SPI SCLK/DATA/CS, or NRST+RAIL columns
     secondary_channel = spec.get("secondary_channel")
+    extra_spi_channels: list[str] = []
     if secondary_channel:
         if secondary_channel == spec.get("time"):
             raise ValueError(f"第二通道不能与时间列 {secondary_channel} 相同")
@@ -1232,12 +1629,42 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
         partner = _infer_i2c_partner_channel(headers, spec["channel"])
         if partner and task in ("auto", "i2c"):
             secondary_channel = partner
+        elif task in ("auto", "spi"):
+            spi_partners = _infer_spi_partner_channels(headers, spec["channel"])
+            if spi_partners:
+                secondary_channel = spi_partners[0]
+                extra_spi_channels = spi_partners[1:]
+        if secondary_channel is None and task in ("auto", "reset"):
+            rst_partner = _infer_reset_partner_channel(headers, spec["channel"])
+            if rst_partner:
+                secondary_channel = rst_partner
+
     effective_mode_hint = task
-    if task == "auto" and secondary_channel and (
-        (SCL_COL_RE.search(spec.get("channel") or "") and SDA_COL_RE.search(secondary_channel))
-        or (SDA_COL_RE.search(spec.get("channel") or "") and SCL_COL_RE.search(secondary_channel))
-    ):
-        effective_mode_hint = "i2c"
+    if task == "auto":
+        ch0 = spec.get("channel") or ""
+        if secondary_channel and (
+            (SCL_COL_RE.search(ch0) and SDA_COL_RE.search(secondary_channel))
+            or (SDA_COL_RE.search(ch0) and SCL_COL_RE.search(secondary_channel))
+        ):
+            effective_mode_hint = "i2c"
+        elif secondary_channel and (
+            (SPI_CLK_COL_RE.search(ch0) and (SPI_DATA_COL_RE.search(secondary_channel) or SPI_CS_COL_RE.search(secondary_channel)))
+            or (SPI_CLK_COL_RE.search(secondary_channel) and (SPI_DATA_COL_RE.search(ch0) or SPI_CS_COL_RE.search(ch0)))
+        ):
+            effective_mode_hint = "spi"
+        elif secondary_channel and (
+            (RESET_COL_RE.search(ch0) and RAIL_COL_RE.search(secondary_channel))
+            or (RAIL_COL_RE.search(ch0) and RESET_COL_RE.search(secondary_channel))
+        ):
+            effective_mode_hint = "reset"
+    if effective_mode_hint == "spi" and not extra_spi_channels and spec.get("channel") in headers:
+        spi_partners = [
+            c for c in _infer_spi_partner_channels(headers, spec["channel"])
+            if c != secondary_channel
+        ]
+        if secondary_channel is None and spi_partners:
+            secondary_channel = spi_partners.pop(0)
+        extra_spi_channels = spi_partners[:2]
 
     declared_time = spec.get("time_unit") or row_time_unit
     declared_unit = spec.get("unit") or row_val_unit
@@ -1252,7 +1679,7 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     sec_row_unit = None
     sec_hdr_u = None
     sec_declared_unit = None
-    if effective_mode_hint == "i2c" and secondary_channel:
+    if effective_mode_hint in ("i2c", "spi", "reset") and secondary_channel:
         if secondary_channel not in headers:
             raise ValueError(f"{file_label} 缺少第二通道列 {secondary_channel}")
         if unit_row:
@@ -1307,10 +1734,11 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     if start >= end:
         raise ValueError("时间窗起点应小于终点")
 
-    mode = effective_mode_hint if effective_mode_hint in ("dc", "ripple", "uart", "i2c") else (
+    mode = effective_mode_hint if effective_mode_hint in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset") else (
         "uart" if norm_v_decl == "logic" else "dc")
 
-    if mode == "i2c" and secondary_channel:
+    extra_channels_data: list[tuple[str, list[float], str]] = []
+    if mode in ("i2c", "spi", "reset") and secondary_channel:
         norm_sec_unit = normalize_value_unit(sec_declared_unit)
         if norm_sec_unit not in VALUE_FACTORS:
             raise ValueError(f"不支持的第二通道单位：{sec_declared_unit}")
@@ -1322,18 +1750,35 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
             raise ValueError(
                 f"第二通道列 {secondary_channel} 单位行（{sec_row_unit}）与声明单位（{sec_declared_unit}）冲突")
         sec_factor = VALUE_FACTORS[norm_sec_unit]
-        all_times, series_list = _series_from_table(
-            table, file_label, spec["time"], [spec["channel"], secondary_channel])
-        rows_in_win = [
-            (t, v1, v2)
-            for t, v1, v2 in zip(all_times, series_list[0], series_list[1])
-            if start <= t <= end
-        ]
-        if len(rows_in_win) < 2:
+        # Optional 3rd/4th SPI channels (e.g. CS + MOSI + MISO alongside SCLK) with full unit validation
+        extra_cols: list[tuple[str, str, float]] = []
+        if mode == "spi" and extra_spi_channels:
+            for cand_c in extra_spi_channels:
+                if cand_c not in headers:
+                    continue
+                uc_row = unit_row[headers.index(cand_c)] if unit_row else None
+                uc_hdr = _header_unit(cand_c)
+                uc_raw = uc_row or (VALUE_ALIASES.get(uc_hdr) if uc_hdr else None)
+                if not uc_raw:
+                    continue
+                norm_c = normalize_value_unit(uc_raw)
+                if norm_c not in VALUE_FACTORS:
+                    raise ValueError(f"不支持的 SPI 通道 {cand_c} 单位：{uc_raw}")
+                if uc_hdr and uc_hdr in VALUE_ALIASES and norm_c != VALUE_ALIASES[uc_hdr]:
+                    raise ValueError(f"通道列 {cand_c} 表头单位（{uc_hdr}）与单位行（{uc_row}）冲突")
+                extra_cols.append((cand_c, norm_c, VALUE_FACTORS[norm_c]))
+        cols_to_read = [spec["channel"], secondary_channel] + [c[0] for c in extra_cols]
+        all_times, series_list = _series_from_table(table, file_label, spec["time"], cols_to_read)
+        win_indices = [idx for idx, t in enumerate(all_times) if start <= t <= end]
+        if len(win_indices) < 2:
             raise ValueError(f"{file_label} 选窗至少需要两个样本")
-        times = [t * time_factor for t, _, _ in rows_in_win]
-        values = [v1 * factor for _, v1, _ in rows_in_win]
-        sec_values = [v2 * sec_factor for _, _, v2 in rows_in_win]
+        times = [all_times[i] * time_factor for i in win_indices]
+        values = [series_list[0][i] * factor for i in win_indices]
+        sec_values = [series_list[1][i] * sec_factor for i in win_indices]
+        for e_idx, (ec_name, ec_unit, ec_factor) in enumerate(extra_cols):
+            extra_channels_data.append(
+                (ec_name, [series_list[2 + e_idx][i] * ec_factor for i in win_indices], ec_unit)
+            )
     else:
         norm_sec_unit = None
         sec_values = None
@@ -1359,6 +1804,28 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
         meta.update(_i2c_analysis(
             times, spec["channel"], values, norm_v_decl,
             secondary_channel, sec_values, norm_sec_unit, step,
+        ))
+        return meta
+    if mode == "spi":
+        if secondary_channel:
+            meta["secondary_channel"] = secondary_channel
+            meta["secondary_unit"] = norm_sec_unit
+        named = [(spec["channel"], values, norm_v_decl)]
+        if secondary_channel and sec_values is not None:
+            named.append((secondary_channel, sec_values, norm_sec_unit))
+        named.extend(extra_channels_data)
+        meta.update(_spi_analysis(times, named))
+        return meta
+    if mode == "pwm":
+        meta.update(_pwm_analysis(times, values, norm_v_decl))
+        return meta
+    if mode == "reset":
+        if secondary_channel:
+            meta["secondary_channel"] = secondary_channel
+            meta["secondary_unit"] = norm_sec_unit
+        meta.update(_reset_analysis(
+            times, spec["channel"], values, norm_v_decl,
+            secondary_channel, sec_values, norm_sec_unit,
         ))
         return meta
     if mode != "uart":

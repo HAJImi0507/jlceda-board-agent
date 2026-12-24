@@ -29,11 +29,12 @@ class ToolBoxTests(unittest.TestCase):
         cls.store = EvidenceStore()
         cls.box = ToolBox(ir=cls.ir, store=cls.store)
 
-    def test_only_the_seven_read_only_tools_exist(self):
+    def test_only_the_nine_read_only_tools_exist(self):
         self.assertEqual(TOOL_NAMES, {"query_components", "trace_net_topology",
                                       "check_design_consistency", "analyze_waveform",
                                       "parse_firmware_config", "inspect_image_roi",
-                                      "lookup_fault_knowledge"})
+                                      "lookup_fault_knowledge", "analyze_runtime",
+                                      "cross_check_interface"})
         with self.assertRaises(ToolError):
             self.box.call("run_shell", {"cmd": "rm -rf /"})
         with self.assertRaises(ToolError):

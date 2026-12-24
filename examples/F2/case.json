@@ -1,0 +1,9 @@
+{
+  "id": "F2",
+  "runner": "intake_upload",
+  "runner_note": "供联合诊断台自由上传、ToolBox/MCP 及回归测试使用，不走旧版 CLI 单槽位 A/B/C 入口。",
+  "source": "synthetic",
+  "title": "Case F2 · 周期重启对照（电源平稳 + 软件任务阻塞触发 IWDG 看门狗）",
+  "description": "首板上电后固定每 1 秒周期性重启，外观极像电源打嗝掉电。已上传看门狗源码、串口重启日志及 NRST+3V3 同步示波器波形。",
+  "expected_rule": "FW_WATCHDOG_RESET_LOOP"
+}

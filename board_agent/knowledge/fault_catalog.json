@@ -1,6 +1,6 @@
 {
-  "version": "2.0.0",
-  "description": "面向首板调试与软硬物理联合诊断的全领域结构化 PCB/PCBA 故障知识库（68 条），覆盖原理图/PCB SI-PI/PCBA 工艺(IPC-A-610/7095)/制板可靠性/器件物理疑难杂症/射频物联网/电源浪涌与 BMS/模拟 ADC/EMC 干扰/连接器与机械/软硬协议及测试测量伪故障。",
+  "version": "2.2.0",
+  "description": "面向首板调试与软硬物理联合诊断的全领域结构化 PCB/PCBA 与软硬固件故障知识库（82 条），覆盖原理图/PCB SI-PI/PCBA 工艺(IPC-A-610/7095)/制板可靠性/器件物理疑难杂症/射频物联网/电源浪涌与 BMS/模拟 ADC/EMC 干扰/连接器与机械/固件配置与运行态深度诊断/测试测量伪故障。",
   "references": [
     "IPC-A-610 (Acceptability of Electronic Assemblies)",
     "IPC-7095 / IPC-7093 (BGA / BTC Assembly & Failure Analysis)",
@@ -2835,6 +2835,573 @@
       "revision": "在电源主干预留标准测流跳线针，方便使用低阻分流器或专业功耗分析仪测试。",
       "verify": "改用高采样率/峰值检测及低内阻测流方式复测，波形频率随缩放保持一致且被测板供电稳定不重启。",
       "false_positive_guard": "低功耗 MCU 休眠时电流仅微安级，但在唤醒瞬间拉几十毫安，用 µA 档直接串联几乎必然因 Burden Voltage 造成反复重启。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_UART_INSTANCE_MISMATCH",
+      "name": "串口外设实例选错或引脚重映射未对齐导致无输出/串台",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "串口实例错",
+        "USART1",
+        "USART2",
+        "发错串口",
+        "无输出",
+        "重映射",
+        "多串口"
+      ],
+      "related_components": [
+        "MCU",
+        "UART",
+        "USART",
+        "TX",
+        "RX"
+      ],
+      "mechanism": "硬件上将通信引脚连在 USART1（如 PA9/PA10），但固件实际向 USART2 初始化或发送数据，或多串口工程中修改了错误实例的波特率，极易在首板调试时被误判为 USB 转串口芯片损坏或 TX 虚焊。",
+      "eda_clues": [
+        "原理图 TX/RX 所连 MCU 引脚对应的外设编号与固件代码中的 huartX / USARTX 编号不一致"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "对照原理图 MCU 引脚与固件初始化实例编号，用逻辑分析仪分别测量目标引脚与代码中配置的另一路串口引脚是否有边沿翻转。",
+          "expected_if_true": "另一路串口引脚有正常帧输出而目标引脚常高/无翻转，证实实例选错或重映射缺失。",
+          "expected_if_false": "两路均无输出则排查外设时钟使能、供电与复位状态。"
+        }
+      ],
+      "repair": "在固件中将收发句柄切换到原理图实际连接的 USART 实例并核对引脚重映射后复测。",
+      "revision": "在原理图网名中明确标出外设实例号（如 USART1_TX_PA9）并与固件头文件保持一致。",
+      "verify": "切换正确实例后在目标引脚测得预期波特率帧且接收端零误码。",
+      "false_positive_guard": "多串口工程中禁止拿 USART2 的配置去否定 USART1 的实测波形，必须先完成引脚到实例的绑定。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_UART_FRAME_FORMAT",
+      "name": "UART 帧格式配置失配（字长/奇偶校验/停止位不一致）",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "帧格式",
+        "奇偶校验",
+        "停止位",
+        "8E1",
+        "8N1",
+        "9位字长",
+        "偶尔乱码",
+        "部分字节乱码"
+      ],
+      "related_components": [
+        "MCU",
+        "UART",
+        "USART",
+        "RS485"
+      ],
+      "mechanism": "STM32 HAL 开启奇偶校验（Even/Odd）时必须同时将 WordLength 设为 9B（8 位数据 + 1 位校验），若仍设为 8B 会把第 8 位数据覆盖为校验位；或收发端停止位/校验位不一致，表现为波特率完全正确但接收字节规律性错位或帧错。",
+      "eda_clues": [
+        "物理层波特率测量与设定值一致（误差 <2%），但接收端仍出现稳定错字节或 Framing/Parity Error"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "核对发送端 WordLength/Parity/StopBits 配置与接收端串口设置，固定发送 0x55 与 0xAA 并用逻辑分析仪数单帧总位宽（10 bit vs 11 bit）。",
+          "expected_if_true": "单帧总位宽或校验位与接收端声明不一致，统一帧格式后立刻恢复正常。",
+          "expected_if_false": "帧结构完全一致则排查电平反相、共地噪声或接收缓冲区溢出。"
+        }
+      ],
+      "repair": "统一收发双方帧格式（STM32 开启校验时同步调整 WordLength 为 9B），保持单变量修改后复测。",
+      "revision": "在通信协议规范与初始化宏中固化完整帧格式元组（波特率/数据位/校验/停止位）。",
+      "verify": "连续收发包含高位置 1 的混合测试字节（如 0x55、0xAA、0xFF）零误码。",
+      "false_positive_guard": "波特率本身偏差 >5% 时也会引起整帧错位，应先通过位宽实测排除波特率与时钟树失配。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_I2C_ADDRESS_SHIFT",
+      "name": "I²C 7-bit 与 8-bit 移位地址语义混淆（STM32 HAL 漏左移 1 位）",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "I2C地址移位",
+        "地址左移",
+        "7-bit",
+        "8-bit",
+        "HAL_I2C",
+        "地址NACK",
+        "传感器无应答",
+        "读不到传感器"
+      ],
+      "related_components": [
+        "MCU",
+        "I2C",
+        "EEPROM",
+        "SENSOR",
+        "OLED"
+      ],
+      "mechanism": "STM32 HAL 的 HAL_I2C_Master_Transmit / Mem_Read 等接口要求传入左移 1 位后的 8-bit 地址（ADDR_7BIT << 1），而数据手册、Arduino Wire 与 Linux/ESP-IDF 常用 7-bit 地址。若直接将 7-bit 地址（如 0x50）传入 HAL 接口，总线上实际发出的 7-bit 地址会变成 0x28，从机必然返回 NACK，极易被误判为传感器虚焊或损坏。",
+      "eda_clues": [
+        "逻辑分析仪解码到的 NACK 7-bit 地址恰好等于数据手册 7-bit 地址右移 1 位（addr >> 1）"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "保持硬件供电、上拉与接线不变，核对 I²C 驱动 API 的地址位宽约定，仅将地址参数修正为 (ADDR_7BIT << 1) 后重抓 SCL/SDA 波形。",
+          "expected_if_true": "修正后总线解码出的 7-bit 地址与目标器件一致且第 9 拍返回 ACK。",
+          "expected_if_false": "总线已发出正确 7-bit 地址仍 NACK，转查从机供电、AD0/A0 地址脚电平与焊点。"
+        }
+      ],
+      "repair": "在固件中将 HAL_I2C_* 地址参数统一改为 (ADDR_7BIT << 1)，无需改动硬件。",
+      "revision": "在驱动头文件中以明确后缀区分 DEV_ADDR_7BIT 与 DEV_ADDR_8BIT 常量。",
+      "verify": "仅改地址左移后复测 SCL/SDA 波形，目标地址稳定返回 ACK 且能正确读出 WHO_AM_I 寄存器。",
+      "false_positive_guard": "Arduino Wire、ESP-IDF 与部分裸机驱动直接接收 7-bit 地址，切勿对本身要求 7-bit 的 API 误报漏左移。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_I2C_INIT_SEQUENCE",
+      "name": "外设上电就绪延时（t_POR）不足或初始化顺序错误导致首次通信失败",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "上电初始化失败",
+        "冷启动失败",
+        "按复位键就好",
+        "t_POR",
+        "延时不足",
+        "初始化顺序"
+      ],
+      "related_components": [
+        "MCU",
+        "I2C",
+        "SPI",
+        "SENSOR",
+        "OLED"
+      ],
+      "mechanism": "MCU 上电启动速度（几毫秒）常快于外部传感器/屏幕/Codec 芯片的内部上电复位就绪时间（t_POR，常为 10–100 ms），或固件在外部电源使能脚拉高前就调用总线初始化，导致冷启动首次通信必然失败，而热复位或单步调试时完全正常。",
+      "eda_clues": [
+        "冷启动必现 NACK/初始化超时，但按 NRST 热复位或调试器单步执行后恢复正常"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在固件调用传感器初始化前临时增加 100 ms 延时（或同步示波器捕获从机 VDD 上升沿与首条 I²C/SPI 事务的时间差），对比冷启动结果。",
+          "expected_if_true": "增加上电延时后冷启动稳定成功，且波形显示此前首次通信早于器件 t_POR。",
+          "expected_if_false": "延时后仍失败则排查上拉、地址配置或硬件复位电路。"
+        }
+      ],
+      "repair": "在从机上电使能与首次总线访问之间按数据手册补齐 t_POR 延时并增加有限次重试。",
+      "revision": "在电源时序文档中记录各外设 t_POR 要求并在驱动初始化层内置就绪轮询。",
+      "verify": "连续 10 次彻底断电冷启动均稳定完成外设初始化与数据读取。",
+      "false_positive_guard": "需先确认从机电源轨确实缓慢爬升或存在独立 EN 使能脚，排除单纯虚焊或电源欠压。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_PERIPHERAL_CLOCK_DISABLED",
+      "name": "外设或 GPIO 端口时钟未使能（漏调 __HAL_RCC_*_CLK_ENABLE）",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "外设时钟未开",
+        "CLK_ENABLE",
+        "寄存器写不进去",
+        "外设无反应",
+        "GPIO无输出",
+        "时钟门控"
+      ],
+      "related_components": [
+        "MCU",
+        "RCC",
+        "GPIO",
+        "UART",
+        "I2C",
+        "SPI"
+      ],
+      "mechanism": "Cortex-M 等低功耗 MCU 默认关闭大部分外设与 GPIO 端口总线时钟（APB1/APB2/AHB）。若手写初始化漏掉对应 __HAL_RCC_xxx_CLK_ENABLE()，对该外设寄存器的写入会静默无效（甚至触发 BusFault），引脚始终保持高阻/复位态，极易被误以为芯片损坏或焊接开路。",
+      "eda_clues": [
+        "外设引脚始终处于复位默认电平，供电、晶振与 SWD 下载均正常"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "检查对应 GPIO 端口及外设的 MspInit/初始化代码是否开启 RCC 时钟门控，并在补齐时钟使能后复测目标引脚电平翻转。",
+          "expected_if_true": "补齐时钟使能后外设寄存器可正常写入且引脚出现预期输出波形。",
+          "expected_if_false": "时钟已开仍无输出则排查引脚复用 AF 配置、JTAG 占用（PB3/PB4/PA15）或硬件断连。"
+        }
+      ],
+      "repair": "在调用外设与 GPIO 初始化前补齐对应的 RCC 时钟使能宏，并验证引脚波形。",
+      "revision": "统一通过板级 BSP 初始化清单核对外设与 GPIO 端口时钟门控。",
+      "verify": "补齐时钟使能后目标引脚输出符合预期的电平或通信波形。",
+      "false_positive_guard": "若仅上传了局部源码片段而非完整初始化工程，不得仅因未见到 CLK_ENABLE 就断言遗漏。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_INIT_FAILURE_IGNORED",
+      "name": "外设初始化返回错误码被忽略，后续业务盲目运行导致静默失效",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "HAL_ERROR",
+        "HAL_TIMEOUT",
+        "HAL_BUSY",
+        "初始化失败",
+        "忽略返回值",
+        "静默无输出"
+      ],
+      "related_components": [
+        "MCU",
+        "I2C",
+        "SPI",
+        "UART"
+      ],
+      "mechanism": "固件未检查 HAL_I2C_Init / HAL_UART_Init / 传感器初始化函数的返回状态（HAL_ERROR/HAL_TIMEOUT/HAL_BUSY），初始化失败后仍进入主循环持续操作未就绪句柄，导致整板表现为“灯亮但不工作”的隐蔽失效。",
+      "eda_clues": [
+        "运行日志中出现 HAL_ERROR/HAL_BUSY/HAL_TIMEOUT，但外设总线后续再无有效事务"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在关键初始化函数处打印返回值与 ErrorCode，并结合对应外设总线波形确认失败发生于初始化阶段还是后续业务阶段。",
+          "expected_if_true": "日志明确记录初始化返回非 HAL_OK，定位到具体失败步骤及错误码。",
+          "expected_if_false": "全部初始化均返回 HAL_OK 则转向业务状态机或物理层测量。"
+        }
+      ],
+      "repair": "为关键初始化补齐错误码日志与恢复路径（如 I²C DeInit/9-clock 恢复或重新初始化）。",
+      "revision": "在固件编码规范中禁止丢弃外设初始化与关键通信 API 的返回值。",
+      "verify": "初始化全部返回 HAL_OK 且运行日志与总线波形持续正常。",
+      "false_positive_guard": "HAL_BUSY 或 HAL_TIMEOUT 本身可能是底层硬件拉低总线的表象，仍须结合物理层波形排除硬件故障。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_RESET_CAUSE_MISREAD",
+      "name": "复位原因寄存器未清除或误读，导致软件看门狗复位与硬件掉电混淆",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "RCC_CSR",
+        "复位标志",
+        "反复重启",
+        "IWDGRST",
+        "BORRST",
+        "PINRST",
+        "开机重启"
+      ],
+      "related_components": [
+        "MCU",
+        "NRST",
+        "POWER",
+        "WDT"
+      ],
+      "mechanism": "MCU 复位标志寄存器（如 STM32 RCC_CSR）在多次复位间会累加保留历史位，直到软件显式写 RMVF 清除。若启动时不清除旧标志或未区分 IWDGRST/WWDGRST/BORRST/PINRST，会把软件阻塞引起的看门狗复位误判成电源掉电，或把历史 POR 标志当成当次复位原因。",
+      "eda_clues": [
+        "串口反复打印 BOOT 与多个混杂的复位标志，而电源轨示波器实测平稳无跌落"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在启动最早阶段打印 RCC_CSR 原始值并立即调用 __HAL_RCC_CLEAR_RESET_FLAGS()，同时用示波器双通道监测 3V3 与 NRST 捕获一次重启瞬间。",
+          "expected_if_true": "清标志后稳定只出现 IWDGRST/WWDGRST 且 3V3 无跌落，证实为软件看门狗复位。",
+          "expected_if_false": "3V3 出现明显跌落或稳定出现 BORRST，转查电源带载能力与去耦电路。"
+        }
+      ],
+      "repair": "在启动流程中规范读取并清除复位标志，依据真实单次复位原因分别排查喂狗阻塞或供电跌落。",
+      "revision": "在量产与调试固件中保留标准化的上电复位原因诊断日志。",
+      "verify": "清标志后可唯一准确区分每次复位来源，且修复后连续运行无异常重启。",
+      "false_positive_guard": "电源瞬态跌落有时会在未触发 BOR 阈值前先导致 MCU 跑飞进而触发 IWDG，务必结合电源轨波形交叉验证。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_IRQ_CHAIN_BROKEN",
+      "name": "中断链配置断裂、中断未清标志（中断风暴）或 ISR 内调用阻塞延时死锁",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "中断不进",
+        "NVIC",
+        "IRQ",
+        "HAL_Delay死锁",
+        "中断死锁",
+        "中断风暴",
+        "清中断标志",
+        "卡死",
+        "主循环不跑"
+      ],
+      "related_components": [
+        "MCU",
+        "EXTI",
+        "TIM",
+        "UART",
+        "NVIC"
+      ],
+      "mechanism": "开启了外设中断使能但漏调 HAL_NVIC_EnableIRQ()、中断服务函数名拼写与启动文件向量表不一致、裸 ISR 漏清中断标志导致反复重入锁死主循环，或在 ISR/Callback 中调用依赖 SysTick 递减的 HAL_Delay()（当当前中断优先级高于或等于 SysTick 时直接永久死锁），极易被误判为芯片死机或时钟停振。",
+      "eda_clues": [
+        "供电与晶振起振正常，但主循环心跳灯在首次外部事件/串口接收触发后立刻卡死"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "检查对应外设是否完成 NVIC 使能与向量名匹配，排查所有 *_IRQHandler 与 *Callback 是否调用 HAL_Delay() 或遗漏清标志操作，并用翻转调试引脚观察是否陷入 ISR 重入。",
+          "expected_if_true": "移除 ISR 内阻塞延时或补齐清标志/NVIC 使能后，主循环与中断响应同步恢复正常。",
+          "expected_if_false": "中断链与 ISR 均正常，转向排查 HardFault 异常寄存器或供电跌落。"
+        }
+      ],
+      "repair": "移除 ISR/Callback 中的 HAL_Delay() 改为标志位主循环处理，并补齐 NVIC 使能与标志位清除。",
+      "revision": "制定 ISR 零阻塞规范，在工程初始化清单中核对中断向量名、优先级分组与 SysTick 优先级。",
+      "verify": "高频率触发目标中断同时监测主循环心跳引脚，确认持续稳定翻转无卡死。",
+      "false_positive_guard": "若 SysTick 抢占优先级严格高于该外设中断，HAL_Delay 虽不立即死锁但仍属严重实时性隐患。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_DMA_REQUEST_MISMATCH",
+      "name": "DMA 传输方向/请求映射错误或缓冲区错置于不可 DMA 内存段（CCMRAM/DTCM/未清 Cache）",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "DMA不工作",
+        "DMA发全0",
+        "DMA方向错",
+        "CCMRAM",
+        "DTCM",
+        "DCache",
+        "Cache一致性",
+        "TEIF",
+        "DMA无输出"
+      ],
+      "related_components": [
+        "MCU",
+        "DMA",
+        "UART",
+        "SPI",
+        "ADC"
+      ],
+      "mechanism": "DMA 通道的 Direction 配反（如 TX 错配为 PERIPH_TO_MEMORY）、Request/Channel 映射错配、将 DMA 缓冲区放在不连接 DMA 总线矩阵的 CCMRAM/DTCM 段触发传输错误（TEIF），或在 STM32F7/H7 开启 D-Cache 后未执行 SCB_Clean/InvalidateDCache 导致发出旧数据或全 0，表面上极像外设无输出或信号虚焊。",
+      "eda_clues": [
+        "改为轮询阻塞发送时引脚波形完全正常，一切换 DMA 模式则无输出、数据错乱或触发 TEIF"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "保持硬件不变，临时将 DMA 传输改为阻塞轮询发送做对照；同时核对 DMA Direction、__HAL_LINKDMA 及缓冲区链接地址（.map）是否位于主 SRAM 且维护了 D-Cache。",
+          "expected_if_true": "轮询正常而 DMA 异常，且修正方向/移回主 SRAM/清理 D-Cache 后 DMA 波形立刻恢复。",
+          "expected_if_false": "轮询同样无输出，转向排查引脚复用、外设时钟与物理焊接。"
+        }
+      ],
+      "repair": "修正 DMA 方向/请求通道，将缓冲区移至支持 DMA 访问的 SRAM 段并补齐 Cache 维护调用。",
+      "revision": "在链接脚本定义专用 Non-Cacheable DMA 内存段，避免编译器自动将缓冲区放入 CCMRAM/DTCM。",
+      "verify": "复测 DMA 模式下的总线波形与接收数据完整一致，且 DMA 错误标志 TEIF=0。",
+      "false_positive_guard": "不同 MCU 系列的 RAM 总线矩阵拓扑不同（如 F4 CCMRAM 不可 DMA，H7 BDMA 仅能访问 SRAM4），须对照芯片参考手册核实。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_SPI_MODE_CS_TIMING",
+      "name": "SPI 时钟极性/相位（CPOL/CPHA）错配或异步传输未完成即提前拉高软件片选 CS",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "SPI模式错",
+        "CPOL",
+        "CPHA",
+        "CS提前拉高",
+        "片选太短",
+        "SPI读全FF",
+        "SPI读全00",
+        "SPI数据错位",
+        "HAL_SPI_Transmit_DMA"
+      ],
+      "related_components": [
+        "MCU",
+        "SPI",
+        "FLASH",
+        "SENSOR",
+        "LCD"
+      ],
+      "mechanism": "SPI 主机 CPOL/CPHA 与从机手册不一致导致采样边沿错半拍（常表现为读回数据左/右移 1 bit 或全 0x00/0xFF）；或调用非阻塞 HAL_SPI_Transmit_DMA/_IT 后在下一行代码立即拉高软件 CS，在 SCLK 还没发完前就强制结束从机事务，极易被误判为 Flash/传感器损坏或 MISO 虚焊。",
+      "eda_clues": [
+        "逻辑分析仪实测 CS 拉高时 SCLK 仍在继续翻转，或 SCLK 空闲电平与从机要求的 SPI Mode 不符"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用逻辑分析仪同步抓取 SCLK、MOSI/MISO 与 CS 三路波形，核查空闲 SCLK 电平（CPOL）及 CS 低电平窗口是否完整包覆所有 8N 个时钟脉冲。",
+          "expected_if_true": "存在 CS 提前拉高或 CPOL/CPHA 与从机规格相反，修正后立刻读出正确 JEDEC/WHO_AM_I ID。",
+          "expected_if_false": "波形时序完全符合从机规格但 MISO 仍常高/常低，转查从机供电、复位脚与焊点。"
+        }
+      ],
+      "repair": "将软件 CS 释放移至 SPI DMA/IT 完成回调（并等待 BSY 清零），并按从机数据手册统一 CPOL/CPHA。",
+      "revision": "在 SPI 驱动层集中管理片选拉低/回调释放，并为每颗片选器件显式声明 SPI Mode 常量。",
+      "verify": "单变量修正 CS 释放时机或 SPI Mode 后重抓 SCLK+CS+MISO 波形，片选包覆完整且读取器件 ID 零错误。",
+      "false_positive_guard": "多从机共享 SPI 总线时若某未选中从机 CS 悬空或误低，也会在 MISO 上发生总线冲突。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_HARDFAULT_CONTEXT",
+      "name": "Cortex-M HardFault / 总线与用法异常或 ESP32 Guru Meditation 崩溃",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "HardFault",
+        "MemManage",
+        "BusFault",
+        "UsageFault",
+        "CFSR",
+        "HFSR",
+        "Guru Meditation",
+        "LoadProhibited",
+        "死机",
+        "空指针",
+        "栈溢出"
+      ],
+      "related_components": [
+        "MCU",
+        "CPU",
+        "ESP32",
+        "STM32"
+      ],
+      "mechanism": "空指针/野指针解引用、数组越界破坏返回地址、任务/主栈溢出踩出 SRAM、未对齐访问、除零或跳转非 Thumb 地址会触发 Cortex-M HardFault（升级自 MemManage/BusFault/UsageFault）或 ESP32 Panic。解码 CFSR/HFSR/MMFAR/BFAR/PC/LR 并对照同构建 .map 符号表可精准定位故障类型与落点函数。",
+      "eda_clues": [
+        "供电与晶振平稳，但运行至特定业务步骤即停机或打印 HardFault / Guru Meditation 寄存器转储"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "采集完整崩溃寄存器（CFSR/HFSR/MMFAR/BFAR/PC/LR 或 ESP32 Backtrace）并上传同构建 .map 符号表进行地址反查，同时核查 3V3 电源轨在崩溃瞬间无跌落。",
+          "expected_if_true": "寄存器位精确指向空指针/栈溢出/非对齐等软件异常，且 .map 反查落在业务/驱动函数内，修复后复测消失。",
+          "expected_if_false": "每次崩溃 PC 随机飘移且伴随电源跌落或 Flash 读错，转向排查供电纹波与 Flash 时序配置。"
+        }
+      ],
+      "repair": "根据 CFSR/Panic 细分类型修复对应空指针判空、增大任务/主栈空间或修正越界索引与外设时钟。",
+      "revision": "在固件中保留标准化崩溃寄存器转储并随每次发布归档 .map 文件，开启栈溢出检测钩子。",
+      "verify": "单变量修复崩溃路径后进行压力回归测试，连续运行无 HardFault/Panic 发生。",
+      "false_positive_guard": "崩溃日志与 .map 符号反查仅确认异常现场，且 .map 不含源码行号；若 .map 与板上烧录固件版本不匹配，函数映射会错位。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_SLEEP_WAKEUP_SOURCE",
+      "name": "低功耗睡眠模式唤醒源未配置或引脚状态漏电导致“睡死”/电流偏大",
+      "domain": "firmware_interface",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "睡死",
+        "唤醒不了",
+        "无法唤醒",
+        "STOP模式",
+        "STANDBY",
+        "休眠电流大",
+        "低功耗",
+        "唤醒源",
+        "WKUP"
+      ],
+      "related_components": [
+        "MCU",
+        "PWR",
+        "RTC",
+        "EXTI",
+        "BATTERY"
+      ],
+      "mechanism": "进入 STOP/STANDBY 低功耗模式前未使能对应的 EXTI/WKUP/RTC 唤醒源、极性配置与外部按键/中断信号相反，导致芯片上电运行片刻即进入不可唤醒状态，外观极像硬件死机；或睡眠前未将悬空/外部上拉引脚切换为模拟输入造成毫安级隐性漏电。",
+      "eda_clues": [
+        "上电瞬间有短暂电流脉冲或启动日志，随后静态电流跌至微安级且按键/串口均无任何响应，按 NRST 可短暂恢复"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "串联电流表观察上电后电流是否跌入休眠档位，并检查固件中 HAL_PWR_Enter*Mode 前后的唤醒引脚/EXTI 极性与时钟恢复代码（STOP 唤醒后默认切回 HSI）。",
+          "expected_if_true": "临时屏蔽睡眠调用后系统持续在线不死机，且补齐正确唤醒源与唤醒后时钟重配后可稳定休眠唤醒。",
+          "expected_if_false": "屏蔽睡眠后仍随机无响应，转向排查供电、复位或 HardFault。"
+        }
+      ],
+      "repair": "核对唤醒引脚号与触发边沿极性，并在 STOP 模式唤醒后重新调用 SystemClock_Config() 恢复主频。",
+      "revision": "在低功耗 BSP 中统一维护睡眠前 IO 状态表与唤醒后时钟恢复例程。",
+      "verify": "多次休眠→外部事件唤醒循环 100% 恢复正常通信，且休眠电流符合预算。",
+      "false_positive_guard": "STOP 模式唤醒后忘记重配 PLL 主频，常表现为“醒来后串口立刻乱码”，需与时钟树故障联合排查。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_DRIVER_TIMEOUT_STUCK",
+      "name": "外设驱动超时或异常后永久卡死在 HAL_BUSY 状态未恢复",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "HAL_BUSY",
+        "HAL_TIMEOUT",
+        "驱动卡死",
+        "永远忙",
+        "偶发通信中断",
+        "拔电才恢复",
+        "状态锁死"
+      ],
+      "related_components": [
+        "MCU",
+        "I2C",
+        "SPI",
+        "UART"
+      ],
+      "mechanism": "在偶发干扰、从机短暂无响应或中断/DMA 竞态下，STM32 HAL 句柄内部 Lock 或 State 停留在 HAL_BUSY/HAL_LOCKED，若业务代码未在超时分支执行 DeInit/ReInit 或外设总线复位，后续所有调用将永久立即返回 HAL_BUSY，整机看似“偶发假死、断电重启才好”。",
+      "eda_clues": [
+        "日志首次报错后后续全部返回 HAL_BUSY，而总线示波器监测已不再发出任何时钟或起始脉冲"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在出现持续 HAL_BUSY 时同步抓取总线静态电平与日志错误码，区分是硬件从机拉死总线（如 SDA=0）还是总线空闲但主机软件句柄锁死。",
+          "expected_if_true": "总线空闲为高但主机不再发时钟，且在超时分支加入 DeInit/ReInit 恢复逻辑后可自动脱困。",
+          "expected_if_false": "总线被持续拉低，转向排查硬件从机死锁（9-clock 恢复）或短路。"
+        }
+      ],
+      "repair": "在驱动超时与错误回调中补齐外设 DeInit/ReInit、解锁句柄以及 I²C 9-clock 恢复逻辑。",
+      "revision": "为关键通信驱动设计带状态监控与自动恢复的健康看门机制。",
+      "verify": "人为短时断开/干扰从机触发超时后，恢复连接时驱动可自动回到 HAL_OK。",
+      "false_positive_guard": "切勿在不检查总线电平的情况下盲目软件复位句柄，若底层存在短路或从机拉死则会陷入无限重试。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_STATE_MACHINE_STALL",
+      "name": "业务状态机缺超时退出或竞态条件导致永久等待事件卡滞",
+      "domain": "firmware_interface",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "状态机卡死",
+        "死等",
+        "while等待",
+        "不响应",
+        "偶发卡住",
+        "竞态",
+        "标志位丢失",
+        "volatile"
+      ],
+      "related_components": [
+        "MCU",
+        "RTOS",
+        "SENSOR",
+        "UART"
+      ],
+      "mechanism": "业务状态机依赖外部应答或中断置位标志推进，但缺少超时迁移分支、共享标志漏加 volatile 被编译器优化为死循环，或在清除标志前被高优先级中断打断造成事件丢失，导致系统供电/心跳均正常但核心业务永久停滞在某一中间状态。",
+      "eda_clues": [
+        "电源轨、时钟与底层心跳正常，但结构化 JSONL 状态日志停在某一中间态后再无迁移"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "在状态机迁移与中断置位处增加结构化 JSONL 状态轨迹日志，核查死等循环条件、中断共享变量的 volatile 修饰及超时兜底路径。",
+          "expected_if_true": "日志明确停滞在特定状态或等待标志位，补齐 volatile 与超时回退后业务不再卡滞。",
+          "expected_if_false": "程序计数本身停止推进或频繁重启，转向排查 HardFault、看门狗或硬件复位。"
+        }
+      ],
+      "repair": "为中断共享状态变量补齐 volatile/原子访问，并为所有外部等待状态增加有界超时迁移分支。",
+      "revision": "采用表驱动状态机并强制每个非稳态配置最大驻留超时告警。",
+      "verify": "注入丢包/超时异常场景后状态机能按预期回退并自恢复，不再永久停滞。",
+      "false_positive_guard": "纯状态日志停滞也可能源于外部传感器确实硬件故障未发中断，须结合对应外设波形核实外部事件是否真实到达引脚。",
       "lab_escalation": null
     }
   ]

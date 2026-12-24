@@ -77,9 +77,9 @@
                 <label>项目<select id="measurementMetric">
                   <option value="voltage">电压</option><option value="resistance">阻值</option>
                   <option value="current">电流</option><option value="continuity">通断</option>
-                  <option value="uart_rx">串口接收</option><option value="other">其他备注</option>
+                  <option value="uart_rx">串口接收</option><option value="sw_retest">软件受控复测</option><option value="other">其他备注</option>
                 </select></label>
-                <label class="wide">测点<input id="measurementPoint" maxlength="120" placeholder="例如 R7-1 / EN"></label>
+                <label class="wide">测点<input id="measurementPoint" maxlength="120" placeholder="例如 R7-1 / EN / I2C1 / RCC"></label>
                 <label id="valueField">数值<input id="measurementValue" type="number" step="any" placeholder="输入读数"></label>
                 <label id="unitField">单位<select id="measurementUnit"></select></label>
                 <label class="wide" id="continuityField" hidden>通断结果<select id="continuityValue">
@@ -89,6 +89,13 @@
                   <label class="wide">接收字节（十六进制）<input id="rxHex" placeholder="55 55 55 55"></label>
                   <label>接收波特率（可选）<input id="receiverBaud" type="number" min="1" max="4000000" step="1" placeholder="9600"></label>
                   <label id="receiverField" hidden><input type="checkbox" id="onlyReceiverChanged"> 仅改接收端</label>
+                </div>
+                <div id="swRetestFields" class="wide compactGrid" hidden>
+                  <label class="wide">单变量软件修改项<input id="swChangeSummary" maxlength="240" placeholder="例如仅将 HAL_I2C 地址改为 0x50<<1"></label>
+                  <label class="wide">复测观察结果（可选）<input id="swObservedResult" maxlength="240" placeholder="例如抓到 0x50 ACK 且读回正确 ID"></label>
+                  <label class="wide">绑定复测后波形（用于闭环确认）<select id="swRetestCapture"><option value="">不绑定（仅作待验证记录）</option></select></label>
+                  <label><input type="checkbox" id="swOnlyTargetChanged"> 仅改单一软件变量</label>
+                  <label><input type="checkbox" id="swRetestPassed"> 复测恢复正常</label>
                 </div>
                 <label id="noteField" class="wide" hidden>备注<input id="measurementNote" maxlength="400">
                   <small class="warning">自由备注不作为 confirmed 依据</small>
@@ -105,7 +112,7 @@
             <div id="dropZone">
               <strong>拖入文件，或选择本地证据</strong>
               <div class="actions">
-                <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
+                <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.cpp,.hpp,.log,.jsonl,.crash,.dump,.map,.json,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
                 <label class="pick">工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
               </div>
             </div>
@@ -121,8 +128,9 @@
             <p id="pairStatus" role="status"></p>
             <ul id="filesList"></ul>
             <details class="helpNote">
-              <summary>支持格式与限制</summary>
-              <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV（首列时间需递增）、板照、PDF、固件与 TXT；每轮最多 48 MiB。</small>
+              <summary>支持格式与隐私选项</summary>
+              <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV、板照、PDF、固件（.ioc/.c/.h/.cpp/.hpp）、运行日志/崩溃转储（.log/.jsonl/.crash/.dump/.snapshot.json，自动脱敏凭据）及 .map 符号表；每轮最多 48 MiB。</small>
+              <label class="hint"><input type="checkbox" id="memoryOnlySoftware"> 固件/运行日志仅内存分析（不落盘到本机会话目录）</label>
             </details>
           </fieldset>
           <div class="reviewActions">

@@ -21,17 +21,22 @@ from . import eda_parser
 from .agent import AgentError, ReviewCancelled, retry_once
 from .evidence import (TIME_ALIASES, VALUE_ALIASES, normalize_time_unit,
                        normalize_value_unit, parse_csv_table, summarize_wave)
+from .firmware import read_firmware_snippet
 from .offline import offline_report
 from .providers import ProviderError, ScriptedProvider, build, build_auto_candidates
 from .report import markdown as report_markdown
+from .runtime import redact_sensitive_text
 from .session import SessionStore
 from .tools import EvidenceStore, ToolBox
 
 DESIGN = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2", ".esym", ".efoo"}
-FIRMWARE = {".ioc", ".c", ".h"}
+FIRMWARE = {".ioc", ".c", ".h", ".cpp", ".hpp"}
+RUNTIME_LOGS = {".log", ".jsonl"}
+CRASH_DUMPS = {".crash", ".dump"}
+SYMBOL_MAPS = {".map"}
 PHOTOS = {".jpg", ".jpeg", ".png", ".webp"}
-TEXT = {".txt"}
-FORMATS = DESIGN | FIRMWARE | PHOTOS | TEXT | {".pdf", ".csv"}
+TEXT = {".txt", ".json"}
+FORMATS = DESIGN | FIRMWARE | RUNTIME_LOGS | CRASH_DUMPS | SYMBOL_MAPS | PHOTOS | TEXT | {".pdf", ".csv"}
 LIMIT = 48 * 1024 * 1024
 MAX_FILES = 160
 MAX_IMAGES = 16
@@ -51,8 +56,21 @@ CANONICAL_M_UNITS = {
 CONTINUITY_VALUES = ("导通", "开路", "低阻导通", "高阻开路")
 METRIC_LABELS = {
     "voltage": "电压", "resistance": "阻值", "current": "电流",
-    "continuity": "通断", "uart_rx": "串口接收", "other": "备注",
+    "continuity": "通断", "uart_rx": "串口接收", "sw_retest": "软件受控复测",
+    "other": "备注",
 }
+
+
+def _parse_bool_flag(value, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in ("true", "1", "yes"):
+            return True
+        if token in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{field} 必须是布尔值（true/false）")
 
 
 def validate_measurements(entries, existing_ids=None, round_index=1):
@@ -170,10 +188,36 @@ def validate_measurements(entries, existing_ids=None, round_index=1):
                     raise ValueError("接收波特率超出有效范围（1–4000000）")
                 record["receiver_baud"] = baud_int
             if raw.get("only_receiver_changed") is not None:
-                record["only_receiver_changed"] = bool(raw.get("only_receiver_changed"))
+                record["only_receiver_changed"] = _parse_bool_flag(
+                    raw.get("only_receiver_changed"), "only_receiver_changed"
+                )
             record["verified"] = True
             baud_txt = f" @ {record['receiver_baud']} baud" if record.get("receiver_baud") else ""
             val_desc = f"串口接收 {rx_hex}{baud_txt}"
+        elif metric == "sw_retest":
+            change = str(raw.get("change_summary") or raw.get("value") or "").strip()[:240]
+            if not change:
+                raise ValueError(f"测点 {point} 的软件受控复测必须填写修改项说明")
+            only_target = (
+                _parse_bool_flag(raw.get("only_target_changed"), "only_target_changed")
+                if raw.get("only_target_changed") is not None else False
+            )
+            passed = (
+                _parse_bool_flag(raw.get("passed"), "passed")
+                if raw.get("passed") is not None else False
+            )
+            observed = str(raw.get("observed_result") or "").strip()[:240]
+            record["change_summary"] = change
+            record["only_target_changed"] = only_target
+            record["passed"] = passed
+            if observed:
+                record["observed_result"] = observed
+            record["value"] = change
+            record["unit"] = ""
+            # Only a single-variable passing retest can become verified retest evidence.
+            record["verified"] = bool(kind == "retest" and only_target and passed)
+            status_txt = "通过" if passed else "未通过"
+            val_desc = f"软件复测（{status_txt}）{change[:60]}"
         else:
             val = str(raw.get("value") or "").strip()[:400]
             if not val:
@@ -217,7 +261,7 @@ def _validate_csv_specs(raw_specs):
             entry["unit"] = VALUE_ALIASES[str(norm_v).lower()]
         task = str(spec.get("task") or "").strip()
         if task:
-            if task not in ("auto", "dc", "ripple", "uart", "i2c"):
+            if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
                 raise ValueError(f"不支持的波形分析模式：{task}")
             if task != "auto":
                 entry["task"] = task
@@ -519,14 +563,39 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
             elif ext in FIRMWARE:
                 record["kind"] = "firmware"
                 text, encoding = _decode_text(raw)
-                record["detail"] = text[:TEXT_LIMIT_CHARS]
+                redacted, _ = redact_sensitive_text(text[:TEXT_LIMIT_CHARS])
+                record["detail"] = redacted
                 if len(text) > TEXT_LIMIT_CHARS:
                     warnings.append(f"{eid} 文本摘录上限为 {TEXT_LIMIT_CHARS} 字符"
                                     f"（按字符计，当前 {len(text)} 字符，{encoding}）。")
+            elif ext in RUNTIME_LOGS or ext in CRASH_DUMPS or name.lower().endswith(".snapshot.json"):
+                if name.lower().endswith(".snapshot.json"):
+                    record["kind"] = "register_snapshot"
+                elif ext in CRASH_DUMPS:
+                    record["kind"] = "crash_dump"
+                elif ext == ".jsonl":
+                    record["kind"] = "runtime_trace"
+                else:
+                    record["kind"] = "runtime_log"
+                text, encoding = _decode_text(raw)
+                redacted, n_red = redact_sensitive_text(text[:TEXT_LIMIT_CHARS])
+                record["detail"] = redacted
+                if n_red:
+                    warnings.append(f"{eid} 检测到 {n_red} 处敏感凭据字段，已在摘要与模型上下文中自动脱敏。")
+                if len(text) > TEXT_LIMIT_CHARS:
+                    warnings.append(f"{eid} 运行日志摘录上限为 {TEXT_LIMIT_CHARS} 字符"
+                                    f"（当前 {len(text)} 字符，{encoding}；完整扫描由 analyze_runtime 执行）。")
+            elif ext in SYMBOL_MAPS:
+                record["kind"] = "symbol_map"
+                text, encoding = _decode_text(raw)
+                record["detail"] = f"链接符号表 {name}（{len(text.splitlines())} 行，{encoding}；由 analyze_runtime 按需反查函数区间）"
             else:
                 record["kind"] = "text"
                 text, encoding = _decode_text(raw)
-                record["detail"] = text[:TEXT_LIMIT_CHARS]
+                redacted, n_red = redact_sensitive_text(text[:TEXT_LIMIT_CHARS])
+                record["detail"] = redacted
+                if n_red:
+                    warnings.append(f"{eid} 检测到 {n_red} 处敏感凭据字段，已在摘要与模型上下文中自动脱敏。")
                 if len(text) > TEXT_LIMIT_CHARS:
                     warnings.append(f"{eid} 文本摘录上限为 {TEXT_LIMIT_CHARS} 字符"
                                     f"（按字符计，当前 {len(text)} 字符，{encoding}）。")
@@ -560,6 +629,7 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                   if k in ("id", "kind", "metric", "point", "value", "unit", "value_V",
                            "value_ohm", "value_A", "condition", "check_id", "check_round",
                            "rx_hex", "receiver_baud", "only_receiver_changed",
+                           "change_summary", "only_target_changed", "passed", "observed_result",
                            "capture_sha256", "note", "round") and v not in (None, "")}
         if stale:
             detail["stale"] = True
@@ -684,9 +754,21 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     merged_measurements.extend(validated_new_m)
     active_measurements = [m for m in merged_measurements if m.get("active", True)]
 
+    memory_only_software = bool(data.get("memory_only_software", False))
+    skipped_sw_persist = []
+    memory_only_shas: list[str] = []
     round_record = session.new_round(description)
     round_record["measurements"] = validated_new_m
     for name, raw in files:
+        ext_f = PurePosixPath(name).suffix.lower()
+        is_sw_privacy = (
+            ext_f in (FIRMWARE | RUNTIME_LOGS | CRASH_DUMPS | SYMBOL_MAPS | TEXT)
+            or name.lower().endswith(".snapshot.json")
+        )
+        if memory_only_software and is_sw_privacy:
+            skipped_sw_persist.append(name)
+            memory_only_shas.append(hashlib.sha256(raw).hexdigest())
+            continue
         session.attach(name, raw, round_record["round"])
 
     # Persist plugin board identities and CSV overrides across rounds so a page
@@ -723,6 +805,11 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     evidence, images, warnings, evidence_store, ir = prepare(
         description, merged, data.get("pages", ""), regions, pdf_pages, persisted_meta,
         measurements=active_measurements, csv_specs=persisted_csv_specs)
+    if skipped_sw_persist:
+        warnings.append(
+            "已启用「软件证据仅内存分析」，以下固件/日志未落盘保存："
+            + "、".join(skipped_sw_persist[:8])
+        )
     if session.state.get("source") == "synthetic":
         warnings.append("本会话使用模拟演示数据（source=synthetic），仅用于流程演示与软件复算，不代表真实板件实测。")
     for item in evidence_store.items.values():
@@ -843,10 +930,31 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
                    "data": base64.b64encode(item["raw"]).decode("ascii")}
                   for item in evidence_store.items.values()
                   if "-ROI-" in item["id"] and item.get("raw")]
+    software_snippets = {}
+    _snippet_kinds = ("firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot")
+    for hyp in report.get("hypotheses") or ():
+        for sw in (hyp.get("location") or {}).get("software") or ():
+            eid = sw.get("evidence_id")
+            ln0 = sw.get("line_start")
+            ln1 = sw.get("line_end", ln0)
+            key = f"{eid}:{ln0}-{ln1}"
+            if key in software_snippets or eid not in evidence_store.items:
+                continue
+            item_s = evidence_store.items[eid]
+            if not item_s.get("raw") or item_s.get("kind") not in _snippet_kinds:
+                continue
+            software_snippets[key] = read_firmware_snippet(
+                eid, item_s["name"], item_s["raw"],
+                start_line=max(1, int(ln0) - 4),
+                end_line=int(ln1) + 4,
+                max_lines=24,
+            )
     return {
         "session_id": session.id, "round": round_record["round"], "engine": engine,
         "report": report, "evidence": cards, "warnings": warnings,
         "trace": outcome["trace"], "roi_images": roi_images,
+        "software_snippets": software_snippets,
+        "memory_only_shas": list(dict.fromkeys(memory_only_shas)),
         "overview": ir.overview() if ir is not None else None,
         "consistency": consistency_summary,
         "markdown": md_text,
