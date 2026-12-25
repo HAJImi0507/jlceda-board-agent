@@ -30,13 +30,18 @@ from .session import SessionStore
 from .tools import EvidenceStore, ToolBox
 
 DESIGN = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2", ".esym", ".efoo"}
-FIRMWARE = {".ioc", ".c", ".h", ".cpp", ".hpp"}
+FIRMWARE = {".ioc", ".c", ".h", ".cpp", ".hpp", ".ino", ".ld", ".dts", ".dtsi", ".conf", ".ini"}
+FIRMWARE_FILENAMES = {"sdkconfig"}
 RUNTIME_LOGS = {".log", ".jsonl"}
 CRASH_DUMPS = {".crash", ".dump"}
 SYMBOL_MAPS = {".map"}
 PHOTOS = {".jpg", ".jpeg", ".png", ".webp"}
 TEXT = {".txt", ".json"}
 FORMATS = DESIGN | FIRMWARE | RUNTIME_LOGS | CRASH_DUMPS | SYMBOL_MAPS | PHOTOS | TEXT | {".pdf", ".csv"}
+_TXT_RUNTIME_LOG_HINT = re.compile(
+    r"\b(?:SYSTEM\s+BOOT|CFSR|HFSR|HardFault|Guru\s+Meditation|HAL_ERROR|HAL_BUSY|HAL_TIMEOUT|IWDGRST|BORRST|RCC_CSR|RCC_RSR|Stack\s+overflow|Task\s+watchdog|configASSERT|VTOR|FLASH_SR|CAN_ESR|BUS_OFF|USBD_FAIL|HighWaterMark|MCAUSE|MEPC)\b",
+    re.I,
+)
 LIMIT = 48 * 1024 * 1024
 MAX_FILES = 160
 MAX_IMAGES = 16
@@ -261,7 +266,7 @@ def _validate_csv_specs(raw_specs):
             entry["unit"] = VALUE_ALIASES[str(norm_v).lower()]
         task = str(spec.get("task") or "").strip()
         if task:
-            if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
+            if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
                 raise ValueError(f"不支持的波形分析模式：{task}")
             if task != "auto":
                 entry["task"] = task
@@ -347,7 +352,7 @@ def uploads(entries):
                         continue
                     inner = PurePosixPath(member.filename)
                     inner_ext = inner.suffix.lower()
-                    if inner_ext not in FORMATS:
+                    if inner_ext not in FORMATS and inner.name.lower() not in FIRMWARE_FILENAMES:
                         skipped.append(f"{name}/{member.filename}")
                         continue
                     if member.file_size > LIMIT - total or len(result) >= MAX_FILES:
@@ -364,7 +369,7 @@ def uploads(entries):
             if uncompressed > LIMIT - total:
                 raise ValueError(f"{name} 解压后超过 48 MiB 预算（{uncompressed} 字节）")
             add(name, raw, charged_size=max(len(raw), uncompressed))
-        elif ext in FORMATS:
+        elif ext in FORMATS or PurePosixPath(name).name.lower() in FIRMWARE_FILENAMES:
             add(name, raw)
         else:
             raise ValueError("不支持的附件格式：" + name)
@@ -560,11 +565,13 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                 if record["detail"]["missing_units"]:
                     warnings.append(f"{eid} 的列名缺少单位，"
                                     "analyze_waveform 会返回 missing_units 而不输出数值；可在附件下方补选单位。")
-            elif ext in FIRMWARE:
+            elif ext in FIRMWARE or PurePosixPath(name).name.lower() in FIRMWARE_FILENAMES:
                 record["kind"] = "firmware"
                 text, encoding = _decode_text(raw)
-                redacted, _ = redact_sensitive_text(text[:TEXT_LIMIT_CHARS])
+                redacted, n_red = redact_sensitive_text(text[:TEXT_LIMIT_CHARS])
                 record["detail"] = redacted
+                if n_red:
+                    warnings.append(f"{eid} 检测到 {n_red} 处敏感凭据字段，已在摘要与模型上下文中自动脱敏。")
                 if len(text) > TEXT_LIMIT_CHARS:
                     warnings.append(f"{eid} 文本摘录上限为 {TEXT_LIMIT_CHARS} 字符"
                                     f"（按字符计，当前 {len(text)} 字符，{encoding}）。")
@@ -590,9 +597,14 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
                 text, encoding = _decode_text(raw)
                 record["detail"] = f"链接符号表 {name}（{len(text.splitlines())} 行，{encoding}；由 analyze_runtime 按需反查函数区间）"
             else:
-                record["kind"] = "text"
                 text, encoding = _decode_text(raw)
                 redacted, n_red = redact_sensitive_text(text[:TEXT_LIMIT_CHARS])
+                # Auto-promote .txt files containing runtime/crash/RTOS signatures to runtime_log
+                # so location.software validation and read-only snippet slicing work seamlessly!
+                if ext == ".txt" and _TXT_RUNTIME_LOG_HINT.search(redacted):
+                    record["kind"] = "runtime_log"
+                else:
+                    record["kind"] = "text"
                 record["detail"] = redacted
                 if n_red:
                     warnings.append(f"{eid} 检测到 {n_red} 处敏感凭据字段，已在摘要与模型上下文中自动脱敏。")

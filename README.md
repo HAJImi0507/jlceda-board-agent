@@ -6,7 +6,7 @@
 
 板子打回来不工作——**串口明明配了 115200 却全是乱码？I²C 读传感器返回 NACK 或总线锁死？Buck 输出没电或纹波飙高？**
 
-直接把 **嘉立创 EDA 专业版工程（`.epro`/`.epro2`/`.eprj3`/`.esch2`/`.epcb2`）** + **主流示波器/逻辑分析仪原生 CSV（Rigol / Siglent / Tektronix / Keysight / Saleae / PulseView）** + **板照 / 固件配置** 拖进 Board Agent，它会自主调用 **7 个严格只读的确定性硬件工具与 68 类故障知识库** 反推漏件、虚焊、上升时间过慢与引脚配置错误，给出带 SHA-256 证据索引、严格区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的报告，并支持一键**反向高亮定位回嘉立创 EDA**。内置 3 个可离线复算的模拟验证案例，无需 API Key 即可开箱体验。
+直接把 **嘉立创 EDA 专业版工程（`.epro`/`.epro2`/`.eprj3`/`.esch2`/`.epcb2`）** + **主流示波器/逻辑分析仪原生 CSV（Rigol / Siglent / Tektronix / Keysight / Saleae / PulseView）** + **板照 / 多平台固件与链接脚本（STM32 HAL/LL / ESP32 ESP-IDF / Arduino / Zephyr `.ioc/.c/.h/.ino/.ld/.dts/.conf`） / 运行日志与崩溃转储（`.log/.jsonl/.crash/.dump/.snapshot.json/.map`）** 拖进 Board Agent，它会自主调用 **9 个严格只读的确定性软硬联合工具与 92 类故障知识库** 反推漏件、虚焊、上升时间过慢、引脚/时钟/地址移位、看门狗 vs 欠压、HardFault/ESP32 RISC-V Panic/RTOS 栈溢出、ESP32 Strapping 脚冲突、Bootloader VTOR 偏移与 CAN/RS485/USB 软硬错配，给出带 SHA-256 证据索引、严格区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的报告，并支持一键**反向高亮定位回嘉立创 EDA**。内置 3 个可离线复算的模拟验证案例（A/B/C）与 6 个软硬联合验证案例（D/E/F1/F2/G/H），无需 API Key 即可开箱体验。
 
 一核四端：CLI、`/examples` 示例页、首页自由上传与标准 **MCP Server**（`python -X utf8 -m board_agent.mcp_server`）共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
 CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
@@ -32,9 +32,9 @@ board-agent-mcp --root .         # 启动零依赖 MCP Server（图片 ROI 裁�
 > `uvx --with "Pillow>=10,<14" --with "PyMuPDF>=1.24.3,<3" --from git+https://github.com/HAJImi0507/jlceda-board-agent.git board-agent-web --open`
 > *(注：全局安装态不包含第三方参考 `.epro` 示例工程，如需体验内置三案例请克隆完整仓库运行。)*
 
-打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、固件配置（`.ioc`/`.c`/`.h`），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
+打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、多平台固件与链接脚本（`.ioc`/`.c`/`.h`/`.cpp`/`.hpp`/`.ino`/`.ld`/`.dts`/`.dtsi`/`.conf`/`.ini`）、运行日志/崩溃转储/符号表（`.log`/`.jsonl`/`.crash`/`.dump`/`.snapshot.json`/`.map`，自动脱敏凭据且可选仅内存不落盘），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
 
-- CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`），并自动兼容 **Rigol（含 `Sequence/Start/Increment` 时间重建）、Siglent、Tektronix（含 5 列并排导出）、Keysight、Saleae Logic 2、PulseView/sigrok** 原生导出格式；支持 **DC / 纹波 / UART / I²C**（30%–70% 上升时间、死锁检测与双通道帧解码）。列名、单位行或仪器元信息缺单位时，工具返回 `missing_units` 而不输出任何数值。
+- CSV 首列为递增时间，列名带单位（如 `time_us`、`out_mV`），并自动兼容 **Rigol（含 `Sequence/Start/Increment` 时间重建）、Siglent、Tektronix（含 5 列并排导出）、Keysight、Saleae Logic 2、PulseView/sigrok** 原生导出格式；支持 **DC / 纹波 / UART / I²C / SPI / PWM / 复位与电源轨 / CAN / RS485 / USB**（含 I²C 30%–70% 上升时间与帧解码、SPI CPOL/CS 提前拉高、RS485 DE 提前拉低、CAN 差分极性与速率、USB D+/D- 上拉与极性、NRST 周期复位与欠压对照）。列名、单位行或仪器元信息缺单位时，工具返回 `missing_units` 而不输出任何数值。
 - 图片可在预览上拖拽框选 ROI；PDF 可逐份填写页码（`pdf_pages`），不填默认前 4 页。
 - 点击「分析故障」后，右侧实时显示 Agent 的工具调用轨迹（SSE）。报告卡片区分状态徽章与置信度，可导出 Markdown 报告和 JSON 证据包。
 - 「模型与后端」抽屉可切换 `自动 / DeepSeek Harness / OpenAI 兼容 API / Gemini API / 离线确定性模式`，并内置连通性测试。API Key 默认只保存在页面内存中，仅在主动勾选「记住配置」时保存在本机浏览器 `localStorage`（随时可一键清除）；切换不同 OpenAI 兼容厂商预设时会自动清空原密钥以防误发。
@@ -67,7 +67,7 @@ python -X utf8 scripts/build_eext.py --check  # 只核验
 
 ## 接入 MCP Server（供其他 AI Agent / IDE 调用）
 
-Board Agent 提供零第三方依赖启动的标准 **MCP Server**（JSON-RPC 2.0 over stdio，支持换行分隔与 `Content-Length` 两种帧格式；注：仅图片 ROI 裁剪工具 `inspect_image_roi` 需要 Pillow），可将嘉立创 EDA 工程解析、网络拓扑追踪、原理图↔PCB 一致性核对、仪器原生 CSV / I²C / UART / 纹波分析、固件引脚核对、ROI 裁剪与 68 类故障知识库直接暴露给 Claude Code、Cursor、Antigravity 等支持 MCP 的客户端：
+Board Agent 提供零第三方依赖启动的标准 **MCP Server**（JSON-RPC 2.0 over stdio，支持换行分隔与 `Content-Length` 两种帧格式；注：仅图片 ROI 裁剪工具 `inspect_image_roi` 需要 Pillow），可将嘉立创 EDA 工程解析、网络拓扑追踪、原理图↔PCB 一致性核对、仪器原生 CSV 全协议波形分析（DC/纹波/UART/I²C/SPI/PWM/复位/CAN/RS485/USB）、多平台固件与运行态/崩溃/.map 联合诊断、ROI 裁剪与 92 类故障知识库直接暴露给 Claude Code、Cursor、Antigravity 等支持 MCP 的客户端：
 
 ```powershell
 python -X utf8 -m board_agent.mcp_server
@@ -86,7 +86,7 @@ MCP 客户端配置示例（`mcpServers`）：
 }
 ```
 
-共暴露 9 个只读工具（`load_eda_project`、`load_evidence_file` + 7 个确定性硬件分析与知识库工具，均标记 `readOnlyHint: true`）与 2 个只读资源（`board-agent://knowledge/catalog`、`board-agent://session/overview`）。
+共暴露 11 个只读工具（`load_eda_project`、`load_evidence_file` + 9 个确定性软硬联合分析与知识库工具，均标记 `readOnlyHint: true`）与 2 个只读资源（`board-agent://knowledge/catalog`、`board-agent://session/overview`）。
 
 ## 运行串口示例
 
@@ -129,7 +129,7 @@ python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.jso
 
 模型输出必须通过后端 Schema 校验：summary 非空、hypotheses 0..4 项、category/status/confidence 属于枚举、checks 1..4 条、证据编号必须存在于本轮证据表（含工具在循环中新建的 ROI 证据）。`location` 里的 `ref`/`pin`/`net`/`document_uuid`/`object_ids` 必须在同一块板的同一对象上，跨板定位直接拒绝。标为 `confirmed` 的候选必须引用至少一项非 E0 且非纯静态设计文件的实测/对照/复测证据，否则自动降级为 `hypothesis`；顶层 `conclusion_status` 由后端按校验后的候选推导，没有任何 `confirmed` 候选时不会保留 `confirmed`。校验不通过时最多要求模型修正一次，仍不通过则回退到确定性离线报告。
 
-模型后端通过 `board_agent/model_driver.cjs` 替换默认 runner 并显式传入空工具列表，模型进程没有任何宿主工具；七个只读硬件与知识库工具全部由 Python 执行，单轮工具调用总数上限 12 次。
+模型后端通过 `board_agent/model_driver.cjs` 替换默认 runner 并显式传入空工具列表，模型进程没有任何宿主工具；九个只读软硬联合分析与知识库工具全部由 Python 执行，单轮工具调用总数上限 12 次。
 
 安全边界：DSH 启动器只从服务端环境变量、`PATH` 与固定回退路径解析，HTTP 请求体不能指定可执行文件；自定义 API Base 不会复用服务器环境变量里的 API Key；Gemini 密钥走 `x-goog-api-key` 请求头，不出现在 URL；所有写入响应与会话文件的错误信息都会做密钥脱敏。
 
@@ -141,7 +141,7 @@ python -X utf8 -m unittest -v
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 232 项全部通过（集中于 `tests/`，不依赖本机 DSH 安装，覆盖解析、9 个只读工具、仪器原生 CSV 与 I²C/SPI/PWM/复位波形分析、STM32 固件与 HardFault/ESP32/.map 运行态联合诊断、82 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 247 项全部通过（集中于 `tests/`，不依赖本机 DSH 安装，覆盖解析、9 个只读工具、仪器原生 CSV 与 I²C/SPI/PWM/复位/CAN/RS485/USB 波形分析、多平台固件（STM32 HAL/LL、ESP32、Arduino、Zephyr、.ld）与 HardFault/ESP32 RISC-V/RTOS/VTOR/Flash/.map 运行态联合诊断、92 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
 | **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext`（v0.2.1，含图标/README/CHANGELOG）与 `board_agent/bundled/board-agent.eext` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |
@@ -155,8 +155,8 @@ python -X utf8 -m unittest -v
 
 | 接入方式 / 厂商 | 接入配置 | 已验证状态与复现方式 |
 |---|---|---|
-| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（232 项全绿）及案例 A/B/C/D/E/F1/F2 全部复算 |
-| **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 7 个只读硬件与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
+| **离线确定性基线**（零外部依赖） | `--offline` 或网页选「离线确定性模式」 | ✅ 已实测通过：`python -X utf8 -m unittest -v`（247 项全绿）及案例 A/B/C/D/E/F1/F2/G/H 全部复算 |
+| **DeepSeek Harness (`dsh`)** | 本机 `dsh`（通过 `model_driver.cjs` 显式传 `tools: []`，仅允许 Python 执行 9 个只读软硬联合与知识库工具） | ✅ 驱动与协议已接入（实际模型名及版本自动记录在每份报告的 `model_trace` 中） |
 | **OpenAI 兼容多模态 API** | 环境变量或网页抽屉填写 `BOARD_AGENT_API_BASE` / `BOARD_AGENT_API_KEY` / `BOARD_AGENT_MODEL`（支持 DeepSeek / OpenAI / OpenRouter / 硅基流动 / Ollama） | ✅ 协议与原生 Tool Calling 已实现并通过模拟端到端回归（`tests/test_agent_loop.py`、`tests/test_audit_regression.py`） |
 | **Google Gemini API** | 环境变量或网页抽屉填写 `GEMINI_API_KEY` / `BOARD_AGENT_GEMINI_MODEL`（通过 `x-goog-api-key` 请求头鉴权） | ✅ 协议与原生 Function Calling 已实现并通过模拟端到端回归 |
 

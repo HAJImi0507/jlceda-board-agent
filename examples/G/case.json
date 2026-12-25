@@ -1,0 +1,18 @@
+{
+  "id": "G",
+  "runner": "intake_upload",
+  "source": "synthetic",
+  "title": "案例 G · RS485 半双工帧尾丢字节（DE 提前拉低）",
+  "board": "STM32F103C8T6 最小系统板（模拟 RS485 收发器外设）",
+  "symptom": "RS485 发送 Modbus 帧时从机频繁报 CRC 错误且丢失最后一个字节，硬件 A/B 接线与 120 Ω 终端电阻均已核对正常。",
+  "files": {
+    "firmware": "rs485.c",
+    "before_wave": "rs485_before.csv",
+    "after_wave": "rs485_after.csv"
+  },
+  "expected": {
+    "before_rule": "FW_RS485_DE_TIMING",
+    "before_confirmed": false,
+    "after_confirmed": true
+  }
+}

@@ -34,6 +34,8 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?i)(\b[A-Za-z0-9_.-]*" + _SECRET_KEY_ALT + r"\b\s*[:=]\s*)([^\s,;\"']+)"), r"\1***"),
     # HTTP Authorization tokens
     (re.compile(r"(?i)((?:Bearer|Basic)\s+)([A-Za-z0-9._\-+/=]{6,})"), r"\1***"),
+    # Arduino / ESP WiFi.begin("ssid", "password") credential call
+    (re.compile(r'(?i)(\bWiFi\d*\.begin\s*\(\s*"[^"]*"\s*,\s*")([^"]+)(")'), r"\1***\3"),
 )
 
 _BOOT_RE = re.compile(r"\b(?:BOOT|SYSTEM\s+BOOT|POWER[- ]?ON|MCU\s+START|rst:0x[0-9a-f]+|ets\s+[A-Z][a-z]{2})\b", re.I)
@@ -67,7 +69,8 @@ _UART_BAUD_LOG_RE = re.compile(
     re.I,
 )
 _HEX_REG_RE = re.compile(
-    r"\b(CFSR|HFSR|MMFAR|BFAR|AFSR|DFSR|SHCSR|PC|LR|SP|MSP|PSP|PSR|XPSR|R0|R1|R2|R3|R12|EXCVADDR|EXCCAUSE|A0|RCC_CSR)\b\s*[:=]\s*(?:0[xX])?([0-9a-fA-F]{4,8})\b",
+    r"\b(CFSR|HFSR|MMFAR|BFAR|AFSR|DFSR|SHCSR|PC|LR|SP|MSP|PSP|PSR|XPSR|R0|R1|R2|R3|R12|EXCVADDR|A0|RCC_CSR|RCC_RSR|SCB_VTOR|VTOR|FLASH_SR|CAN_ESR|MEPC|MTVAL|RA)\b\s*[:=]\s*(?:0[xX])?([0-9a-fA-F]{4,8})\b"
+    r"|\b(EXCCAUSE|MCAUSE)\b\s*[:=]\s*(?:0[xX])?([0-9a-fA-F]{1,8})\b",
     re.I,
 )
 _ESP32_PANIC_RE = re.compile(
@@ -78,6 +81,49 @@ _ESP32_RST_RE = re.compile(r"\brst\s*:\s*(0x[0-9a-fA-F]+)\s*\(([A-Z0-9_]+)\)", r
 _ESP32_BACKTRACE_RE = re.compile(r"\bBacktrace\s*:\s*((?:0x[0-9a-fA-F]+:0x[0-9a-fA-F]+\s*)+)", re.I)
 _TS_PREFIX_RE = re.compile(
     r"^\s*\[\s*(\d+(?:\.\d+)?)\s*(ms|s|us|µs)?\s*\]",
+    re.I,
+)
+# Stage 3 (P2) runtime patterns: RTOS, state machine, Flash/EEPROM, CAN/RS485/USB
+_RTOS_STACK_OVERFLOW_RE = re.compile(
+    r"(?:stack\s+overflow\s+(?:in\s+task\s+|detected(?:\s+in\s+task)?\s*)?|vApplicationStackOverflowHook\s*\(\s*)([A-Za-z0-9_.-]+)?",
+    re.I,
+)
+_RTOS_HWM_RE = re.compile(
+    r"(?:task\s*[:=]?\s*([A-Za-z0-9_.-]+).*?)?(?:HighWaterMark|hwm|stack[_\s]free)\s*[:=]\s*(\d+)\b",
+    re.I,
+)
+_RTOS_TASK_WDT_RE = re.compile(
+    r"(?:Task\s+watchdog\s+got\s+triggered|task_wdt.*?did\s+not\s+reset\s+the\s+watchdog)(?:.*?:\s*([A-Za-z0-9_, .-]+))?",
+    re.I,
+)
+_RTOS_ISR_PRIO_ASSERT_RE = re.compile(
+    r"(?:ucMaxSysCallPriority|vPortValidateInterruptPriority|configASSERT.*?(?:priority|port\.c))",
+    re.I,
+)
+_RTOS_DEADLOCK_RE = re.compile(
+    r"\b(mutex\s+timeout|deadlock|priority\s+inversion|semaphore\s+timeout)\b",
+    re.I,
+)
+_STATE_TEXT_RE = re.compile(
+    r"\b(?:state|fsm_state)\s*[:=]\s*([A-Za-z0-9_.-]+)(?:.*?(?:wait(?:ing_for)?)\s*[:=]\s*([A-Za-z0-9_.-]+))?",
+    re.I,
+)
+_FLASH_ERR_RE = re.compile(
+    r"\b(PGERR|WRPRTERR|PGSERR|PGPERR|PGAERR|FLASH_ERROR|eeprom\s+(?:write\s+)?nack|nvs\s+corrupt|flash\s+(?:write|erase)\s+fail)\b"
+    r"|\b(?:flash|eeprom|nvs|sector|page|config|param)[^\n]{0,40}\b(CRC\s+mismatch|magic\s+invalid|0xFFFFFFFF)\b"
+    r"|\b(CRC\s+mismatch|magic\s+invalid|0xFFFFFFFF)\b[^\n]{0,40}\b(?:flash|eeprom|nvs|sector|page|config|param)\b",
+    re.I,
+)
+_CAN_ERR_RE = re.compile(
+    r"\b(CAN\d*\s+.*?(?:BUS[_\s-]?OFF|BOFF|EPVF|EWG|ACK\s+err|stuff\s+err|error\s+passive)|HAL_CAN_ERROR_[A-Z0-9_]+|BUS[_\s-]?OFF|TEC\s*=\s*(\d+))",
+    re.I,
+)
+_USB_ERR_RE = re.compile(
+    r"\b(USBD_FAIL|PCD_ERROR|USB\s+.*?(?:enum(?:eration)?\s+fail|device\s+descriptor|not\s+recognized|overcurrent|suspend\s+stuck))\b",
+    re.I,
+)
+_RS485_ERR_RE = re.compile(
+    r"\b(RS485\s+.*?(?:CRC\s+err|frame\s+truncat|framing\s+err|tail\s+byte\s+lost|short\s+frame|missing\s+last\s+byte))\b",
     re.I,
 )
 
@@ -121,6 +167,58 @@ _STM32_RCC_CSR_BITS = (
     (1 << 30, "WWDGRSTF"),
     (1 << 31, "LPWRRSTF"),
 )
+# STM32H7 RCC_RSR reset status register bit masks
+_STM32H7_RCC_RSR_BITS = (
+    (1 << 21, "BORRSTF"),
+    (1 << 22, "PINRSTF"),
+    (1 << 23, "PORRSTF"),
+    (1 << 24, "SFTRSTF"),
+    (1 << 26, "IWDG1RSTF"),
+    (1 << 28, "WWDG1RSTF"),
+    (1 << 30, "LPWRRSTF"),
+)
+# RISC-V standard synchronous exception codes (ESP32-C3 / C6 / CH32V)
+_RISCV_MCAUSE_EXCEPTIONS = {
+    0: ("INST_ADDR_MISALIGNED", "指令地址未对齐异常"),
+    1: ("INST_ACCESS_FAULT", "指令访问错误（从不可执行区取指）"),
+    2: ("ILLEGAL_INSTRUCTION", "非法指令（常见于函数指针损坏或跳入擦除 Flash 区）"),
+    3: ("BREAKPOINT", "调试断点异常"),
+    4: ("LOAD_ADDR_MISALIGNED", "数据加载地址未对齐"),
+    5: ("LOAD_ACCESS_FAULT", "数据加载访问错误（空指针/非法外设地址读）"),
+    6: ("STORE_ADDR_MISALIGNED", "数据存储地址未对齐"),
+    7: ("STORE_ACCESS_FAULT", "数据存储访问错误（空指针/越界写或只读区写）"),
+}
+
+
+def decode_riscv_fault(registers: dict[str, int]) -> dict | None:
+    """Deterministically decode RISC-V MEPC/MCAUSE/MTVAL/RA panic registers (ESP32-C3/C6)."""
+    norm = {k.upper(): int(v) for k, v in registers.items() if isinstance(v, int)}
+    if "MCAUSE" not in norm:
+        return None
+    mcause = norm["MCAUSE"]
+    is_irq = bool(mcause & 0x80000000)
+    code = mcause & 0x7FFFFFFF
+    if is_irq:
+        return None
+    exc_name, exc_desc = _RISCV_MCAUSE_EXCEPTIONS.get(
+        code, (f"EXC_{code}", f"RISC-V 同步异常码 {code}")
+    )
+    out: dict = {
+        "architecture": "riscv",
+        "mcause_hex": f"0x{mcause:08X}",
+        "exception_code": code,
+        "exception_name": exc_name,
+        "meaning": exc_desc,
+    }
+    if "MEPC" in norm:
+        out["mepc"] = norm["MEPC"]
+        out["mepc_hex"] = f"0x{norm['MEPC']:08X}"
+    if "MTVAL" in norm:
+        out["mtval_hex"] = f"0x{norm['MTVAL']:08X}"
+    if "RA" in norm:
+        out["ra"] = norm["RA"]
+        out["ra_hex"] = f"0x{norm['RA']:08X}"
+    return out
 
 # GNU ld & Keil ARMCC .map patterns
 _GCC_SECTION_RE = re.compile(
@@ -220,6 +318,7 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
     current_sec_end: int | None = None
     current_obj: str = ""
     fmt = "unknown"
+    vector_table_addr: int | None = None
 
     for line in scan_lines:
         m_keil = _KEIL_SYMBOL_RE.match(line)
@@ -229,6 +328,8 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
             addr = int(m_keil.group(2), 16) & ~1  # Clear Thumb bit
             size = int(m_keil.group(3))
             obj = m_keil.group(4)
+            if name in ("__Vectors", "g_pfnVectors") and vector_table_addr is None and addr > 0:
+                vector_table_addr = addr
             if (addr, name) not in seen and addr > 0:
                 seen.add((addr, name))
                 symbols.append({
@@ -246,6 +347,8 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
             obj = m_sec.group(4).strip()[:120]
             current_sec_end = addr + size if size > 0 else None
             current_obj = obj
+            if ".isr_vector" in line and vector_table_addr is None and addr > 0:
+                vector_table_addr = addr
             if sec_sym and size > 0 and addr > 0 and (addr, sec_sym) not in seen:
                 seen.add((addr, sec_sym))
                 symbols.append({
@@ -259,6 +362,8 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
             fmt = "gnu_ld"
             addr = int(m_sym.group(1), 16)
             name = m_sym.group(2)
+            if name in ("g_pfnVectors", "__Vectors", "_isr_vector") and vector_table_addr is None and addr > 0:
+                vector_table_addr = addr
             if addr > 0 and addr < current_sec_end and (addr, name) not in seen:
                 seen.add((addr, name))
                 symbols.append({
@@ -276,6 +381,8 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
         "truncated": truncated,
         "symbol_count": len(symbols),
         "symbols": symbols,
+        "vector_table_addr": vector_table_addr,
+        "vector_table_addr_hex": f"0x{vector_table_addr:08X}" if vector_table_addr is not None else None,
         "source_line_available": False,
         "note": "符号表仅提供链接地址到函数/对象符号区间映射，不含 DWARF 调试行号，绝不推算或伪造源码行号。",
     }
@@ -396,6 +503,11 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
     register_lines: dict[str, int] = {}
     esp32_panics: list[dict] = []
     backtrace_addrs: list[dict] = []
+    # Stage 3 (P2) runtime structures
+    rtos_events: list[dict] = []
+    state_history: list[dict] = []
+    flash_eeprom_errors: list[dict] = []
+    bus_errors: list[dict] = []
 
     def _add_unique(lst: list[str], val: str | None):
         if val and val not in lst:
@@ -413,7 +525,9 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                     if not isinstance(rk, str):
                         continue
                     rk_up = rk.strip().upper()
-                    if rk_up in ("CFSR", "HFSR", "MMFAR", "BFAR", "AFSR", "PC", "LR", "SP", "MSP", "PSP", "PSR", "XPSR", "RCC_CSR"):
+                    if rk_up == "SCB_VTOR":
+                        rk_up = "VTOR"
+                    if rk_up in ("CFSR", "HFSR", "MMFAR", "BFAR", "AFSR", "PC", "LR", "SP", "MSP", "PSP", "PSR", "XPSR", "RCC_CSR", "RCC_RSR", "VTOR", "FLASH_SR", "CAN_ESR", "MEPC", "MCAUSE", "MTVAL", "RA"):
                         rk_ln = _find_json_key_line(all_lines, rk)
                         if isinstance(rv, int) and not isinstance(rv, bool):
                             extracted_registers[rk_up] = rv
@@ -430,6 +544,12 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                     for bit_mask, flag_name in _STM32_RCC_CSR_BITS:
                         if csr_val & bit_mask:
                             reset_causes.append({"cause": flag_name, "line": csr_ln, "source": "snapshot"})
+                if "RCC_RSR" in extracted_registers:
+                    rsr_val = extracted_registers["RCC_RSR"]
+                    rsr_ln = register_lines.get("RCC_RSR", 1)
+                    for bit_mask, flag_name in _STM32H7_RCC_RSR_BITS:
+                        if rsr_val & bit_mask:
+                            reset_causes.append({"cause": flag_name, "line": rsr_ln, "source": "snapshot_h7"})
                 if isinstance(snap.get("reset_cause"), str) and snap["reset_cause"].strip():
                     reset_causes.append({
                         "cause": snap["reset_cause"].strip().upper(),
@@ -517,6 +637,41 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                         errors.append(rec)
                 if ev_type == "fault":
                     faults.append(rec)
+            # Stage 3 JSONL events: RTOS, state machine, Flash/EEPROM, CAN/RS485/USB
+            cur_run_id = str(obj["run_id"]).strip() if isinstance(obj.get("run_id"), str) and obj["run_id"].strip() else None
+            if ev_type in ("boot", "reset", "startup"):
+                state_history.append({"line": line_no, "state": "__BOOT_BOUNDARY__", "run_id": cur_run_id})
+            if ev_type in ("rtos_stack_overflow", "rtos_wdt", "rtos_deadlock", "rtos_assert"):
+                raw_task = obj.get("task")
+                norm_task = raw_task.strip() if isinstance(raw_task, str) and raw_task.strip() else None
+                raw_hwm = obj.get("high_water_mark")
+                norm_hwm = raw_hwm if isinstance(raw_hwm, int) and not isinstance(raw_hwm, bool) else None
+                rtos_events.append({
+                    "line": line_no, "type": ev_type,
+                    "task": norm_task, "high_water_mark": norm_hwm,
+                    "detail": str(obj.get("message") or obj.get("detail") or "")[:160], **t_info,
+                })
+            if ev_type in ("state_transition", "state_wait", "state") or obj.get("state"):
+                st_val = str(obj.get("state") or obj.get("to_state") or "").strip()
+                if st_val:
+                    state_history.append({
+                        "line": line_no, "state": st_val,
+                        "waiting_for": str(obj.get("waiting_for") or "").strip() or None,
+                        "run_id": cur_run_id,
+                        **t_info,
+                    })
+            if ev_type in ("flash_error", "eeprom_error"):
+                flash_eeprom_errors.append({
+                    "line": line_no, "type": ev_type,
+                    "detail": str(obj.get("message") or obj.get("error") or obj.get("result") or "")[:160],
+                    **t_info,
+                })
+            if ev_type in ("can_error", "rs485_error", "usb_error"):
+                bus_errors.append({
+                    "line": line_no, "bus": ev_type.split("_")[0].upper(),
+                    "instance": inst, "detail": str(obj.get("message") or obj.get("error") or obj.get("result") or "")[:160],
+                    **t_info,
+                })
             continue
 
         # Free-text serial log scanning
@@ -545,6 +700,7 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                 if ts_ms is not None:
                     rec_b["t_ms"] = round(ts_ms, 3)
                 boot_events.append(rec_b)
+                state_history.append({"line": line_no, "state": "__BOOT_BOUNDARY__"})
 
         m_esp_rst = _ESP32_RST_RE.search(stripped)
         if m_esp_rst:
@@ -566,9 +722,12 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
 
         # Cortex-M / ESP32 crash registers & backtrace extraction
         for m_reg in _HEX_REG_RE.finditer(stripped):
-            rk = m_reg.group(1).upper()
+            rk = (m_reg.group(1) or m_reg.group(3) or "").upper()
+            raw_hex = m_reg.group(2) or m_reg.group(4) or ""
+            if rk == "SCB_VTOR":
+                rk = "VTOR"
             try:
-                rv = int(m_reg.group(2), 16)
+                rv = int(raw_hex, 16)
             except ValueError:
                 continue
             extracted_registers[rk] = rv
@@ -577,6 +736,10 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                 for bit_mask, flag_name in _STM32_RCC_CSR_BITS:
                     if rv & bit_mask and not any(rc.get("line") == line_no and rc.get("cause") == flag_name for rc in reset_causes):
                         reset_causes.append({"cause": flag_name, "line": line_no, "source": "RCC_CSR"})
+            elif rk == "RCC_RSR":
+                for bit_mask, flag_name in _STM32H7_RCC_RSR_BITS:
+                    if rv & bit_mask and not any(rc.get("line") == line_no and rc.get("cause") == flag_name for rc in reset_causes):
+                        reset_causes.append({"cause": flag_name, "line": line_no, "source": "RCC_RSR"})
 
         m_esp_panic = _ESP32_PANIC_RE.search(stripped)
         if m_esp_panic:
@@ -666,6 +829,57 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
             if len(errors) < MAX_EVENTS:
                 errors.append(rec)
 
+        # Stage 3 free-text RTOS, state machine, Flash/EEPROM, CAN/RS485/USB patterns
+        m_so = _RTOS_STACK_OVERFLOW_RE.search(stripped)
+        if m_so:
+            rtos_events.append({
+                "line": line_no, "type": "rtos_stack_overflow",
+                "task": (m_so.group(1) or "").strip() or None, "text": stripped[:180],
+            })
+        m_hwm = _RTOS_HWM_RE.search(stripped)
+        if m_hwm:
+            hwm_v = int(m_hwm.group(2))
+            if hwm_v <= 16:
+                rtos_events.append({
+                    "line": line_no, "type": "rtos_low_stack_hwm",
+                    "task": (m_hwm.group(1) or "").strip() or None,
+                    "high_water_mark": hwm_v, "text": stripped[:180],
+                })
+        m_twdt = _RTOS_TASK_WDT_RE.search(stripped)
+        if m_twdt:
+            rtos_events.append({
+                "line": line_no, "type": "rtos_wdt",
+                "task": (m_twdt.group(1) or "").strip()[:80] or None, "text": stripped[:180],
+            })
+        if _RTOS_ISR_PRIO_ASSERT_RE.search(stripped):
+            rtos_events.append({"line": line_no, "type": "rtos_isr_priority_assert", "text": stripped[:180]})
+        m_dl = _RTOS_DEADLOCK_RE.search(stripped)
+        if m_dl:
+            rtos_events.append({"line": line_no, "type": "rtos_deadlock", "detail": m_dl.group(1), "text": stripped[:180]})
+
+        m_st = _STATE_TEXT_RE.search(stripped)
+        if m_st:
+            state_history.append({
+                "line": line_no, "state": m_st.group(1),
+                "waiting_for": m_st.group(2) if m_st.group(2) else None,
+            })
+
+        m_fl = _FLASH_ERR_RE.search(stripped)
+        if m_fl:
+            fl_det = next((g for g in m_fl.groups() if g), m_fl.group(0))
+            fl_kind = "eeprom_error" if re.search(r"eeprom", stripped, re.I) else "flash_error"
+            flash_eeprom_errors.append({"line": line_no, "type": fl_kind, "detail": fl_det, "text": stripped[:180]})
+
+        m_can = _CAN_ERR_RE.search(stripped)
+        if m_can:
+            bus_errors.append({"line": line_no, "bus": "CAN", "instance": line_periph or "CAN1", "detail": m_can.group(1)[:120], "text": stripped[:180]})
+        m_usb = _USB_ERR_RE.search(stripped)
+        if m_usb:
+            bus_errors.append({"line": line_no, "bus": "USB", "instance": "USB", "detail": m_usb.group(1)[:120], "text": stripped[:180]})
+        m_485 = _RS485_ERR_RE.search(stripped)
+        if m_485:
+            bus_errors.append({"line": line_no, "bus": "RS485", "instance": line_periph or "RS485", "detail": m_485.group(1)[:120], "text": stripped[:180]})
+
     if is_snapshot_ext and json_line_count > 0:
         fmt = "register_snapshot"
     elif json_line_count > 0 and text_line_count == 0:
@@ -677,8 +891,9 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
     else:
         fmt = "text"
 
-    # Decode Cortex-M HardFault / MemManage / BusFault / UsageFault if fault registers present
+    # Decode Cortex-M HardFault & RISC-V (ESP32-C3/C6) panic registers
     cortex_m_fault = decode_cortex_m_fault(extracted_registers)
+    riscv_fault = decode_riscv_fault(extracted_registers)
     resolved_symbols: list[dict] = []
     if symbol_maps:
         addrs_to_resolve: list[tuple[str, int]] = []
@@ -689,6 +904,11 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                 addrs_to_resolve.append(("LR", cortex_m_fault["lr"]))
         elif "PC" in extracted_registers:
             addrs_to_resolve.append(("PC", extracted_registers["PC"]))
+        if riscv_fault:
+            if "mepc" in riscv_fault:
+                addrs_to_resolve.append(("MEPC", riscv_fault["mepc"]))
+            if "ra" in riscv_fault:
+                addrs_to_resolve.append(("RA", riscv_fault["ra"]))
         for idx_bt, bt in enumerate(backtrace_addrs[:8]):
             addrs_to_resolve.append((f"BT[{idx_bt}]", bt["pc"]))
         for role, addr_val in addrs_to_resolve:
@@ -697,6 +917,8 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                 resolved_symbols.append({"role": role, "address": f"0x{addr_val:08X}", **hit})
         if cortex_m_fault and resolved_symbols:
             cortex_m_fault["resolved_symbols"] = resolved_symbols
+        if riscv_fault and resolved_symbols:
+            riscv_fault["resolved_symbols"] = resolved_symbols
 
     # Compute periodic reboot interval statistics from boot timestamps
     boot_intervals_ms: list[float] = []
@@ -711,15 +933,95 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
         is_periodic_reboot = max_dev <= 0.12
 
     esp32_fault = None
-    if esp32_panics:
+    if esp32_panics or riscv_fault:
         esp32_fault = {
-            "architecture": "esp32",
+            "architecture": "esp32_riscv" if riscv_fault else "esp32",
             "panics": esp32_panics[:10],
             "excvaddr": f"0x{extracted_registers['EXCVADDR']:08X}" if "EXCVADDR" in extracted_registers else None,
-            "pc_hex": f"0x{extracted_registers['PC']:08X}" if "PC" in extracted_registers else None,
+            "pc_hex": f"0x{extracted_registers['PC']:08X}" if "PC" in extracted_registers else (riscv_fault.get("mepc_hex") if riscv_fault else None),
             "backtrace": backtrace_addrs[:12],
+            "riscv_fault": riscv_fault,
             "resolved_symbols": resolved_symbols,
         }
+
+    # Check FLASH_SR register non-zero error flags (0xD4 excludes bit 5 EOP=0x20 normal completion on F1!)
+    if "FLASH_SR" in extracted_registers:
+        fsr = extracted_registers["FLASH_SR"]
+        if fsr & 0xD4:
+            flash_eeprom_errors.append({
+                "line": register_lines.get("FLASH_SR", 1),
+                "type": "flash_sr_error",
+                "detail": f"FLASH_SR=0x{fsr:08X}",
+            })
+
+    # Decode CAN_ESR error status register (BOFF=bit2, EPVF=bit1, EWGF=bit0, TEC=bits16..23, REC=bits24..31)
+    can_esr_decoded = None
+    if "CAN_ESR" in extracted_registers:
+        esr = extracted_registers["CAN_ESR"]
+        esr_flags = []
+        if esr & 0x04:
+            esr_flags.append("BOFF(Bus-Off)")
+        if esr & 0x02:
+            esr_flags.append("EPVF(Error-Passive)")
+        if esr & 0x01:
+            esr_flags.append("EWGF(Error-Warning)")
+        tec = (esr >> 16) & 0xFF
+        rec = (esr >> 24) & 0xFF
+        can_esr_decoded = {
+            "raw_hex": f"0x{esr:08X}", "flags": esr_flags, "tec": tec, "rec": rec,
+            "line": register_lines.get("CAN_ESR", 1),
+        }
+        if esr_flags or tec >= 96 or rec >= 96:
+            bus_errors.append({
+                "line": register_lines.get("CAN_ESR", 1),
+                "bus": "CAN", "instance": "CAN1",
+                "detail": f"CAN_ESR=0x{esr:08X} ({','.join(esr_flags) or 'ERR'}, TEC={tec}, REC={rec})",
+            })
+
+    # Detect state-machine stall within the SAME run_id & without intervening boot boundaries
+    state_machine_stall = None
+    if len(state_history) >= 3:
+        tail_entry = state_history[-1]
+        tail_st = tail_entry["state"]
+        tail_run = tail_entry.get("run_id")
+        if tail_st != "__BOOT_BOUNDARY__" and tail_st.upper() not in ("IDLE", "OK", "DONE", "READY", "RUNNING"):
+            streak = 0
+            first_ln = tail_entry["line"]
+            wait_for = tail_entry.get("waiting_for")
+            for entry in reversed(state_history):
+                if entry["state"] == "__BOOT_BOUNDARY__":
+                    break
+                if tail_run is not None and entry.get("run_id") is not None and entry["run_id"] != tail_run:
+                    break
+                if entry["state"] == tail_st:
+                    streak += 1
+                    first_ln = entry["line"]
+                    if not wait_for and entry.get("waiting_for"):
+                        wait_for = entry["waiting_for"]
+                else:
+                    break
+            if streak >= 3:
+                state_machine_stall = {
+                    "state": tail_st,
+                    "waiting_for": wait_for,
+                    "repeat_count": streak,
+                    "first_line": first_ln,
+                    "last_line": tail_entry["line"],
+                    "run_id": tail_run,
+                    "truncated": truncated,
+                }
+
+    # Extract map vector table addresses if symbol maps were supplied
+    map_vector_tables = [
+        {
+            "map_evidence_id": mid,
+            "map_file": mdata.get("file"),
+            "vector_table_addr": mdata["vector_table_addr"],
+            "vector_table_addr_hex": mdata["vector_table_addr_hex"],
+        }
+        for mid, mdata in (symbol_maps or {}).items()
+        if mdata.get("vector_table_addr") is not None
+    ]
 
     return {
         "evidence_id": evidence_id,
@@ -751,6 +1053,14 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
         "esp32_fault": esp32_fault,
         "resolved_symbols": resolved_symbols,
         "register_lines": register_lines,
+        "vtor": extracted_registers.get("VTOR"),
+        "vtor_hex": f"0x{extracted_registers['VTOR']:08X}" if "VTOR" in extracted_registers else None,
+        "map_vector_tables": map_vector_tables,
+        "rtos_events": rtos_events[:30],
+        "state_machine_stall": state_machine_stall,
+        "flash_eeprom_errors": flash_eeprom_errors[:20],
+        "bus_errors": bus_errors[:30],
+        "can_esr": can_esr_decoded,
         "note": (
             "运行日志、崩溃转储与符号反查仅反映程序已记录的执行事实，不能单独作为硬件或软件根因的 confirmed 依据；"
             + ("日志已截断，禁止据此断言某初始化或事件从未发生。" if truncated else "扫描完整。")

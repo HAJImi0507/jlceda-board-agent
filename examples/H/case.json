@@ -1,0 +1,18 @@
+{
+  "id": "H",
+  "runner": "intake_upload",
+  "source": "synthetic",
+  "title": "案例 H · Bootloader 跳转 App 即 HardFault（VTOR 偏移未同步）",
+  "board": "STM32F103C8T6 最小系统板（IAP Bootloader + App）",
+  "symptom": "App 单独烧录到 0x08000000 运行正常，通过 Bootloader 跳转到 0x08008000 后首次开启中断即进入 HardFault。",
+  "files": {
+    "linker": "STM32F103C8_APP.ld",
+    "firmware": "system_stm32f1xx.c",
+    "map": "app.map",
+    "snapshot": "crash.snapshot.json"
+  },
+  "expected": {
+    "rule": "FW_BOOTLOADER_VTOR_MISMATCH",
+    "confirmed": false
+  }
+}

@@ -37,7 +37,7 @@ from .knowledge import load_catalog
 from .tools import TOOL_NAMES, TOOL_SCHEMAS, EvidenceStore, ToolBox, ToolError
 
 SERVER_NAME = "board-agent"
-SERVER_VERSION = "2.1.1"
+SERVER_VERSION = "2.3.0"
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
 MAX_FILE_BYTES = 48 * 1024 * 1024
@@ -50,7 +50,7 @@ MAX_HEADER_COUNT = 32
 
 DESIGN_EXTS = {".epro", ".epro2", ".eprj3", ".esch", ".esch2", ".epcb", ".epcb2", ".esym", ".efoo", ".zip"}
 ARCHIVE_EXTS = {".epro", ".epro2", ".zip"}
-FIRMWARE_EXTS = {".ioc", ".c", ".h", ".cpp", ".hpp", ".txt", ".dts", ".dtsi", ".conf", ".ini"}
+FIRMWARE_EXTS = {".ioc", ".c", ".h", ".cpp", ".hpp", ".ino", ".ld", ".txt", ".dts", ".dtsi", ".conf", ".ini"}
 RUNTIME_LOG_EXTS = {".log", ".jsonl"}
 CRASH_DUMP_EXTS = {".crash", ".dump"}
 SYMBOL_MAP_EXTS = {".map"}
@@ -78,8 +78,11 @@ def _require_str(value, field: str, allow_empty: bool = False) -> str:
 
 def _detect_evidence_kind(path: Path) -> str:
     ext = path.suffix.lower()
-    if path.name.lower().endswith(".snapshot.json"):
+    name_low = path.name.lower()
+    if name_low.endswith(".snapshot.json"):
         return "register_snapshot"
+    if name_low == "sdkconfig":
+        return "firmware"
     if ext == ".csv":
         return "csv"
     if ext == ".jsonl":
@@ -95,7 +98,7 @@ def _detect_evidence_kind(path: Path) -> str:
     if ext in IMAGE_EXTS:
         return "image"
     raise ValueError(
-        f"不支持的证据文件类型 {ext or '(无扩展名)'}；支持波形 .csv、固件 .ioc/.c/.h/.cpp/.hpp/.txt、"
+        f"不支持的证据文件类型 {ext or '(无扩展名)'}；支持波形 .csv、多平台固件/链接脚本 .ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.dtsi/.conf/.ini/sdkconfig/.txt、"
         "运行日志/崩溃 .log/.jsonl/.crash/.dump/.snapshot.json、符号表 .map 或板照 .png/.jpg/.webp。"
     )
 
@@ -119,6 +122,8 @@ def _assert_kind_extension_compatible(path: Path, resolved_kind: str) -> None:
         raise ValueError(f"不支持的证据类型：{resolved_kind}")
     if resolved_kind == "register_snapshot" and not (name_low.endswith(".snapshot.json") or ext == ".json"):
         raise ValueError(f"文件 {path.name} 扩展名与 register_snapshot 不兼容。")
+    if resolved_kind == "firmware" and name_low == "sdkconfig":
+        return
     if ext not in allowed:
         raise ValueError(
             f"文件 {path.name}（扩展名 {ext or '无'}）与显式声明类型 {resolved_kind} 不兼容，已拒绝读取。"
@@ -200,8 +205,8 @@ def _mcp_tool_definitions() -> list[dict]:
         {
             "name": "load_evidence_file",
             "description": (
-                "向当前只读诊断会话注册一份测量证据文件（示波器/逻辑分析仪波形 .csv、固件 .ioc/.c/.h/.txt、"
-                "或板照 .png/.jpg/.webp），保存不可变哈希快照并返回分配的 evidence_id（如 E1）与结构摘要。"
+                "向当前只读诊断会话注册一份测量证据文件（示波器/逻辑分析仪波形 .csv、多平台固件/链接脚本 .ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.dtsi/.conf/.ini/sdkconfig/.txt、"
+                "运行日志/崩溃转储 .log/.jsonl/.crash/.dump/.snapshot.json、符号表 .map 或板照 .png/.jpg/.webp），保存不可变哈希快照并返回分配的 evidence_id（如 E1）与结构摘要。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -234,7 +239,7 @@ def _mcp_tool_definitions() -> list[dict]:
                     },
                     "task": {
                         "type": "string",
-                        "enum": ["auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"],
+                        "enum": ["auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"],
                         "description": "可选（CSV）：波形分析模式",
                     },
                     "point": {"type": "string", "description": "可选（CSV）：物理测点标签，如 R7-1 / SCL"},
@@ -462,7 +467,7 @@ class BoardAgentMcpServer:
             spec["secondary_unit"] = VALUE_ALIASES[str(nsu).lower()]
         if task is not None:
             tk = _require_str(task, "task")
-            if tk not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
+            if tk not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
                 raise ValueError(f"不支持的波形分析模式：{task}")
             if tk != "auto":
                 spec["task"] = tk

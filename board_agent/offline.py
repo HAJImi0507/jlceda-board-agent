@@ -363,7 +363,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     # 3.5. runtime logs / crash dumps / register snapshots / JSONL traces ----- #
     runtime_results = {}
     _txt_log_hint = re.compile(
-        r"\b(?:SYSTEM\s+BOOT|CFSR|HFSR|HardFault|Guru\s+Meditation|HAL_ERROR|HAL_BUSY|HAL_TIMEOUT|IWDGRST|BORRST|RCC_CSR)\b",
+        r"\b(?:SYSTEM\s+BOOT|CFSR|HFSR|HardFault|Guru\s+Meditation|HAL_ERROR|HAL_BUSY|HAL_TIMEOUT|IWDGRST|BORRST|RCC_CSR|Stack\s+overflow|Task\s+watchdog|configASSERT|VTOR|FLASH_SR|BUS_OFF|USBD_FAIL|HighWaterMark)\b",
         re.I,
     )
     for item in list(store.items.values()):
@@ -387,11 +387,11 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
 
     # 3.6. deterministic hardware-software cross-check ------------------------ #
     cross_findings = []
-    has_p1_waves = any(
-        (not r.get("missing_units")) and r.get("task") in ("spi", "reset")
+    has_protocol_waves = any(
+        (not r.get("missing_units")) and r.get("task") in ("spi", "reset", "can", "rs485", "usb")
         for r in waveform_results.values()
     )
-    if firmware_results or runtime_results or has_p1_waves:
+    if firmware_results or runtime_results or has_protocol_waves:
         check_cancelled()
         try:
             cc = toolbox.cross_check_interface(peripheral="auto")
@@ -402,13 +402,17 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                  ok=False, error=str(exc))
 
     explained_clock_rules = {f.get("rule_id") for f in cross_findings}
-    for cf in cross_findings:
+    _HW_PRIORITY_RULES = {
+        "HW_BROWNOUT_POWER_DROP", "HW_CAN_POLARITY_SWAPPED",
+        "HW_CAN_BUS_STUCK_DOMINANT", "HW_USB_DP_DM_SWAPPED", "HW_USB_VBUS_DROOP",
+    }
+    for cf_idx, cf in enumerate(cross_findings, 1):
         is_conf = cf.get("eligible_for_confirmation") is True
         rule_id = cf.get("rule_id") or ""
-        prio = 1 if is_conf else (3 if rule_id == "HW_BROWNOUT_POWER_DROP" else 4)
+        prio = 1 if is_conf else (3 if rule_id in _HW_PRIORITY_RULES else 4)
         loc_obj = {"label": f"{cf.get('target') or '软件接口'} · {cf.get('rule_id')}"}
         if cf.get("software_locations"):
-            loc_obj["software"] = cf["software_locations"]
+            loc_obj["software"] = list(cf["software_locations"])[:8]
         hyp_obj = {
             "category": cf.get("category") or "固件配置",
             "status": "confirmed" if is_conf else "hypothesis",
@@ -427,8 +431,10 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             hyp_obj["fact_ids"] = cf["fact_ids"]
         add_hyp(prio, hyp_obj)
         if not is_conf:
+            safe_tgt = re.sub(r"[^a-z0-9]+", "_", str(cf.get("target") or "sw").lower()).strip("_")[:24] or "sw"
+            fact_tag = (cf.get("fact_ids") or [str(cf_idx)])[0].lower()
             checks.insert(0, {
-                "id": f"check_{(cf.get('rule_id') or 'sw').lower()}",
+                "id": f"check_{(cf.get('rule_id') or 'sw').lower()}_{safe_tgt}_{fact_tag}",
                 "evidence": cf.get("evidence_ids") or ["E0"],
                 "instruction": cf["repair"],
                 "expected_if_true": cf["verify"],
@@ -436,7 +442,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             })
 
     # Cross-check firmware baud rates against measured UART waveform!
-    uarts = [(eid, r) for eid, r in waveform_results.items() if r.get("baud")]
+    uarts = [(eid, r) for eid, r in waveform_results.items() if r.get("baud") and r.get("task") != "rs485"]
     fw_bauds = [(fid, b["key"], b["baud"], uart_instance_key(b.get("instance") or b["key"]))
                 for fid, fr in firmware_results.items()
                 for b in fr.get("baud", ()) if b.get("baud")]

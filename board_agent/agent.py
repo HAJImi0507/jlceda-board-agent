@@ -36,7 +36,7 @@ C. 表面完好但上电不能实现功能的板子（隐蔽软硬缺陷）：�
 1. 先看证据目录和工程总览，按三类故障板分诊，判断还缺什么。
 2. 需要事实时调用工具，不要凭记忆编造位号、网络、封装或数值：
    - 有工程时优先调 check_design_consistency 排查网表差异、未布通、近似网名、I2C 上拉/控制脚、关键 DNP、去耦缺失/过远与细电源线；再针对现象相关位号/网络调 query_components / trace_net_topology；
-   - 有波形 CSV 调 analyze_waveform（支持 dc/ripple/uart/i2c/spi/pwm/reset）；有固件调 parse_firmware_config（可按 function/query/start_line 读取受控源码切片，支持 SPI/NVIC/ISR/DMA/看门狗）；有运行日志、JSONL、崩溃转储（.crash/.dump/.snapshot.json）或 .map 符号表调 analyze_runtime（.map 仅反查函数区间，严禁虚构源码行号）；同时有固件/日志与波形/工程时优先调 cross_check_interface 做外设实例级交叉核对（含看门狗 vs 硬件供电欠压对照）；有高清板照可调 inspect_image_roi 局部放大核查焊点与极性；
+   - 有波形 CSV 调 analyze_waveform（支持 dc/ripple/uart/i2c/spi/pwm/reset/can/rs485/usb）；有固件/链接脚本调 parse_firmware_config（可按 function/query/start_line 读取受控源码切片，支持 STM32 HAL/LL、ESP-IDF、Arduino、Zephyr、.ld、RTOS/VTOR/Flash/CAN/RS485/USB）；有运行日志、JSONL、崩溃转储（.crash/.dump/.snapshot.json）或 .map 符号表调 analyze_runtime（.map 仅反查函数区间，严禁虚构源码行号）；同时有固件/日志与波形/工程时优先调 cross_check_interface 做外设实例级交叉核对；有高清板照可调 inspect_image_roi 局部放大核查焊点与极性；
    - 遇到偶发、温敏/湿敏/光敏、断电残压、啸叫、自激振荡、I2C 死锁、Type-C 无电或常规检查无果的疑难杂症时，调 lookup_fault_knowledge 检索故障机理、区分实验与实验室 FA 边界（知识库条目指引一律写 hypothesis，不可替代实测确认）。
    若后端不支持原生函数调用，就只输出 JSON：{{"action":{{"name":"工具名","arguments":{{...}}}}}}。
 3. 工具返回的 unresolved、ambiguous、missing_units、cross_board、truncated 等字段必须如实反映到结论里，不得当作“不存在”或“从未执行”。

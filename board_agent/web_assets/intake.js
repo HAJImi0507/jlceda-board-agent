@@ -469,7 +469,7 @@ function csvSettings(li, name, entry) {
     input.id = "csv-" + key + "-" + prop;
     input.dataset.spec = prop;
     if (choices) {
-      const labels = prop === "task" ? {dc: "直流", ripple: "纹波", uart: "UART", i2c: "I²C", spi: "SPI", pwm: "PWM", reset: "复位/电源"}
+      const labels = prop === "task" ? {dc: "直流", ripple: "纹波", uart: "UART", i2c: "I²C", spi: "SPI", pwm: "PWM", reset: "复位/电源", can: "CAN", rs485: "RS485", usb: "USB"}
         : (prop === "unit" || prop === "secondary_unit") ? {logic: "逻辑 0-1"} : {};
       for (const value of ["", ...choices]) {
         const option = node("option", Object.hasOwn(labels, value) ? labels[value] : value || "自动");
@@ -517,7 +517,7 @@ function csvSettings(li, name, entry) {
     if (channels.length > 1 || spec.secondary_channel || spec.secondary_unit) {
       field("第二通道单位", "secondary_unit", ["V", "mV", "logic"]);
     }
-    field("分析模式", "task", ["dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"]);
+    field("分析模式", "task", ["dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"]);
     field("测点名", "point");
     if (entry.settingsOpen === undefined && (info?.missing || channels.length > 1)) details.open = true;
   }
@@ -553,7 +553,8 @@ function kind(name) {
   if (/\.zip$/i.test(name)) return "ZIP";
   if (/\.csv$/i.test(name)) return "波形 CSV";
   if (/\.(png|jpe?g|webp)$/i.test(name)) return "板照";
-  if (/\.(ioc|c|h)$/i.test(name)) return "固件";
+  if (/\.(ioc|c|h|cpp|hpp|ino|ld|dts|dtsi|conf|ini)$/i.test(name)) return "固件";
+  if (/\.(log|jsonl|crash|dump|map)$/i.test(name) || /\.snapshot\.json$/i.test(name)) return "运行态";
   if (/\.pdf$/i.test(name)) return "PDF";
   return "文本";
 }

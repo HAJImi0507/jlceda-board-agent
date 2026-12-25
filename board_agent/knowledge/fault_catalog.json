@@ -1,6 +1,6 @@
 {
-  "version": "2.2.0",
-  "description": "面向首板调试与软硬物理联合诊断的全领域结构化 PCB/PCBA 与软硬固件故障知识库（82 条），覆盖原理图/PCB SI-PI/PCBA 工艺(IPC-A-610/7095)/制板可靠性/器件物理疑难杂症/射频物联网/电源浪涌与 BMS/模拟 ADC/EMC 干扰/连接器与机械/固件配置与运行态深度诊断/测试测量伪故障。",
+  "version": "2.3.0",
+  "description": "面向首板调试与软硬物理联合诊断的全领域结构化 PCB/PCBA 与软硬固件故障知识库（92 条），覆盖原理图/PCB SI-PI/PCBA 工艺(IPC-A-610/7095)/制板可靠性/器件物理疑难杂症/射频物联网/电源浪涌与 BMS/模拟 ADC/EMC 干扰/连接器与机械/多平台固件配置与运行态深度诊断（STM32全系列/ESP32/RTOS/VTOR/Flash/CAN/RS485/USB）/测试测量伪故障。",
   "references": [
     "IPC-A-610 (Acceptability of Electronic Assemblies)",
     "IPC-7095 / IPC-7093 (BGA / BTC Assembly & Failure Analysis)",
@@ -3402,6 +3402,410 @@
       "revision": "采用表驱动状态机并强制每个非稳态配置最大驻留超时告警。",
       "verify": "注入丢包/超时异常场景后状态机能按预期回退并自恢复，不再永久停滞。",
       "false_positive_guard": "纯状态日志停滞也可能源于外部传感器确实硬件故障未发中断，须结合对应外设波形核实外部事件是否真实到达引脚。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_RTOS_STACK_OVERFLOW",
+      "name": "RTOS 任务栈溢出踩踏内存或任务控制块（TCB）导致莫名死机/外设失常",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "栈溢出",
+        "Stack overflow",
+        "HighWaterMark",
+        "RTOS死机",
+        "FreeRTOS",
+        "xTaskCreate",
+        "任务栈太小",
+        "MSTKERR",
+        "STKERR"
+      ],
+      "related_components": [
+        "MCU",
+        "RTOS",
+        "STM32",
+        "ESP32"
+      ],
+      "mechanism": "RTOS 任务栈空间估算不足，或在任务内声明大局部数组、调用深度递归或 printf/snprintf 格式化函数，导致栈指针越过分配边界踩踏相邻 TCB、全局变量或触发 HardFault（MSTKERR/STKERR），外观极像硬件随机死机或内存不稳定。",
+      "eda_clues": [
+        "供电轨平稳无跌落，但一执行特定打印/协议解包/滤波任务即触发栈溢出钩子或随机 HardFault"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "开启 configCHECK_FOR_STACK_OVERFLOW=2 并打印各任务 uxTaskGetStackHighWaterMark，单变量将疑似溢出任务栈翻倍增大后复测。",
+          "expected_if_true": "高水位线曾接近 0 或触发栈溢出钩子，增大栈空间后满负载运行完全稳定。",
+          "expected_if_false": "各任务栈裕量充足仍随机崩溃，转查野指针越界、中断优先级或供电跌落。"
+        }
+      ],
+      "repair": "按峰值调用链增大对应任务栈空间，将大局部缓冲区移出栈改为静态或受控内存池分配。",
+      "revision": "在调试与集成测试构建中常驻开启栈溢出检测与高水位线巡检（留足 ≥30% 裕量）。",
+      "verify": "满载压测下各任务高水位线稳定留有充足裕量且不再发生栈溢出或死机。",
+      "false_positive_guard": "堆内存越界或野指针写穿任务栈边界同样会触发栈溢出哨兵告警，需结合 .map 与 HardFault 地址核实。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_RTOS_ISR_PRIORITY_API",
+      "name": "RTOS 中断内误调非 FromISR 接口或 NVIC 抢占优先级高于 MaxSysCall 阈值",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "FromISR",
+        "configMAX_SYSCALL_INTERRUPT_PRIORITY",
+        "ucMaxSysCallPriority",
+        "vPortValidateInterruptPriority",
+        "中断优先级",
+        "configASSERT",
+        "FreeRTOS断言"
+      ],
+      "related_components": [
+        "MCU",
+        "RTOS",
+        "NVIC"
+      ],
+      "mechanism": "在 Cortex-M 运行 FreeRTOS 时，中断服务函数内直接调用阻塞/非中断安全 API（如 xQueueSend/xSemaphoreGive/vTaskDelay），或将调用 `*FromISR()` 的外设中断抢占优先级设为数值小于 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY（逻辑优先级高于内核 BASEPRI 屏蔽阈值），会直接破坏内核就绪链表并触发 configASSERT 或偶发 HardFault。",
+      "eda_clues": [
+        "低频调试一切正常，一旦高频串口/DMA/外部中断并发到来即瞬间断言死机或跑飞"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "核对所有 *_IRQHandler 与 *Callback 是否误用非 FromISR 接口，并对照 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 检查对应中断的 HAL_NVIC_SetPriority 数值。",
+          "expected_if_true": "改用 *FromISR 并将中断抢占优先级调至 ≥ MaxSysCall 数值后，高频并发中断不再崩溃。",
+          "expected_if_false": "中断 API 与优先级完全合规仍死机，转查栈溢出、DMA 越界或电源干扰。"
+        }
+      ],
+      "repair": "将 ISR 中的 RTOS 调用全部改为 `*FromISR()`，并把相关外设 NVIC 抢占优先级数值调至不小于 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY。",
+      "revision": "统一采用 NVIC_PRIORITYGROUP_4，在初始化代码中加入中断优先级范围静态/启动断言。",
+      "verify": "高频中断并发压测下连续运行无 configASSERT 或 HardFault。",
+      "false_positive_guard": "不调用任何 RTOS 内核 API 的零延迟硬实时中断允许高于 MaxSysCall 优先级，但严禁接触任何队列/信号量/任务通知。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_RTOS_PRIORITY_INVERSION",
+      "name": "RTOS 优先级反转、二值信号量互斥误用或互斥锁死锁触发任务看门狗",
+      "domain": "firmware_interface",
+      "tier": "niche",
+      "board_class": "C_silent",
+      "category": "运行逻辑",
+      "symptom_keywords": [
+        "优先级反转",
+        "死锁",
+        "deadlock",
+        "Task watchdog",
+        "task_wdt",
+        "mutex timeout",
+        "二值信号量",
+        "portMAX_DELAY"
+      ],
+      "related_components": [
+        "MCU",
+        "RTOS"
+      ],
+      "mechanism": "使用不带优先级继承的二值信号量（xSemaphoreCreateBinary）保护共享总线，或多个任务以相反顺序获取两把互斥锁且传入 portMAX_DELAY 无限阻塞，导致高优先级关键任务永久饿死并触发 Task Watchdog 复位或业务假死。",
+      "eda_clues": [
+        "单任务分别测试全正常，多任务并发访问同一 SPI/I²C 总线或日志串口时随机卡死或触发 Task WDT"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "抓取任务状态表与 Task WDT 告警日志，核对互斥原语类型（Mutex vs Binary Semaphore）与加锁顺序。",
+          "expected_if_true": "替换为带优先级继承的 xSemaphoreCreateMutex 并加有界超时后死锁与 WDT 告警消失。",
+          "expected_if_false": "任务从未阻塞在同步原语上，转查底层总线物理拉死或中断风暴。"
+        }
+      ],
+      "repair": "共享资源互斥改用 xSemaphoreCreateMutex，统一加锁顺序并为 xSemaphoreTake 配置有界超时与降级恢复。",
+      "revision": "在 RTOS 架构规范中将共享总线封装为单一守护任务（Gatekeeper Task）或严格受控 Mutex 层。",
+      "verify": "多任务并发压力测试下无任务饿死、无互斥超时且 Task WDT 零触发。",
+      "false_positive_guard": "若持锁任务卡死在底层外设硬件等待（如 I²C SDA 被从机拉死），更换互斥量本身无法解决，须同步检查总线波形。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_BOOTLOADER_VTOR_MISMATCH",
+      "name": "Bootloader 跳转 App 时中断向量表偏移（VTOR）错配或未关闭 SysTick/中断引发瞬间 HardFault",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "VTOR",
+        "Bootloader",
+        "跳转死机",
+        "VECT_TAB_OFFSET",
+        "向量表",
+        "VECTTBL",
+        "跳转HardFault",
+        "IAP",
+        "OTA启动失败"
+      ],
+      "related_components": [
+        "MCU",
+        "FLASH",
+        "STM32"
+      ],
+      "mechanism": "App 链接脚本将 Flash 起始地址偏移至非 0 基址（如 0x08008000），但固件未同步更新 VECT_TAB_OFFSET / SCB->VTOR 仍指向 0x08000000；或 Bootloader 跳转前未关闭全局中断与 SysTick 定时器，导致跳入 App 后首个中断立刻跳回 Bootloader 向量表或无效地址，触发 HardFault（VECTTBL/INVSTATE/INVPC）。",
+      "eda_clues": [
+        "App 单独烧录到 0x08000000 运行完全正常，经过 Bootloader 跳转后刚开中断或首拍 SysTick 立刻死机"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "对照 App 链接脚本 FLASH ORIGIN、.map 中 .isr_vector 基址、固件 VECT_TAB_OFFSET 与运行态 SCB->VTOR 快照，并核查 Bootloader 跳转函数是否已停 SysTick 与关中断。",
+          "expected_if_true": "SCB->VTOR 与 App 向量表基址不一致或跳转前未关中断，修正后跳转稳定启动。",
+          "expected_if_false": "VTOR 与跳转交接均正确，转查 App 主栈指针 MSP 初始化或 Flash 镜像校验完整性。"
+        }
+      ],
+      "repair": "在 App SystemInit 中将 SCB->VTOR 精确重定位至 App 链接基址（且满足向量表对齐要求），在 Bootloader 跳转前关闭全局中断、清零 SysTick->CTRL 并反初始化外设。",
+      "revision": "由构建脚本从链接脚本统一导出 APP_BASE_ADDR 与 VECT_TAB_OFFSET，杜绝手工维护不一致。",
+      "verify": "连续 50 次经 Bootloader 跳转启动 App，SCB->VTOR 读值正确且所有中断响应零故障。",
+      "false_positive_guard": "Cortex-M0 无 SCB->VTOR 寄存器，需通过将向量表拷贝至 SRAM 起始地址并配置 SYSCFG 内存重映射实现。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_FLASH_EEPROM_POWERLOSS",
+      "name": "Flash/EEPROM 写入周期（t_WR）未等待、未解锁或掉电写损坏导致参数丢失/CRC 校验失败",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "EEPROM写失败",
+        "t_WR",
+        "Flash损坏",
+        "掉电丢参数",
+        "CRC mismatch",
+        "0xFFFFFFFF",
+        "PGERR",
+        "WRPRTERR",
+        "NVS损坏"
+      ],
+      "related_components": [
+        "MCU",
+        "EEPROM",
+        "FLASH",
+        "I2C",
+        "SPI"
+      ],
+      "mechanism": "连续写 I²C EEPROM（如 AT24Cxx）未等待内部页编程周期 t_WR（约 5 ms）或未执行 ACK 轮询导致后续写事务全部 NACK 丢失；或内部 Flash 擦写漏调 HAL_FLASH_Unlock、未对齐写入或就地擦除单页期间遭遇供电跌落/断电，造成整页停留在全 0xFFFFFFFF 或半写入态，重启后校验失败。",
+      "eda_clues": [
+        "单次写 EEPROM 正常而连续写失败，或偶发断电重启后配置参数全部变回 0xFF / 默认值"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "核查 EEPROM 连续写之间是否有 HAL_I2C_IsDeviceReady 轮询或 ≥5 ms 延时；抓取掉电瞬间 3V3 轨与存储操作日志核对 FLASH_SR 错误位及页内容。",
+          "expected_if_true": "补齐 t_WR ACK 轮询或双页 CRC+BOR 保护后，连续读写与随机断电压测参数完整率达 100%。",
+          "expected_if_false": "时序与供电保护均完善仍写失败，转查 WP 写保护脚电平、I²C 地址页翻卷或芯片寿命耗尽。"
+        }
+      ],
+      "repair": "EEPROM 每次页写后增加 HAL_I2C_IsDeviceReady 轮询并注意页边界切分；内部 Flash 启用 BOR/PVD 并改为双缓冲页 + CRC32 原子提交。",
+      "revision": "参数存储层强制采用版本递增双页结构与硬件 BOR 等级配置，严禁单页就地擦除后写入。",
+      "verify": "连续 100 次背靠背写入及随机掉电重启测试，参数读取与 CRC 校验 100% 通过。",
+      "false_positive_guard": "注意 EEPROM 跨页写入会回卷覆盖同页开头字节（Page Rollover），且硬件 WP 脚拉高也会静默拒写。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_CAN_BITTIMING_FILTER",
+      "name": "CAN 位时序波特率算错、接收过滤器未启用或回环测试模式未关闭（区分 CANH/CANL 反接与终端缺陷）",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "CAN不通",
+        "BUS_OFF",
+        "CAN过滤器",
+        "CAN波特率",
+        "CAN_MODE_LOOPBACK",
+        "CANH反接",
+        "120欧",
+        "终端电阻",
+        "CAN显性卡死"
+      ],
+      "related_components": [
+        "MCU",
+        "CAN",
+        "TRANSCEIVER"
+      ],
+      "mechanism": "CAN 控制器 Prescaler/TimeSeg1/TimeSeg2 未按实际 APB1 时钟计算导致波特率偏差超限引发 BUS_OFF、STM32 忘记配置并使能接收过滤器（FilterActivation=ENABLE）导致硬件丢弃全部报文、或发布代码遗留 CAN_MODE_LOOPBACK；须与物理层 CANH/CANL 反接（负差分显性）、漏焊 120 Ω 终端电阻或单节点拉死总线清晰区分。",
+      "eda_clues": [
+        "CANH-CANL 示波器差分波形可一目了然区分极性反接（-2V）、显性卡死与位宽速率偏差"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "双通道抓取 CANH 与 CANL 测量差分电压 Vdiff 与最小位宽，对照固件 Prescaler/BS1/BS2、Mode 与 FilterActivation 配置，并断电测总线两端电阻（正常约 60 Ω）。",
+          "expected_if_true": "物理层差分极性与终端正常但实测位速率与固件配置冲突，或过滤器禁用/回环开启，单变量修正后总线正常收发。",
+          "expected_if_false": "实测 Vdiff 为 -2V 反相或总线恒定显性，优先按硬件极性反接/收发器故障处理。"
+        }
+      ],
+      "repair": "按真实 APB1 时钟重算 CAN 位时序（采样点 75%~87.5%），切回 CAN_MODE_NORMAL 并启用有效接收过滤器；若硬件反接则对调 CANH/CANL。",
+      "revision": "在固件编译期断言禁用回环模式并静态校验 CAN 波特率；在 PCB 接插件标注 CANH/CANL 并预留 120 Ω 终端跳线。",
+      "verify": "复测 CANH-CANL 差分波形极性与目标速率一致，双节点连续收发无 ACK/Stuff 错误或 BUS_OFF。",
+      "false_positive_guard": "单节点独立测试 CAN 发送时因总线上无其他节点回 ACK，控制器必然进入重发/Error Passive，切勿误判为硬件故障。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_RS485_DE_TIMING",
+      "name": "RS485 半双工方向使能脚（DE/RE）在发送完成前提前拉低导致帧尾字节截断与 CRC 错误",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "驱动与协议",
+      "symptom_keywords": [
+        "RS485丢字节",
+        "RS485",
+        "485",
+        "DE提前拉低",
+        "最后字节丢失",
+        "Modbus CRC错",
+        "TXE",
+        "TC",
+        "半双工切换"
+      ],
+      "related_components": [
+        "MCU",
+        "UART",
+        "RS485",
+        "TRANSCEIVER"
+      ],
+      "mechanism": "半双工 RS485 固件在调用非阻塞 HAL_UART_Transmit_DMA/_IT 后紧接着拉低 DE 方向脚，或在轮询发送时误判 TXE（发送数据寄存器空）而非 TC（移位寄存器完全发完停止位）就关闭发送使能，导致最后 1~2 个字节尚未移出收发器即被强行切回接收态，从机高频报帧截断或 Modbus CRC 校验错误，极易被误判为收发器坏件或 A/B 总线干扰。",
+      "eda_clues": [
+        "逻辑分析仪同步抓 UART_TX 与 RS485_DE 波形，可见 DE 下降沿落在 TX 末字节数据/停止位尚未结束之前"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "保持硬件接线与终端不变，同步捕获 UART_TX 与 RS485_DE 双通道波形，核查 DE 下降沿是否早于 TX 最后一位停止位结束。",
+          "expected_if_true": "DE 拉低后 TX 仍有跳变，仅将 DE 释放移至 HAL_UART_TxCpltCallback（等待 TC 置位）后重抓波形，DE 完整包覆整帧且通信零 CRC 错误。",
+          "expected_if_false": "DE 完整包覆整帧后仍乱码，转查 A/B 极性反接、波特率偏差、上下拉偏置电阻或共地环路。"
+        }
+      ],
+      "repair": "将软件 DE 拉低移至 UART TC 完成中断回调（或等待 USART_SR_TC 置位），绝不在 DMA/IT 启动后立即释放 DE。",
+      "revision": "优先选用支持硬件自动 DE 管理的 UART 外设（HAL_RS485Ex_Init）或在驱动层统一托管 DE 生命周期。",
+      "verify": "单变量修正 DE 释放时机后重抓 TX+DE 波形，DE 保持高电平至末字节停止位之后且长包 Modbus 零误码。",
+      "false_positive_guard": "若采用硬件自动流向切换电路（如 TX 经三极管/RC 控 DE），需确认 RC 释放延时既不截断末位也不阻塞从机快速应答。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_USB_ENUM_CLOCK_PULLUP",
+      "name": "USB 48 MHz 时钟配置偏差或 D+ 上拉缺失导致无法枚举（区分硬件 D+/D- 反接与 VBUS 跌落）",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "USB无法识别",
+        "USB枚举失败",
+        "无法识别的USB设备",
+        "48MHz",
+        "D+上拉",
+        "1.5k",
+        "D+D-反接",
+        "VBUS跌落",
+        "USBD_FAIL"
+      ],
+      "related_components": [
+        "MCU",
+        "USB",
+        "TYPEC",
+        "ESD"
+      ],
+      "mechanism": "全速 USB（12 Mbps）要求严格 48.00 MHz（±0.25%）时钟源与 D+ 1.5 kΩ 上拉至 3.3 V。若固件 PLL/USB 分频算错（如 72 MHz 未配 1.5 分频）、误用温漂过大的内部 RC 振荡器（无 CRS 校准）或漏调 USB 初始化开启片内上拉，主机将报“无法识别的 USB 设备”或完全无反应；需与硬件漏焊 D+ 1.5 kΩ 上拉、D+/D- 反接（仅 D- 拉高）或 VBUS 供电跌落联合区分。",
+      "eda_clues": [
+        "抓取 D+/D-/VBUS 波形可直接区分无上拉、D- 反接、VBUS 跌落与时钟偏差引发的描述符读取失败"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "测量 VBUS 电压及 D+/D- 空闲上拉电平（全速设备应为 D+≈3.3V、D-≈0V），同时核对固件 USB 时钟树是否精确等于 48 MHz 及是否调用 MX_USB_DEVICE_Init。",
+          "expected_if_true": "物理层 VBUS≥4.75V 且 D+ 上拉极性正确，但固件 USB 时钟偏离 48 MHz 或未初始化，单变量修正后主机立刻完成枚举。",
+          "expected_if_false": "D+/D- 均 0V 或仅 D- 高，优先排查硬件 1.5 kΩ 上拉电阻、Type-C CC 电阻与 D+/D- 走线极性。"
+        }
+      ],
+      "repair": "修正 RCC PLL 与 USB 预分频确保精确 48 MHz 并补齐 USB 外设初始化；若硬件缺上拉或 D+/D- 反接则先硬件整改。",
+      "revision": "USB 器件标配外部晶振 HSE（或带 CRS 的 HSI48）、严格核对 D+/D- 差分极性与 90 Ω 阻抗，并在 Type-C 口为 CC1/CC2 各自独立接 5.1 kΩ 下拉电阻。",
+      "verify": "复测 D+ 上拉正常、VBUS 稳定且接入 PC 后设备管理器稳定枚举、收发数据零断连。",
+      "false_positive_guard": "USB-C 线缆若为 C-to-C 且板端漏焊 CC1/CC2 的 5.1 kΩ 下拉电阻，主机会直接不供 VBUS（0 V），应优先检查 VBUS 与 CC 电阻。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_ESP32_STRAPPING_PIN_CONFLICT",
+      "name": "ESP32/S3/C3 Strapping 启动配置引脚被外设拉偏导致无法启动、误进下载或 Flash 电压错误",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "引脚配置",
+      "symptom_keywords": [
+        "ESP32不启动",
+        "Strapping",
+        "GPIO12",
+        "GPIO0",
+        "GPIO2",
+        "GPIO45",
+        "MTDI",
+        "Flash电压1.8V",
+        "等待下载",
+        "invalid header"
+      ],
+      "related_components": [
+        "ESP32",
+        "MCU",
+        "FLASH"
+      ],
+      "mechanism": "ESP32 系列芯片在 EN/RST 释放瞬间采样 Strapping 引脚决定启动模式与 Flash 电压（如经典 ESP32 的 GPIO12 上电拉高会将 VDD_SPI 切为 1.8V 导致 3.3V Flash 读出 0xFFFFFFFF/无法启动；GPIO0/2 拉偏会误进下载模式；S3 的 GPIO45/46 同理）。若外设上拉电阻或驱动电路在上电瞬间拉偏这些引脚，极易被误判为芯片虚焊或 Flash 坏件。",
+      "eda_clues": [
+        "断开外接模块或撬开 GPIO12/GPIO0 上拉后立即正常启动，而接回外设后复现 invalid header 或 waiting for download"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "用示波器同步抓取 EN/RST 上升沿瞬间各 Strapping 引脚（GPIO0/2/12/15 或 S3 的 0/45/46）电平，并临时断开对应外设偏置对比冷启动日志。",
+          "expected_if_true": "EN 释放瞬间目标 Strapping 脚电平与默认启动要求相反，断开外设偏置后立刻正常启动。",
+          "expected_if_false": "所有 Strapping 脚上电电平均合规仍无法启动，转向排查 3V3 电源跌落、晶振起振或 Flash 焊点。"
+        }
+      ],
+      "repair": "将带外部上拉/驱动负载的外设从 Strapping 引脚迁出，或针对 GPIO12 确认板卡确需 3.3V Flash 时按芯片手册评估 eFuse VDD_SDIO 固化方案。",
+      "revision": "在 ESP32 原理图与固件管脚分配中把 Strapping 引脚列为高风险保留脚，优先仅作无外部偏置的输出或空置。",
+      "verify": "改迁引脚或去除偏置冲突后，连续 10 次冷启动与固件烧录 100% 成功。",
+      "false_positive_guard": "若已通过 eFuse 强制锁定 VDD_SPI=3.3V，则 GPIO12 上拉不再改变 Flash 电压。",
+      "lab_escalation": null
+    },
+    {
+      "id": "FW_STM32_PLL_MULTISTAGE_MISMATCH",
+      "name": "STM32 F4/F7/H7/G4 多级 PLL（PLLM/PLLN/PLLP/PLLQ/PLLR）参数错配导致主频/USB 48MHz 偏离或 Flash 等待周期不足",
+      "domain": "firmware_interface",
+      "tier": "common",
+      "board_class": "C_silent",
+      "category": "固件配置",
+      "symptom_keywords": [
+        "PLLM",
+        "PLLN",
+        "PLLP",
+        "PLLQ",
+        "STM32F4时钟",
+        "STM32H7时钟",
+        "Flash Latency",
+        "晶振25M",
+        "晶振8M",
+        "USB时钟错"
+      ],
+      "related_components": [
+        "MCU",
+        "STM32",
+        "XTAL",
+        "USB"
+      ],
+      "mechanism": "STM32F4/F7/H7/G4 采用多级分数/整数 PLL（VCO = HSE/PLLM * PLLN，SYSCLK = VCO/PLLP 或 PLLR，USB = VCO/PLLQ）。更换板载晶振（如 8 MHz 与 25 MHz 混用）后若未同步调整 HSE_VALUE 与 PLLM/PLLN/PLLQ，会导致所有串口/CAN/PWM 按比例缩放、USB 时钟偏离 48 MHz 无法枚举，或超频触发 Flash 取指 HardFault。",
+      "eda_clues": [
+        "串口波特率与 PWM/CAN 速率呈统一比例偏差，或 USB 接入主机始终报“无法识别的 USB 设备”"
+      ],
+      "discriminating_checks": [
+        {
+          "instruction": "核对原理图实际贴装晶振频率与固件 HSE_VALUE、PLLM/PLLN/PLLP/PLLQ 参数，同步测量串口 TX 位宽与 PWM 周期是否呈同比例缩放。",
+          "expected_if_true": "实测多路外设频率同比例偏差或计算 PLLQ 偏离 48 MHz，仅修正 PLL 参数后全部外设与 USB 同步恢复。",
+          "expected_if_false": "晶振与 PLL 计算完全匹配但单个外设速率异常，转向排查该外设独立时钟源选择（如 USART/FDCAN 时钟多路器）。"
+        }
+      ],
+      "repair": "按板载真实晶振频率重新核算 HSE_VALUE 与 PLLM/PLLN/PLLP/PLLQ（并同步核对 FLASH_LATENCY 等待周期）后重测波形。",
+      "revision": "统一由 CubeMX `.ioc` 生成时钟树代码并在启动日志打印 `HAL_RCC_GetSysClockFreq()` 与 `HAL_RCC_GetPCLK1Freq()`。",
+      "verify": "单变量修正 PLL 参数后重抓 UART/PWM/USB 波形，频率与 48 MHz 枚举均恢复达标。",
+      "false_positive_guard": "STM32H7/G4 部分外设拥有独立内核时钟多路器（如 FDCAN 可选 PLL1Q/PLL2Q/HSE），需核对 PeriphClkInit。",
       "lab_escalation": null
     }
   ]

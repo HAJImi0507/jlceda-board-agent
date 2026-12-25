@@ -112,7 +112,7 @@
             <div id="dropZone">
               <strong>拖入文件，或选择本地证据</strong>
               <div class="actions">
-                <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.cpp,.hpp,.log,.jsonl,.crash,.dump,.map,.json,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
+                <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.cpp,.hpp,.ino,.ld,.dts,.dtsi,.conf,.ini,.log,.jsonl,.crash,.dump,.map,.json,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
                 <label class="pick">工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
               </div>
             </div>
@@ -129,7 +129,7 @@
             <ul id="filesList"></ul>
             <details class="helpNote">
               <summary>支持格式与隐私选项</summary>
-              <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV、板照、PDF、固件（.ioc/.c/.h/.cpp/.hpp）、运行日志/崩溃转储（.log/.jsonl/.crash/.dump/.snapshot.json，自动脱敏凭据）及 .map 符号表；每轮最多 48 MiB。</small>
+              <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV（DC/纹波/UART/I²C/SPI/PWM/复位/CAN/RS485/USB）、板照、PDF、多平台固件与链接脚本（.ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.conf）、运行日志/崩溃转储（.log/.jsonl/.crash/.dump/.snapshot.json，自动脱敏凭据）及 .map 符号表；每轮最多 48 MiB。</small>
               <label class="hint"><input type="checkbox" id="memoryOnlySoftware"> 固件/运行日志仅内存分析（不落盘到本机会话目录）</label>
             </details>
           </fieldset>

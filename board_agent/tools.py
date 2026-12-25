@@ -134,7 +134,8 @@ class ToolBox:
                 if eid in self.firmware_analyses:
                     fa = self.firmware_analyses[eid]
                     entry["line_count"] = fa.get("total_lines", entry.get("line_count", 0))
-                    entry["functions"] = [f["name"] for f in fa.get("functions") or ()]
+                    all_fns = fa.get("all_function_names")
+                    entry["functions"] = list(all_fns) if isinstance(all_fns, list) else [f["name"] for f in fa.get("functions") or ()]
                 elif eid in self.runtime_analyses:
                     entry["line_count"] = self.runtime_analyses[eid].get(
                         "total_lines", entry.get("line_count", 0)
@@ -450,8 +451,8 @@ class ToolBox:
     # ------------------------------------------------------------------ #
     def analyze_waveform(self, evidence_id, channel=None, secondary_channel=None,
                          secondary_unit=None, window=None, task="auto"):
-        if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
-            raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c / spi / pwm / reset")
+        if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
+            raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c / spi / pwm / reset / can / rs485 / usb")
         item = self.store.get(evidence_id)
         raw = item.get("raw")
         if raw is None:
@@ -509,7 +510,7 @@ class ToolBox:
             row_sec = unit_row[sec_idx] if unit_row and 0 <= sec_idx < len(unit_row) else None
             spec["secondary_unit"] = _infer_value_unit(sec_col) or row_sec
         effective_task = task
-        if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
+        if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
             effective_task = spec["task"]
         try:
             meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw)
@@ -545,10 +546,13 @@ class ToolBox:
         raw = item.get("raw")
         if raw is None:
             raise ToolError(f"证据 {evidence_id} 没有可读取的固件文本。")
-        result = parse_firmware(
-            evidence_id, item["name"], raw,
-            sha256=item.get("sha256"), ir=self.ir,
-        )
+        try:
+            result = parse_firmware(
+                evidence_id, item["name"], raw,
+                sha256=item.get("sha256"), ir=self.ir,
+            )
+        except (ValueError, OverflowError, UnicodeError, IndexError) as exc:
+            raise ToolError(f"固件 {evidence_id} 解析失败：{exc}") from exc
         self.firmware_analyses[evidence_id] = result
         if any(v is not None for v in (query, function, start_line, end_line)):
             result = dict(result)
@@ -805,17 +809,17 @@ TOOL_SCHEMAS = [
      "description": "比对原理图与 PCB 的器件与网络差异，列出 DNP/不入 BOM（含关键路径 DNP）、单引脚悬空网络、PCB 未布通/疑似开路网络、近似网名拼写疑点、I2C 缺上拉/控制脚悬空、电源线宽过细及去耦缺失/过远。只读。",
      "parameters": {"type": "object", "properties": {}, "required": []}},
     {"name": "analyze_waveform",
-     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率/I²C 上升时间与帧解码/SPI CPOL与CS提前拉高/PWM 频率占空比/NRST 周期复位与电源跌落对照），自动兼容主流仪器导出格式。缺少单位声明时返回 missing_units。只读。",
+     "description": "对已上传的波形 CSV 做确定性计算（直流/纹波/UART 波特率/I²C 上升时间与帧解码/SPI CPOL与CS提前拉高/PWM 频率占空比/NRST 周期复位与电源跌落/CAN 差分与速率/RS485 DE 提前拉低/USB D+D- 上拉与极性），自动兼容主流仪器导出格式。缺少单位声明时返回 missing_units。只读。",
      "parameters": {"type": "object", "properties": {
          "evidence_id": {"type": "string"},
          "channel": {"type": "string"},
-         "secondary_channel": {"type": "string", "description": "可选：双通道模式（I²C/SPI/复位+电源轨）下的第二通道列名"},
+         "secondary_channel": {"type": "string", "description": "可选：双通道模式（I²C/SPI/复位+电源轨/CAN/RS485/USB）下的第二通道列名"},
          "secondary_unit": {"type": "string", "enum": ["V", "mV", "uV", "logic"], "description": "可选：显式声明第二通道的电压或逻辑单位"},
          "window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"]}},
+         "task": {"type": "string", "enum": ["auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"]}},
          "required": ["evidence_id"]}},
     {"name": "parse_firmware_config",
-     "description": "解析 .ioc/.c/.h/.cpp/.hpp 固件配置，按外设实例提取 GPIO、UART、I²C（含 HAL 地址左移）、SPI（CPOL/CPHA/异步CS）、RCC、NVIC/ISR 阻塞、DMA 方向/CCMRAM 与看门狗配置及行号定位，并支持受控只读源码切片。只读。",
+     "description": "解析 .ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.dtsi/.conf/.ini 固件与链接脚本配置，支持 STM32 HAL / ESP-IDF / Arduino / Zephyr，提取 GPIO、UART、I²C、SPI、CAN、RS485、USB、RCC、NVIC/ISR、DMA、看门狗、RTOS 任务与栈、Bootloader VTOR 与 Flash/EEPROM 写时序及行号定位，并支持受控只读源码切片。只读。",
      "parameters": {"type": "object", "properties": {
          "evidence_id": {"type": "string"},
          "query": {"type": "string", "description": "可选：按关键词查看带行号的只读源码上下文"},
@@ -851,9 +855,9 @@ TOOL_SCHEMAS = [
          "peripheral": {"type": "string", "description": "可选：按目标外设过滤，如 I2C1 / USART1 / SPI1"}},
          "required": []}},
     {"name": "cross_check_interface",
-     "description": "将固件配置、运行日志/崩溃转储/.map 符号、板级拓扑与实测波形按外设实例先绑定再交叉核对（覆盖 I²C 地址移位与推挽错配、时钟树缩放、看门狗 vs 硬件欠压掉电、HardFault/Panic 解码、SPI CPOL/CS 提前拉高、NVIC/ISR 阻塞、DMA 方向/CCMRAM 与 HAL_BUSY 卡死），产出后端 verified_facts。只读。",
+     "description": "将固件配置、链接脚本、运行日志/崩溃转储/.map 符号、板级拓扑与实测波形按外设实例先绑定再交叉核对（覆盖 I²C 地址移位与推挽、时钟树缩放、看门狗 vs 欠压、HardFault/Panic、SPI CPOL/CS、NVIC/ISR、DMA、RTOS 栈溢出/中断优先级/死锁、状态机卡滞、Bootloader VTOR 偏移、Flash/EEPROM 写时序、CAN/RS485/USB 软硬联合），产出后端 verified_facts。只读。",
      "parameters": {"type": "object", "properties": {
-         "peripheral": {"type": "string", "description": "目标外设或域，如 I2C1 / USART1 / SPI1 / RCC / RESET / FAULT / NVIC / DMA / auto"},
+         "peripheral": {"type": "string", "description": "目标外设或域，如 I2C1 / USART1 / SPI1 / CAN1 / RS485 / USB / RCC / RESET / FAULT / NVIC / DMA / RTOS / BOOTLOADER / FLASH / STATE_MACHINE / auto"},
          "firmware_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：限定参与比对的固件证据编号"},
          "runtime_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：限定参与比对的运行日志/崩溃证据编号"},
          "waveform_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：限定参与比对的波形 CSV 证据编号"},

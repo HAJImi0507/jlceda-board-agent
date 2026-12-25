@@ -4,6 +4,7 @@ Everything here is deterministic and read-only.  Design files go through the
 unified :mod:`board_agent.eda_parser` kernel so that the CLI, the web desk and
 the agent tool loop all see exactly the same board model.
 """
+import bisect
 import csv
 import hashlib
 import io
@@ -44,6 +45,15 @@ SPI_DATA_COL_RE = re.compile(r"(?<![a-z0-9])(spi\d*_)?(?:mosi|miso|sdo|sdi)\d*(?
 SPI_CS_COL_RE = re.compile(r"(?<![a-z0-9])(spi\d*_)?(?:n?cs|n?ss|ssel)\d*(?![a-z0-9])", re.I)
 RESET_COL_RE = re.compile(r"(?<![a-z0-9])(?:n?rst|n?reset|reset_n)\d*(?![a-z0-9])", re.I)
 RAIL_COL_RE = re.compile(r"(?<![a-z0-9])(?:3v3|5v|1v8|vdd|vcc|vout|vin|pwr|rail)\d*(?![a-z0-9])", re.I)
+CANH_COL_RE = re.compile(r"(?<![a-z0-9])(can\d*_)?(?:canh|can_h|can_high|can_p)(?![a-z0-9])", re.I)
+CANL_COL_RE = re.compile(r"(?<![a-z0-9])(can\d*_)?(?:canl|can_l|can_low|can_n)(?![a-z0-9])", re.I)
+CAN_SINGLE_COL_RE = re.compile(r"(?<![a-z0-9])can\d*_(?:tx|rx)(?![a-z0-9])", re.I)
+RS485_DE_COL_RE = re.compile(r"(?<![a-z0-9])(?:rs485_|uart\d*_)?(?:de|re_?de|de_?re|dir|tx_?en)(?![a-z0-9])", re.I)
+RS485_TX_COL_RE = re.compile(r"(?<![a-z0-9])(?:rs485_|uart\d*_)?(?:tx|di|ro|txd)(?![a-z0-9])", re.I)
+USB_DP_COL_RE = re.compile(r"(?<![a-z0-9])(?:usb\d*_)?(?:dp|d_?p|d\+|dplus)(?![a-z0-9])", re.I)
+USB_DM_COL_RE = re.compile(r"(?<![a-z0-9])(?:usb\d*_)?(?:dm|d_?m|d-|dminus)(?![a-z0-9])", re.I)
+USB_VBUS_COL_RE = re.compile(r"(?<![a-z0-9])(?:usb\d*_)?vbus(?![a-z0-9])", re.I)
+STANDARD_CAN_BITRATES = (50_000, 100_000, 125_000, 250_000, 500_000, 1_000_000)
 
 
 def normalize_time_unit(unit):
@@ -1589,17 +1599,409 @@ def _infer_reset_partner_channel(headers, primary):
     return None
 
 
+def _can_bus_key(column):
+    m = re.search(r"(?<![a-z0-9])((?:fd)?can\d+)(?![0-9])", str(column or ""), re.I)
+    return m.group(1).lower() if m else None
+
+
+def _rs485_bus_key(column):
+    m = re.search(r"(?<![a-z0-9])((?:lp)?usart?\d+|rs485_?\d+)(?![0-9])", str(column or ""), re.I)
+    return m.group(1).lower() if m else None
+
+
+def _usb_bus_key(column):
+    m = re.search(r"(?<![a-z0-9])(usb\d+)(?![0-9])", str(column or ""), re.I)
+    return m.group(1).lower() if m else None
+
+
+def _infer_can_partner_channel(headers, primary):
+    """Auto-pair CANH with CANL on the same bus instance (refuse cross-instance pairing)."""
+    p_bus = _can_bus_key(primary)
+    if CANH_COL_RE.search(primary):
+        cands = [
+            h for h in headers if h != primary and CANL_COL_RE.search(h)
+            and not (p_bus and _can_bus_key(h) and p_bus != _can_bus_key(h))
+        ]
+        return cands[0] if len(cands) == 1 else None
+    if CANL_COL_RE.search(primary):
+        cands = [
+            h for h in headers if h != primary and CANH_COL_RE.search(h)
+            and not (p_bus and _can_bus_key(h) and p_bus != _can_bus_key(h))
+        ]
+        return cands[0] if len(cands) == 1 else None
+    return None
+
+
+def _infer_rs485_partner_channel(headers, primary):
+    """Auto-pair RS485 DE/DIR with TX/DI on the same bus instance."""
+    p_bus = _rs485_bus_key(primary)
+    if RS485_DE_COL_RE.search(primary):
+        cands = [
+            h for h in headers if h != primary and RS485_TX_COL_RE.search(h)
+            and not (p_bus and _rs485_bus_key(h) and p_bus != _rs485_bus_key(h))
+        ]
+        return cands[0] if len(cands) == 1 else None
+    if RS485_TX_COL_RE.search(primary):
+        cands = [
+            h for h in headers if h != primary and RS485_DE_COL_RE.search(h)
+            and not (p_bus and _rs485_bus_key(h) and p_bus != _rs485_bus_key(h))
+        ]
+        return cands[0] if len(cands) == 1 else None
+    return None
+
+
+def _infer_usb_partner_channel(headers, primary):
+    """Auto-pair USB D+ with D- on the same USB bus instance."""
+    p_bus = _usb_bus_key(primary)
+    if USB_DP_COL_RE.search(primary):
+        cands = [
+            h for h in headers if h != primary and USB_DM_COL_RE.search(h)
+            and not (p_bus and _usb_bus_key(h) and p_bus != _usb_bus_key(h))
+        ]
+        return cands[0] if len(cands) == 1 else None
+    if USB_DM_COL_RE.search(primary):
+        cands = [
+            h for h in headers if h != primary and USB_DP_COL_RE.search(h)
+            and not (p_bus and _usb_bus_key(h) and p_bus != _usb_bus_key(h))
+        ]
+        return cands[0] if len(cands) == 1 else None
+    return None
+
+
+def _can_analysis(times, col1, vals1, unit1, col2=None, vals2=None, unit2=None):
+    """Analyze CAN differential (CANH/CANL) or single-ended (CANH/CANL/CAN_TX/CAN_RX) waveform."""
+    out = {"bus": "CAN", "differential": False}
+    findings: list[str] = []
+    if col2 is not None and vals2 is not None and unit1 != "logic" and unit2 != "logic":
+        out["differential"] = True
+        if CANL_COL_RE.search(col1) and CANH_COL_RE.search(col2):
+            canh_name, canh, canl_name, canl = col2, vals2, col1, vals1
+        else:
+            canh_name, canh, canl_name, canl = col1, vals1, col2, vals2
+        vdiff = [h - l for h, l in zip(canh, canl)]
+        vmin, vmax = min(vdiff), max(vdiff)
+        swapped = (vmin <= -1.1) and (vmax < 0.6)
+        eff_diff = [-v for v in vdiff] if swapped else vdiff
+        dom_bits = [1 if v >= 0.9 else 0 for v in eff_diff]
+        dom_ratio = sum(dom_bits) / max(len(dom_bits), 1)
+        stuck_dom = dom_ratio >= 0.85
+        no_act = max(abs(v) for v in vdiff) < 0.5
+        out.update({
+            "canh_channel": canh_name,
+            "canl_channel": canl_name,
+            "vdiff_min_V": round(vmin, 4),
+            "vdiff_max_V": round(vmax, 4),
+            "dominant_ratio": round(dom_ratio, 4),
+            "can_polarity_swapped": swapped,
+            "can_stuck_dominant": stuck_dom,
+            "can_no_activity": no_act,
+        })
+        if swapped:
+            findings.append(
+                f"差分电压 {canh_name}-{canl_name} 呈反向显性（最低 {vmin:.2f} V，最高 {vmax:.2f} V），"
+                "强指向 CANH 与 CANL 极性反接。"
+            )
+        if stuck_dom:
+            findings.append(f"CAN 总线 {dom_ratio * 100:.1f}% 时间处于显性电平，存在总线显性卡死或某节点拉死总线。")
+        elif no_act:
+            findings.append("CAN 差分幅值始终小于 0.5 V，总线处于静默隐性或未驱动。")
+    else:
+        bits, _ = _binarize_digital(vals1, unit1)
+        if bits is None:
+            dom_bits = [0] * len(vals1)
+            out["can_no_activity"] = True
+            out["can_stuck_dominant"] = False
+            out["can_polarity_swapped"] = False
+        else:
+            # CANH is active-high dominant; CANL / CAN_TX / CAN_RX are active-low dominant
+            is_canh_single = bool(CANH_COL_RE.search(col1) and not CANL_COL_RE.search(col1))
+            dom_bits = list(bits) if is_canh_single else [1 - b for b in bits]
+            dom_ratio = sum(dom_bits) / max(len(dom_bits), 1)
+            out["dominant_ratio"] = round(dom_ratio, 4)
+            out["can_stuck_dominant"] = dom_ratio >= 0.85
+            out["can_no_activity"] = dom_ratio == 0.0
+            out["can_polarity_swapped"] = False
+
+    # Estimate CAN bit rate strictly from interior runs (excluding partial window-boundary runs)
+    edge_indices = [i for i in range(1, len(dom_bits)) if dom_bits[i] != dom_bits[i - 1]]
+    out["edge_count"] = len(edge_indices)
+    interior_runs = [
+        times[edge_indices[k]] - times[edge_indices[k - 1]]
+        for k in range(1, len(edge_indices))
+        if times[edge_indices[k]] > times[edge_indices[k - 1]]
+    ]
+    step_s = statistics.median([b - a for a, b in zip(times, times[1:]) if b > a]) if len(times) >= 2 else 0.0
+    if len(interior_runs) >= 4:
+        runs_sorted = sorted(interior_runs)
+        bit_s = runs_sorted[max(0, int(len(runs_sorted) * 0.15))]
+        if bit_s > 0 and (step_s <= 0 or bit_s >= step_s * 1.9):
+            est_bps = round(1.0 / bit_s, 1)
+            nearest = min(STANDARD_CAN_BITRATES, key=lambda b: abs(b - est_bps))
+            err_pct = round(abs(est_bps / nearest - 1.0) * 100.0, 2)
+            out.update({
+                "bit_time_us": round(bit_s * 1e6, 3),
+                "estimated_bitrate_bps": est_bps,
+                "nearest_standard_bitrate_bps": nearest,
+                "bitrate_error_pct": err_pct,
+            })
+    out["can_findings"] = findings
+    return out
+
+
+def _rs485_analysis(times, col1, vals1, unit1, col2=None, vals2=None, unit2=None):
+    """Analyze RS485 TX + DE/DIR timing in O(N) time with full-frame DE coverage verification."""
+    out = {"bus": "RS485"}
+    findings: list[str] = []
+    if col2 is not None and vals2 is not None:
+        if RS485_DE_COL_RE.search(col1) and not RS485_DE_COL_RE.search(col2):
+            de_col, de_vals, de_u, tx_col, tx_vals, tx_u = col1, vals1, unit1, col2, vals2, unit2
+        elif RS485_DE_COL_RE.search(col2) and not RS485_DE_COL_RE.search(col1):
+            de_col, de_vals, de_u, tx_col, tx_vals, tx_u = col2, vals2, unit2, col1, vals1, unit1
+        else:
+            tx_col, tx_vals, tx_u, de_col, de_vals, de_u = col1, vals1, unit1, col2, vals2, unit2
+    else:
+        tx_col, tx_vals, tx_u = col1, vals1, unit1
+        de_col, de_vals, de_u = None, None, None
+
+    out["tx_channel"] = tx_col
+    tx_bits, _ = _binarize_digital(tx_vals, tx_u)
+    tx_edge_indices: list[int] = []
+    bit_s = None
+    if tx_bits is not None:
+        tx_edge_indices = [i for i in range(1, len(tx_bits)) if tx_bits[i] != tx_bits[i - 1]]
+        out["tx_edge_count"] = len(tx_edge_indices)
+        if len(tx_edge_indices) >= 2:
+            uinfo = _uart_analysis(times, tx_bits)
+            out.update({k: v for k, v in uinfo.items() if k in ("baud", "nearest_standard", "bit_us", "min_run_us")})
+            if uinfo.get("bit_us"):
+                bit_s = float(uinfo["bit_us"]) * 1e-6
+    else:
+        out["tx_edge_count"] = 0
+
+    if de_col is not None and de_vals is not None:
+        out["de_channel"] = de_col
+        de_bits, _ = _binarize_digital(de_vals, de_u)
+        if de_bits is None:
+            mean_de = statistics.fmean(de_vals)
+            de_thresh = 0.5 if de_u == "logic" else 1.2
+            de_high = [1 if mean_de >= de_thresh else 0] * len(de_vals)
+        else:
+            de_high = de_bits
+        # Detect DE active-high windows in O(N)
+        de_windows: list[tuple[int, int, bool]] = []  # (start_idx, end_idx, observed_release)
+        in_win = False
+        w_start = 0
+        for idx, b in enumerate(de_high):
+            if b == 1 and not in_win:
+                in_win = True
+                w_start = idx
+            elif b == 0 and in_win:
+                de_windows.append((w_start, idx, True))
+                in_win = False
+        if in_win:
+            de_windows.append((w_start, len(de_high) - 1, False))
+        out["de_window_count"] = len(de_windows)
+        out["de_never_asserted"] = (len(de_windows) == 0 and len(tx_edge_indices) > 0)
+        out["de_stuck_high"] = (len(de_windows) == 1 and not de_windows[0][2] and de_high[0] == 1)
+
+        # O(N) verification of TX edges vs DE windows using bisect
+        tx_edges_while_de_low = sum(1 for ei in tx_edge_indices if de_high[ei] == 0)
+        tx_edges_after_de_drop = 0
+        tx_mid_low_at_de_drop = 0
+        guard_s = (bit_s * 12.0) if bit_s else max((times[-1] - times[0]) * 0.25, 1e-4)
+        for ws, we, released in de_windows:
+            if not released or we >= len(de_high) - 1:
+                continue
+            t_drop = times[we]
+            if tx_bits is not None and tx_bits[we] == 0:
+                tx_mid_low_at_de_drop += 1
+            pos = bisect.bisect_left(tx_edge_indices, we)
+            while pos < len(tx_edge_indices):
+                ei = tx_edge_indices[pos]
+                if (times[ei] - t_drop) > guard_s:
+                    break
+                if de_high[ei] == 0:
+                    tx_edges_after_de_drop += 1
+                pos += 1
+
+        # Verify full-frame coverage: every TX edge occurs while DE=1, DE stays high past
+        # the final TX edge + stop-bit margin (>= 0.8 * bit_s), and DE is then observed releasing to 0!
+        de_covers_stop_bit = False
+        de_released_after_tx = False
+        if tx_edge_indices and tx_edges_while_de_low == 0 and bit_s and bit_s > 0:
+            last_tx_idx = tx_edge_indices[-1]
+            last_tx_t = times[last_tx_idx]
+            for ws, we, released in de_windows:
+                if ws <= last_tx_idx < we and released:
+                    de_released_after_tx = True
+                    if (times[we] - last_tx_t) >= bit_s * 0.8:
+                        de_covers_stop_bit = True
+                    break
+
+        stop_bit_clipped = bool(
+            tx_edge_indices and tx_edges_while_de_low == 0 and bit_s and bit_s > 0
+            and de_released_after_tx and not de_covers_stop_bit
+        )
+        premature = (
+            tx_edges_after_de_drop >= 1
+            or (tx_mid_low_at_de_drop >= 1 and len(tx_edge_indices) >= 2)
+            or (len(de_windows) >= 1 and tx_edges_while_de_low >= 1)
+            or stop_bit_clipped
+        )
+        out["tx_edges_while_de_low"] = tx_edges_while_de_low
+        out["tx_edges_after_de_drop"] = tx_edges_after_de_drop
+        out["de_covers_stop_bit"] = de_covers_stop_bit
+        out["de_released_after_tx"] = de_released_after_tx
+        out["de_premature_deassert"] = premature
+        out["de_covers_full_tx"] = bool(
+            not premature
+            and not out["de_never_asserted"]
+            and not out["de_stuck_high"]
+            and len(tx_edge_indices) >= 4
+            and tx_edges_while_de_low == 0
+            and de_released_after_tx
+            and de_covers_stop_bit
+        )
+        if out["de_never_asserted"]:
+            findings.append(f"RS485 发送引脚 {tx_col} 有数据翻转，但方向使能脚 {de_col} 全程保持低电平未拉高。")
+        elif premature:
+            findings.append(
+                f"RS485 方向脚 {de_col} 未完整包覆 {tx_col} 发送过程"
+                f"（DE 为低期间存在 {tx_edges_while_de_low} 次 TX 跳变，DE 拉低后仍有 {tx_edges_after_de_drop} 次跳变），"
+                "将导致数据帧尾部字节或停止位被截断、从机频报 CRC 校验失败。"
+            )
+    out["rs485_findings"] = findings
+    return out
+
+
+def _usb_analysis(times, col1, vals1, unit1, col2=None, vals2=None, unit2=None):
+    """Analyze USB D+/D- (or VBUS) pull-up speed, polarity swap, and SE0 reset with unit awareness."""
+    out = {"bus": "USB"}
+    findings: list[str] = []
+    dp_col = dm_col = vbus_col = None
+    dp_vals = dm_vals = vbus_vals = None
+    dp_u = dm_u = vbus_u = None
+    for cname, cvals, cunit in ((col1, vals1, unit1), (col2, vals2, unit2)):
+        if cname is None or cvals is None:
+            continue
+        if USB_VBUS_COL_RE.search(cname):
+            vbus_col, vbus_vals, vbus_u = cname, cvals, cunit
+        elif USB_DP_COL_RE.search(cname) and dp_col is None:
+            dp_col, dp_vals, dp_u = cname, cvals, cunit
+        elif USB_DM_COL_RE.search(cname) and dm_col is None:
+            dm_col, dm_vals, dm_u = cname, cvals, cunit
+        elif dp_col is None:
+            dp_col, dp_vals, dp_u = cname, cvals, cunit
+        else:
+            dm_col, dm_vals, dm_u = cname, cvals, cunit
+
+    if vbus_col and vbus_vals:
+        if vbus_u == "logic":
+            out.update({
+                "vbus_channel": vbus_col, "vbus_unit": "logic",
+                "vbus_low": False, "vbus_voltage_verified": False,
+            })
+        else:
+            vmin = min(vbus_vals)
+            vnom = _percentile(vbus_vals, 0.8)
+            out.update({
+                "vbus_channel": vbus_col,
+                "vbus_nominal_V": round(vnom, 3),
+                "vbus_min_V": round(vmin, 3),
+                "vbus_low": vmin < 4.4,
+                "vbus_voltage_verified": True,
+            })
+            if vmin < 4.4:
+                findings.append(f"USB VBUS 最低跌至 {vmin:.2f} V（低于 4.4 V），存在供电不足或限流跌落。")
+
+    if dp_col and dp_vals is not None:
+        dp_max = max(dp_vals)
+        dp_min = min(dp_vals)
+        dp_bits, _ = _binarize_digital(dp_vals, dp_u or "V")
+        dp_edges = sum(1 for i in range(1, len(dp_bits)) if dp_bits[i] != dp_bits[i - 1]) if dp_bits else 0
+        out.update({
+            "dp_channel": dp_col, "dp_high_V": round(dp_max, 3),
+            "dp_low_V": round(dp_min, 3), "dp_edges": dp_edges,
+        })
+    if dm_col and dm_vals is not None:
+        dm_max = max(dm_vals)
+        dm_min = min(dm_vals)
+        dm_bits, _ = _binarize_digital(dm_vals, dm_u or "V")
+        dm_edges = sum(1 for i in range(1, len(dm_bits)) if dm_bits[i] != dm_bits[i - 1]) if dm_bits else 0
+        out.update({
+            "dm_channel": dm_col, "dm_high_V": round(dm_max, 3),
+            "dm_low_V": round(dm_min, 3), "dm_edges": dm_edges,
+        })
+
+    if dp_vals is not None and dm_vals is not None:
+        is_logic = (dp_u == "logic" or dm_u == "logic")
+        low_th = 0.5 if is_logic else 0.6
+        high_th = 0.5 if is_logic else 2.4
+        out["usb_voltage_level_verified"] = not is_logic
+
+        # Detect SE0 intervals (both D+ and D- <= low_th) and non-SE0 idle/recovered samples
+        se0_max_ms = 0.0
+        se0_start = None
+        non_se0_dp: list[float] = []
+        non_se0_dm: list[float] = []
+        for idx, (vp, vm) in enumerate(zip(dp_vals, dm_vals)):
+            if vp <= low_th and vm <= low_th:
+                if se0_start is None:
+                    se0_start = times[idx]
+            else:
+                non_se0_dp.append(vp)
+                non_se0_dm.append(vm)
+                if se0_start is not None:
+                    se0_max_ms = max(se0_max_ms, (times[idx] - se0_start) * 1000.0)
+                    se0_start = None
+        if se0_start is not None:
+            se0_max_ms = max(se0_max_ms, (times[-1] - se0_start) * 1000.0)
+
+        if non_se0_dp:
+            dp_act = _percentile(non_se0_dp, 0.85)
+            dm_act = _percentile(non_se0_dm, 0.85)
+            if is_logic:
+                fs_pullup = dp_act >= high_th and dm_act < low_th
+                ls_pullup = dm_act >= high_th and dp_act < low_th
+                no_pullup = False
+            else:
+                fs_pullup = dp_act >= high_th and dm_act <= low_th and dp_act > dm_act + 1.0
+                ls_pullup = dm_act >= high_th and dp_act <= low_th and dm_act > dp_act + 1.0
+                no_pullup = dp_act <= 0.8 and dm_act <= 0.8
+        else:
+            fs_pullup = False
+            ls_pullup = False
+            no_pullup = True
+
+        out.update({
+            "usb_fs_pullup_detected": fs_pullup,
+            "usb_ls_pullup_detected": ls_pullup,
+            "usb_no_pullup": no_pullup,
+            "usb_se0_max_ms": round(se0_max_ms, 3),
+            "usb_se0_reset_detected": (not no_pullup) and se0_max_ms >= 2.5,
+        })
+        if no_pullup:
+            findings.append("USB D+ 与 D- 全程处于低电平，未检出 1.5 kΩ 上拉，主机无法感知设备接入。")
+        elif ls_pullup:
+            findings.append(
+                f"USB 仅 D- 存在高电平上拉（{out['dm_high_V']:.2f}）而 D+ 为低，"
+                "若目标器件为全速（FS）USB 设备，强指向 D+/D- 差分线反接或上拉错接至 D-。"
+            )
+    out["usb_findings"] = findings
+    return out
+
+
 def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     """Read an inclusive time window. Headers, units and probe identity are explicit.
 
     ``task`` selects the analysis: ``auto`` decides from the declared unit and
     bus column pairing, ``dc`` / ``ripple`` / ``uart`` / ``i2c`` / ``spi`` /
-    ``pwm`` / ``reset`` force one.
+    ``pwm`` / ``reset`` / ``can`` / ``rs485`` / ``usb`` force one.
     A missing time or value unit is reported as ``missing_units`` instead of
     silently producing unitless numbers.  Passing ``raw_bytes`` ensures the
     analysis uses a single immutable snapshot without re-reading disk.
     """
-    if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset"):
+    if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
         raise ValueError(f"不支持的波形分析模式：{task}")
     if raw_bytes is None:
         path = Path(base) / spec["file"]
@@ -1638,6 +2040,18 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
             rst_partner = _infer_reset_partner_channel(headers, spec["channel"])
             if rst_partner:
                 secondary_channel = rst_partner
+        if secondary_channel is None and task in ("auto", "can"):
+            can_partner = _infer_can_partner_channel(headers, spec["channel"])
+            if can_partner:
+                secondary_channel = can_partner
+        if secondary_channel is None and task in ("auto", "rs485"):
+            rs485_partner = _infer_rs485_partner_channel(headers, spec["channel"])
+            if rs485_partner:
+                secondary_channel = rs485_partner
+        if secondary_channel is None and task in ("auto", "usb"):
+            usb_partner = _infer_usb_partner_channel(headers, spec["channel"])
+            if usb_partner:
+                secondary_channel = usb_partner
 
     effective_mode_hint = task
     if task == "auto":
@@ -1657,6 +2071,21 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
             or (RAIL_COL_RE.search(ch0) and RESET_COL_RE.search(secondary_channel))
         ):
             effective_mode_hint = "reset"
+        elif (secondary_channel and (
+            (CANH_COL_RE.search(ch0) and CANL_COL_RE.search(secondary_channel))
+            or (CANL_COL_RE.search(ch0) and CANH_COL_RE.search(secondary_channel))
+        )) or CAN_SINGLE_COL_RE.search(ch0):
+            effective_mode_hint = "can"
+        elif secondary_channel and (
+            (RS485_DE_COL_RE.search(ch0) and RS485_TX_COL_RE.search(secondary_channel))
+            or (RS485_TX_COL_RE.search(ch0) and RS485_DE_COL_RE.search(secondary_channel))
+        ):
+            effective_mode_hint = "rs485"
+        elif secondary_channel and (
+            (USB_DP_COL_RE.search(ch0) and USB_DM_COL_RE.search(secondary_channel))
+            or (USB_DM_COL_RE.search(ch0) and USB_DP_COL_RE.search(secondary_channel))
+        ):
+            effective_mode_hint = "usb"
     if effective_mode_hint == "spi" and not extra_spi_channels and spec.get("channel") in headers:
         spi_partners = [
             c for c in _infer_spi_partner_channels(headers, spec["channel"])
@@ -1679,7 +2108,7 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     sec_row_unit = None
     sec_hdr_u = None
     sec_declared_unit = None
-    if effective_mode_hint in ("i2c", "spi", "reset") and secondary_channel:
+    if effective_mode_hint in ("i2c", "spi", "reset", "can", "rs485", "usb") and secondary_channel:
         if secondary_channel not in headers:
             raise ValueError(f"{file_label} 缺少第二通道列 {secondary_channel}")
         if unit_row:
@@ -1734,11 +2163,11 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     if start >= end:
         raise ValueError("时间窗起点应小于终点")
 
-    mode = effective_mode_hint if effective_mode_hint in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset") else (
+    mode = effective_mode_hint if effective_mode_hint in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb") else (
         "uart" if norm_v_decl == "logic" else "dc")
 
     extra_channels_data: list[tuple[str, list[float], str]] = []
-    if mode in ("i2c", "spi", "reset") and secondary_channel:
+    if mode in ("i2c", "spi", "reset", "can", "rs485", "usb") and secondary_channel:
         norm_sec_unit = normalize_value_unit(sec_declared_unit)
         if norm_sec_unit not in VALUE_FACTORS:
             raise ValueError(f"不支持的第二通道单位：{sec_declared_unit}")
@@ -1824,6 +2253,33 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
             meta["secondary_channel"] = secondary_channel
             meta["secondary_unit"] = norm_sec_unit
         meta.update(_reset_analysis(
+            times, spec["channel"], values, norm_v_decl,
+            secondary_channel, sec_values, norm_sec_unit,
+        ))
+        return meta
+    if mode == "can":
+        if secondary_channel:
+            meta["secondary_channel"] = secondary_channel
+            meta["secondary_unit"] = norm_sec_unit
+        meta.update(_can_analysis(
+            times, spec["channel"], values, norm_v_decl,
+            secondary_channel, sec_values, norm_sec_unit,
+        ))
+        return meta
+    if mode == "rs485":
+        if secondary_channel:
+            meta["secondary_channel"] = secondary_channel
+            meta["secondary_unit"] = norm_sec_unit
+        meta.update(_rs485_analysis(
+            times, spec["channel"], values, norm_v_decl,
+            secondary_channel, sec_values, norm_sec_unit,
+        ))
+        return meta
+    if mode == "usb":
+        if secondary_channel:
+            meta["secondary_channel"] = secondary_channel
+            meta["secondary_unit"] = norm_sec_unit
+        meta.update(_usb_analysis(
             times, spec["channel"], values, norm_v_decl,
             secondary_channel, sec_values, norm_sec_unit,
         ))

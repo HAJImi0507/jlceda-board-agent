@@ -39,12 +39,24 @@ _DOMAIN_PATTERNS = {
         r"(?:\bspi\d*\b|mosi|miso|sclk|cpol|cpha|片选|\bcs\d*\b)",
         re.I,
     ),
+    "can": re.compile(
+        r"(?:\b(?:fd)?can\d*\b|canh|canl|bus[_\s-]?off|终端电阻|差分显性)",
+        re.I,
+    ),
+    "rs485": re.compile(
+        r"(?:rs485|485|方向脚|de_?pin|提前拉低|半双工)",
+        re.I,
+    ),
+    "usb": re.compile(
+        r"(?:\busb\d*\b|vbus|d\+|d-|枚举|48\s*mhz|上拉\s*1\.5)",
+        re.I,
+    ),
     "dma": re.compile(
         r"(?:\bdma\d*\b|直接内存|传输计数|ccmram|d-?cache)",
         re.I,
     ),
     "software_runtime": re.compile(
-        r"(?:hardfault|memmanage|busfault|usagefault|看门狗|iwdg|wwdg|watchdog|nvic|中断|rtos|栈溢出|状态机|panic|backtrace)",
+        r"(?:hardfault|memmanage|busfault|usagefault|看门狗|iwdg|wwdg|watchdog|nvic|中断|rtos|freertos|栈溢出|优先级反转|死锁|状态机|vtor|bootloader|flash|eeprom|panic|backtrace)",
         re.I,
     ),
     "power_elec": re.compile(
@@ -65,6 +77,13 @@ def _hypothesis_domains(location: dict, observation: str) -> set[str]:
 
 _SOFTWARE_ROOT_CAUSE_CATEGORIES = ("固件配置", "驱动与协议", "运行逻辑")
 _LOCATABLE_SOFTWARE_KINDS = ("firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot")
+# Catch software/firmware root-cause claims even if an LLM labels category="其他" and omits rule_id/software
+_SOFTWARE_ROOT_CAUSE_TEXT_RE = re.compile(
+    r"(?:PLL\s*分频|时钟树|时钟配置|位时序配置|过滤器(?:未启用|禁用)|回环模式|驱动释放|DE\s*提前拉低|"
+    r"CS\s*提前拉高|固件配置|代码配置|中断优先级|栈溢出|VTOR|向量表|软件看门狗|漏加\s*volatile|"
+    r"地址左移|波特率配置错误|未调用\s*[A-Za-z0-9_]*Init|FromISR|HAL_Delay\s*死锁|CCMRAM|DTCM)",
+    re.I,
+)
 
 
 def _evidence_domains(meta: dict) -> set[str]:
@@ -78,6 +97,12 @@ def _evidence_domains(meta: dict) -> set[str]:
                 domains.add("i2c")
             elif task == "spi":
                 domains.add("spi")
+            elif task == "can":
+                domains.add("can")
+            elif task == "rs485":
+                domains.add("rs485")
+            elif task == "usb":
+                domains.add("usb")
             elif task == "pwm":
                 domains.add("clock_tree")
             elif task == "reset":
@@ -123,6 +148,7 @@ def _evidence_supports_hypothesis(location: dict, observation: str,
         category in _SOFTWARE_ROOT_CAUSE_CATEGORIES
         or bool(sw_locs)
         or (bool(rule_id) and str(rule_id).startswith("FW_"))
+        or bool(_SOFTWARE_ROOT_CAUSE_TEXT_RE.search(hyp_text))
     )
 
     # Backend-verified cross-check confirmation eligibility requires strict match on:

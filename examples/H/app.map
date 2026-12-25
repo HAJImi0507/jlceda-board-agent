@@ -1,0 +1,6 @@
+Memory Configuration
+.isr_vector     0x08008000      0x10c build/startup_stm32f103xb.o
+                0x08008000                g_pfnVectors
+.text.App_MainLoop
+                0x08008200       0x40 build/main.o
+                0x08008200                App_MainLoop
