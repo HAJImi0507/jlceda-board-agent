@@ -59,7 +59,7 @@ _CLOCK_LOG_RE = re.compile(
     r"\b(SYSCLK(?:_HZ)?|HCLK(?:_HZ)?|APB1(?:_HZ)?|APB2(?:_HZ)?|PCLK1|PCLK2|CLK)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)?\b",
     re.I,
 )
-_BUILD_ID_RE = re.compile(r"\b(?:build[_-]?id|fw[_-]?ver(?:sion)?|commit)\s*[:=]\s*([A-Za-z0-9._\-]{2,48})", re.I)
+_BUILD_ID_RE = re.compile(r"\b(?:(?:gnu[_-]?)?build[_-]?id|fw[_-]?ver(?:sion)?|commit)\s*[:=]\s*([A-Za-z0-9._\-]{2,128})", re.I)
 _I2C_ADDR_LOG_RE = re.compile(
     r"\bI2C\d*\b.*?(?:addr(?:ess)?|dev)\s*[:=]?\s*(0x[0-9a-fA-F]{2}|\d{1,3}).*?\b(NACK|ACK|TIMEOUT|ERROR|OK)\b",
     re.I,
@@ -80,7 +80,7 @@ _ESP32_PANIC_RE = re.compile(
 _ESP32_RST_RE = re.compile(r"\brst\s*:\s*(0x[0-9a-fA-F]+)\s*\(([A-Z0-9_]+)\)", re.I)
 _ESP32_BACKTRACE_RE = re.compile(r"\bBacktrace\s*:\s*((?:0x[0-9a-fA-F]+:0x[0-9a-fA-F]+\s*)+)", re.I)
 _TS_PREFIX_RE = re.compile(
-    r"^\s*\[\s*(\d+(?:\.\d+)?)\s*(ms|s|us|µs)?\s*\]",
+    r"^\s*\[\s*(\d{1,16}(?:\.\d{1,12})?)\s*(ms|s|us|µs|μs)?\s*\]",
     re.I,
 )
 # Stage 3 (P2) runtime patterns: RTOS, state machine, Flash/EEPROM, CAN/RS485/USB
@@ -224,6 +224,9 @@ def decode_riscv_fault(registers: dict[str, int]) -> dict | None:
 _GCC_SECTION_RE = re.compile(
     r"^\s*\.(?:text|rodata|data|bss|isr_vector|ramfunc)(?:\.([A-Za-z_][\w$.]*))?\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(.*)$"
 )
+_GCC_SECTION_NAME = re.compile(
+    r"^\s*\.(?:text|rodata|data|bss|isr_vector|ramfunc)(?:\.[A-Za-z_][\w$.]*)?\s*$"
+)
 _GCC_SYMBOL_RE = re.compile(
     r"^\s{10,}(0x[0-9a-fA-F]+)\s+([A-Za-z_][\w$]*)\s*$"
 )
@@ -302,6 +305,14 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
 
     Never invents source file line numbers (``.map`` lacks DWARF debug lines).
     """
+    if file_name.lower().endswith((".elf", ".axf")):
+        from .debug_image import DebugFormatError, parse_debug_image
+        try:
+            return parse_debug_image(evidence_id, file_name, raw, sha256)
+        except DebugFormatError as exc:
+            # A damaged or unsupported image must not suppress register decoding.
+            return {"evidence_id": evidence_id, "file": file_name, "format": "unsupported",
+                    "symbols": [], "source_line_available": False, "notes": [str(exc)]}
     truncated = len(raw) > MAX_MAP_BYTES
     body = raw[:MAX_MAP_BYTES] if truncated else raw
     text = _decode_bytes(body)
@@ -315,12 +326,27 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
 
     symbols: list[dict] = []
     seen: set[tuple[int, str]] = set()
+    current_sec_start = 0
     current_sec_end: int | None = None
+    pending_section = ""
     current_obj: str = ""
     fmt = "unknown"
     vector_table_addr: int | None = None
 
     for line in scan_lines:
+        # GNU ld wraps long input-section names onto the preceding line.
+        # Consume at most one continuation, never pair across unrelated records.
+        if pending_section:
+            joined = pending_section + " " + line.lstrip()
+            pending_section = ""
+            if _GCC_SECTION_RE.match(joined):
+                line = joined
+        if _GCC_SECTION_NAME.fullmatch(line):
+            pending_section = line.strip()
+            current_sec_end = None
+            continue
+        if line.lstrip().startswith("."):
+            current_sec_end = None
         m_keil = _KEIL_SYMBOL_RE.match(line)
         if m_keil:
             fmt = "keil_armcc"
@@ -345,6 +371,7 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
             addr = int(m_sec.group(2), 16)
             size = int(m_sec.group(3), 16)
             obj = m_sec.group(4).strip()[:120]
+            current_sec_start = addr
             current_sec_end = addr + size if size > 0 else None
             current_obj = obj
             if ".isr_vector" in line and vector_table_addr is None and addr > 0:
@@ -364,7 +391,7 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
             name = m_sym.group(2)
             if name in ("g_pfnVectors", "__Vectors", "_isr_vector") and vector_table_addr is None and addr > 0:
                 vector_table_addr = addr
-            if addr > 0 and addr < current_sec_end and (addr, name) not in seen:
+            if 0 < addr and current_sec_start <= addr < current_sec_end and (addr, name) not in seen:
                 seen.add((addr, name))
                 symbols.append({
                     "name": name, "addr": addr, "addr_hex": f"0x{addr:08X}",
@@ -388,8 +415,37 @@ def parse_symbol_map(evidence_id: str, file_name: str, raw: bytes, *,
     }
 
 
+def _select_images(maps, ids, architecture):
+    """A human release tag is not necessarily a GNU build ID."""
+    fingerprints = {str(v).lower().removeprefix("0x") for v in ids
+                    if re.fullmatch(r"(?:0x)?[0-9a-f]{8,128}", str(v), re.I)}
+    usable, matched, notes = {}, {}, []
+    for mid, image in maps.items():
+        notes.extend(f"{mid} {note}" for note in image.get("notes", ()))
+        if image.get("format") == "unsupported":
+            continue
+        if architecture and image.get("machine") not in (None, architecture):
+            notes.append(f"{mid} 的指令集与异常现场不符，未用于定位。")
+            continue
+        fingerprint = image.get("gnu_build_id")
+        if fingerprint and fingerprints:
+            if {fingerprint} == fingerprints:
+                matched[mid] = image
+            else:
+                notes.append(f"{mid} 的构建编号与日志不一致或日志混合多个构建，未用于定位。")
+            continue
+        usable[mid] = image
+    if matched:
+        return matched, True, notes
+    if len(fingerprints) > 1:
+        return {}, False, notes + ["日志中包含多个构建编号，请按构建拆分后再定位。"]
+    if any(m.get("format") == "elf32" for m in usable.values()):
+        notes.append("缺少可比对的 GNU 构建编号，请确认映像与运行中的程序一致。")
+    return usable, False, notes
+
+
 def resolve_address_in_maps(addr: int, symbol_maps: dict[str, dict]) -> dict | None:
-    """Resolve a 32-bit PC/LR/backtrace address to the enclosing symbol across ``.map`` files."""
+    """Resolve an address to an unambiguous function and, when present, its line table."""
     if not isinstance(addr, int) or addr <= 0:
         return None
     target = addr & ~1  # Normalize Cortex-M Thumb bit 0
@@ -399,8 +455,14 @@ def resolve_address_in_maps(addr: int, symbol_maps: dict[str, dict]) -> dict | N
         # Prefer exact range hit [s.addr, s.addr + s.size)
         for s in syms:
             start = s["addr"]
-            end = start + max(s.get("size") or 0, 2)
+            end = start + (s["size"] if mdata.get("format") == "elf32" else max(s.get("size") or 0, 2))
             if start <= target < end:
+                if best and mdata.get("format") == "elf32" and best["symbol"] != s["name"]:
+                    return None
+                if best is not None and best["map_evidence_id"] != mid:
+                    # Different builds can have overlapping flash address ranges.
+                    # Choosing the nearest symbol across such files is unsound.
+                    return None
                 offset = target - start
                 if best is None or offset < best["offset"]:
                     best = {
@@ -413,6 +475,16 @@ def resolve_address_in_maps(addr: int, symbol_maps: dict[str, dict]) -> dict | N
                         "object": s.get("object") or "",
                         "source_line_available": False,
                     }
+    if best:
+        image = symbol_maps[best["map_evidence_id"]]
+        if image.get("format") == "elf32":
+            best.update(format="elf32", machine=image["machine"], gnu_build_id=image.get("gnu_build_id", ""))
+            # Half-open ranges deliberately leave gaps between DWARF sequences.
+            matches = {(path, line, column) for left, right, path, line, column in image["rows"]
+                       if left <= target < right}
+            if len(matches) == 1:
+                filename, line, column = matches.pop()
+                best.update(source_line_available=True, source_file=filename, line=line, column=column)
     return best
 
 
@@ -518,7 +590,7 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
         try:
             snap = json.loads(text)
             if isinstance(snap, dict):
-                _add_unique(build_ids, str(snap["build_id"]).strip() if snap.get("build_id") else None)
+                _add_unique(build_ids, str(snap.get("gnu_build_id") or snap.get("build_id") or "").strip())
                 _add_unique(run_ids, str(snap["run_id"]).strip() if snap.get("run_id") else None)
                 regs_obj = snap.get("registers") if isinstance(snap.get("registers"), dict) else snap
                 for rk, rv in regs_obj.items():
@@ -583,12 +655,12 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
             json_line_count += 1
             ev_type = str(obj.get("event") or obj.get("type") or "").strip().lower()
             inst = _norm_periph(obj.get("instance") or obj.get("peripheral"))
-            _add_unique(build_ids, str(obj["build_id"]).strip() if obj.get("build_id") else None)
+            _add_unique(build_ids, str(obj.get("gnu_build_id") or obj.get("build_id") or "").strip())
             _add_unique(run_ids, str(obj["run_id"]).strip() if obj.get("run_id") else None)
             t_info = {}
             for tk in ("t_us", "t_ms", "t_s"):
                 v_t = obj.get(tk)
-                if isinstance(v_t, (int, float)) and not isinstance(v_t, bool) and math.isfinite(v_t):
+                if type(v_t) in (int, float) and -1e17 < v_t < 1e17:
                     t_info[tk] = v_t
 
             if ev_type in ("boot", "reset", "startup"):
@@ -694,11 +766,13 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
                 if m_ts:
                     raw_t = float(m_ts.group(1))
                     u_t = (m_ts.group(2) or "ms").lower()
-                    ts_ms = raw_t * 1000.0 if u_t == "s" else (raw_t / 1000.0 if u_t in ("us", "µs") else raw_t)
+                    ts_ms = raw_t * 1000.0 if u_t == "s" else (raw_t / 1000.0 if u_t in ("us", "µs", "μs") else raw_t)
                     boot_timestamps_ms.append(ts_ms)
                 rec_b = {"line": line_no, "text": stripped[:180]}
                 if ts_ms is not None:
                     rec_b["t_ms"] = round(ts_ms, 3)
+                    if not m_ts.group(2):
+                        rec_b["unit_assumed"] = True
                 boot_events.append(rec_b)
                 state_history.append({"line": line_no, "state": "__BOOT_BOUNDARY__"})
 
@@ -895,7 +969,9 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
     cortex_m_fault = decode_cortex_m_fault(extracted_registers)
     riscv_fault = decode_riscv_fault(extracted_registers)
     resolved_symbols: list[dict] = []
-    if symbol_maps:
+    architecture = "RISC-V" if riscv_fault else "Arm" if cortex_m_fault else None
+    selected, build_verified, symbol_notes = _select_images(symbol_maps or {}, build_ids, architecture)
+    if selected:
         addrs_to_resolve: list[tuple[str, int]] = []
         if cortex_m_fault:
             if "pc" in cortex_m_fault:
@@ -912,9 +988,12 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
         for idx_bt, bt in enumerate(backtrace_addrs[:8]):
             addrs_to_resolve.append((f"BT[{idx_bt}]", bt["pc"]))
         for role, addr_val in addrs_to_resolve:
-            hit = resolve_address_in_maps(addr_val, symbol_maps)
+            hit = resolve_address_in_maps(addr_val, selected)
             if hit:
-                resolved_symbols.append({"role": role, "address": f"0x{addr_val:08X}", **hit})
+                resolved_symbols.append({"role": role, "address": f"0x{addr_val:08X}",
+                                         "build_id_match": build_verified, **hit})
+            elif role in ("PC", "MEPC"):
+                symbol_notes.append(f"{role} 0x{addr_val:08X} 未命中唯一的函数区间，未推测行号。")
         if cortex_m_fault and resolved_symbols:
             cortex_m_fault["resolved_symbols"] = resolved_symbols
         if riscv_fault and resolved_symbols:
@@ -1019,7 +1098,7 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
             "vector_table_addr": mdata["vector_table_addr"],
             "vector_table_addr_hex": mdata["vector_table_addr_hex"],
         }
-        for mid, mdata in (symbol_maps or {}).items()
+        for mid, mdata in selected.items()
         if mdata.get("vector_table_addr") is not None
     ]
 
@@ -1029,6 +1108,10 @@ def analyze_runtime_evidence(evidence_id: str, file_name: str, raw: bytes, *,
         "sha256": sha256 or hashlib.sha256(raw).hexdigest(),
         "format": fmt,
         "task": task,
+        "symbol_maps_loaded": list(symbol_maps or {}),
+        "symbol_notes": symbol_notes[:12],
+        "selected_maps": list(selected),
+        "build_id_match": build_verified,
         "peripheral_filter": target_periph,
         "total_lines": total_lines,
         "scanned_lines": len(scan_lines),

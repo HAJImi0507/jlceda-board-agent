@@ -11,9 +11,11 @@ import json
 import re
 
 from .agent import ReviewCancelled
+from .insights import RULE_TITLES, tool_summary
+from .bench import bind_probe, ripple_comparison, supply_check
 from .tools import ToolError, uart_instance_key, uart_instance_label
 
-BAUD_TOLERANCE = 0.05
+from .verification import BAUD_TOLERANCE, uart_retest_matches
 
 
 def _distance_text(hint):
@@ -23,7 +25,9 @@ def _distance_text(hint):
             return f"{value} {key.split('_', 1)[1]}"
     return "未知"
 POWER_NET = re.compile(r"^(?:VIN|VOUT|3V3|5V|VCC|VDD|1V8|1V2|EN|VBUS)$", re.I)
-SHORT_SYMPTOM = re.compile(r"(?:短路|发烫|发热|烧毁|冒烟|过流|限流|拉死|烧焦|击穿|0\s*Ω|0\.\d+\s*Ω|保险丝)", re.I)
+SHORT_SYMPTOM = re.compile(
+    r"(?:短路|发烫|发热|烧毁|冒烟|过流|限流|拉死|烧焦|击穿|保险丝|"
+    r"(?<![\d.])0(?:\.\d+)?\s*Ω(?!\s*(?:电阻|跳线|隔离|串联)))", re.I)
 SILENT_FAIL_SYMPTOM = re.compile(
     r"(?:表面|外观|完好|正常|灯亮|不工作|无响应|没反应|不运行|跑不起来|连不上|下载失败|乱码|卡死|复位|没输出|无输出|启动不了|无法启动)",
     re.I,
@@ -73,8 +77,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     check_cancelled()
 
     def emit(tool, arguments, result, ok=True, error=None):
-        summary = error or (", ".join(f"{k}={v}" for k, v in list(result.items())[:3])
-                            if isinstance(result, dict) else str(result)[:120])
+        summary = error or tool_summary(result)
         step = {"step": len(trace) + 1, "tool": tool, "arguments": arguments,
                 "ok": ok, "error": error, "summary": summary,
                 "provider": "offline", "model": "deterministic"}
@@ -184,7 +187,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 checks.append({
                     "id": f"check_unrouted_{first['net']}", "evidence": b_ev,
                     "instruction": f"断电测量 {label} 上 {first['net']} 两个焊盘（{first['pads'][0]} 与 {first['pads'][1]}）间的通断。",
-                    "expected_if_true": "万用表测得开路（高阻），证实 PCB 存在漏布线导致上电功能失效。",
+                    "expected_if_true": "高阻读数支持两点间开路，仍需核对表笔接触和实际铜连接。",
                     "expected_if_false": "两焊盘实际导通，排查其他内层/铺铜记录或转向下一候选。",
                 })
             if board.get("similar_nets"):
@@ -197,7 +200,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                                     f"{pair['reason']}（共 {len(board['similar_nets'])} 组疑点）。"),
                     "evidence": b_ev,
                     "counter_evidence": "也可能是有意区分的两个独立网络（如模拟/数字或不同供电域）。",
-                    "repair": "对照原理图确认两网是否本应相连；若属误拼写，实板可先飞线验证功能。",
+                    "repair": "对照原理图和接口定义确认两网的用途，核对网表与实物连通关系。",
                     "revision": "统一全图网标命名并在原理图 ERC 中开启单引脚网络检查。",
                     "verify": f"断电测 {pair['net_a']} 与 {pair['net_b']} 是否连通，并核对上电后功能是否恢复。",
                 })
@@ -302,6 +305,13 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 notes.append(f"{label} 有 {len(board['unresolved_pins'])} 个原理图引脚未能解析到网络，"
                              "相关结论需人工复核。")
 
+    # Keep uncorrelated design hints in the board panel when there are more
+    # specific fault observations. A panel full of DRC clues isn't a diagnosis.
+    structural = list(scored_hypotheses)
+    structural_checks = list(checks)
+    scored_hypotheses.clear()
+    checks.clear()
+
     # 2. waveforms ------------------------------------------------------------ #
     check_cancelled()
     waveform_results = {}
@@ -323,6 +333,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                                       **({"channel": spec["channel"]} if spec.get("channel") else {}),
                                       **({"secondary_channel": spec["secondary_channel"]} if spec.get("secondary_channel") else {}),
                                       **({"secondary_unit": spec["secondary_unit"]} if spec.get("secondary_unit") else {}),
+                                      **({"window": spec["window"]} if spec.get("window") else {}),
                                       **({"task": spec["task"]} if spec.get("task") else {})},
                  result)
         except ToolError as exc:
@@ -332,6 +343,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             continue
         if result.get("missing_units"):
             warnings.append(f"{item['id']} 缺少单位声明：{result['warning']}")
+        warnings.extend(f"{item['id']} {msg}" for msg in result.get("channel_warnings", ()))
 
     # 3. firmware ------------------------------------------------------------- #
     firmware_results = {}
@@ -341,6 +353,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
         try:
             result = toolbox.parse_firmware_config(item["id"])
             firmware_results[item["id"]] = result
+            warnings.extend(f"{item['id']} {note}" for note in result.get("header_notes", ()))
             emit("parse_firmware_config", {"evidence_id": item["id"]}, result)
         except ToolError as exc:
             emit("parse_firmware_config", {"evidence_id": item["id"]}, {},
@@ -380,6 +393,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
         try:
             rt_res = toolbox.analyze_runtime(evidence_id=item["id"])
             runtime_results[item["id"]] = rt_res
+            warnings.extend(rt_res.get("symbol_notes", ()))
             emit("analyze_runtime", {"evidence_id": item["id"]}, rt_res)
         except ToolError as exc:
             emit("analyze_runtime", {"evidence_id": item["id"]}, {},
@@ -410,7 +424,9 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
         is_conf = cf.get("eligible_for_confirmation") is True
         rule_id = cf.get("rule_id") or ""
         prio = 1 if is_conf else (3 if rule_id in _HW_PRIORITY_RULES else 4)
-        loc_obj = {"label": f"{cf.get('target') or '软件接口'} · {cf.get('rule_id')}"}
+        if rule_id == "FW_HARDFAULT_CONTEXT":
+            prio = 6  # Context explains the symptom. A specific VTOR conflict is more actionable.
+        loc_obj = {"label": f"{cf.get('target') or '软件接口'} · {RULE_TITLES.get(rule_id, rule_id)}"}
         if cf.get("software_locations"):
             loc_obj["software"] = list(cf["software_locations"])[:8]
         hyp_obj = {
@@ -430,7 +446,14 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
         if cf.get("fact_ids"):
             hyp_obj["fact_ids"] = cf["fact_ids"]
         add_hyp(prio, hyp_obj)
-        if not is_conf:
+        if is_conf:
+            checks.append({
+                "id": f"verify_{rule_id.lower()}_{cf_idx}",
+                "evidence": hyp_obj["evidence"], "instruction": cf["verify"],
+                "expected_if_true": "保留本次构建、原始波形和复测条件，记录适用范围。",
+                "expected_if_false": "若故障复现，保留失败样本，重新核查单变量条件和其他候选。",
+            })
+        else:
             safe_tgt = re.sub(r"[^a-z0-9]+", "_", str(cf.get("target") or "sw").lower()).strip("_")[:24] or "sw"
             fact_tag = (cf.get("fact_ids") or [str(cf_idx)])[0].lower()
             checks.insert(0, {
@@ -443,8 +466,10 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
 
     # Cross-check firmware baud rates against measured UART waveform!
     uarts = [(eid, r) for eid, r in waveform_results.items() if r.get("baud") and r.get("task") != "rs485"]
+    has_c = any(fr.get("file", "").lower().endswith((".c", ".cpp", ".ino")) for fr in firmware_results.values())
     fw_bauds = [(fid, b["key"], b["baud"], uart_instance_key(b.get("instance") or b["key"]))
                 for fid, fr in firmware_results.items()
+                if not (has_c and fr.get("file", "").lower().endswith((".h", ".hpp")))
                 for b in fr.get("baud", ()) if b.get("baud")]
     pin_to_uart_inst = {}
     for fr in firmware_results.values():
@@ -497,21 +522,48 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
              if abs(baud / fb - 1.0) > BAUD_TOLERANCE),
             None,
         )
-        if mismatch_fw:
-            fid, key, fb = mismatch_fw
+        rx_settings = [item for item in store.items.values() if item.get("measurement_id")
+                       and not item.get("stale") and item.get("detail", {}).get("metric") == "uart_config"
+                       and uart_instance_key(item["detail"]["point"]) in (None, wave_inst)]
+        receiver = rx_settings[-1] if rx_settings and len(uarts) == 1 else None
+        if receiver and abs(baud / receiver["detail"]["receiver_baud"] - 1.0) > BAUD_TOLERANCE:
+            rx_baud = receiver["detail"]["receiver_baud"]
+            rx_ev = [eid, receiver["id"]]
             add_hyp(5, {
                 "category": "引脚配置", "status": "hypothesis", "confidence": "high",
-                "location": {"label": f"{result.get('point') or result['channel']} · 固件与实测波特率失配"},
+                "location": {"label": "UART · 收发速率不一致"},
+                "observation": (f"{eid} 位宽 {result['bit_us']:.2f} µs，约 {baud:.0f} baud，"
+                                f"接收端 {receiver['id']} 设置为 {rx_baud} baud，两者相差超过 5%。"),
+                "evidence": rx_ev, "counter_evidence": "需确认记录来自同一接口、同一配置，尚未验证改动后的接收结果。",
+                "repair": "固定测试帧、接线与发送端，核对帧格式，仅调整接收端速率。",
+                "revision": "在固件与终端配置中统一通信速率和帧格式。",
+                "verify": "绑定原始 TX 波形，记录修改后的波特率与连续接收到的十六进制字节。",
+            })
+            checks.append({
+                "id": "check_receiver_retest", "evidence": rx_ev,
+                "instruction": f"保持发送端不变，仅将接收端调至接近 {baud:.0f} baud 的速率，记录接收字节。",
+                "expected_if_true": "连续收到预期测试帧，支持速率失配。",
+                "expected_if_false": "仍乱码则核查数据位、校验、停止位和电平。",
+            })
+        elif mismatch_fw:
+            fid, key, fb = mismatch_fw
+            setting = next(b for b in firmware_results[fid]["baud"] if b["key"] == key and b["baud"] == fb)
+            locations = [s for s in [setting.get("source"), *setting.get("definitions", ())] if s]
+            baud_ids = list(dict.fromkeys([eid, fid, *(s["evidence_id"] for s in locations)]))
+            add_hyp(5, {
+                "category": "引脚配置", "status": "hypothesis", "confidence": "high",
+                "location": {"label": f"{result.get('point') or result['channel']} · 固件与实测波特率失配",
+                             "software": locations},
                 "observation": (f"实测波形 {eid} 位宽 {result['bit_us']:.2f} µs（约 {baud:.0f} baud），"
                                 f"但固件 {fid}（{key}）配置为 {fb} baud，偏差超过 5%。"),
-                "evidence": [eid, fid],
+                "evidence": baud_ids,
                 "counter_evidence": "可能是系统时钟树（HSE/PLL）配置与实际晶振频率不符导致波特率偏移。",
                 "repair": "核对固件时钟配置（HSE 晶振频率与 PLL 分频）及串口初始化波特率。",
                 "revision": "把晶振频率宏与串口波特率常量与原理图同步并在启动自检中核验。",
                 "verify": "修正时钟或波特率后重新抓取 TX 波形，位宽误差应控制在 5% 以内且连续正确接收。",
             })
             checks.insert(0, {
-                "id": "check_fw_clock_baud", "evidence": [eid, fid],
+                "id": "check_fw_clock_baud", "evidence": baud_ids,
                 "instruction": f"核对固件 {key}={fb} 对应的系统时钟源与晶振实测频率，并与 {baud:.0f} baud 比对。",
                 "expected_if_true": "实际系统时钟与固件假定值成比例偏差，修正时钟树后波特率恢复一致。",
                 "expected_if_false": "时钟正确则排查目标串口通道映射或固件未烧录到最新构建。",
@@ -547,7 +599,8 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                                 f"（帧 {result.get('frame', '未知')}，"
                                 f"帧前空闲 {result.get('idle_before_frame_us', 0):.1f} µs）。"),
                 "evidence": [eid],
-                "counter_evidence": "尚未取得接收端实际配置与接收字节，不能确认失配。",
+                "counter_evidence": ("已记录的接收端速率与波形接近，还需核对帧格式和接线。"
+                                     if receiver else "尚未取得接收端实际配置与接收字节，不能确认失配。"),
                 "repair": "读取接收端实际波特率、帧格式与所用串口。",
                 "revision": "把发送与接收统一到同一速率常量，并在固件中集中定义。",
                 "verify": "固定同一测试帧，只改接收端速率后复测，连续收到正确字节即通过。",
@@ -563,6 +616,9 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     i2cs = [(eid, r) for eid, r in waveform_results.items()
             if not r.get("missing_units") and r.get("task") == "i2c"]
     for eid, r in i2cs:
+        if any(cf.get("eligible_for_confirmation") and cf.get("rule_id") == "FW_I2C_ADDRESS_SHIFT"
+               and eid in cf.get("evidence_ids", ()) for cf in cross_findings):
+            continue
         i2c_ev = list(dict.fromkeys([eid] + true_design_ids[:1]))
         label_base = r.get("point") or "/".join(
             ch for ch in (r.get("scl_channel"), r.get("sda_channel")) if ch) or r["channel"]
@@ -757,36 +813,51 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 "verify": "稳定输入电源并监测电流与电压同步波形，确认无周期跌落。",
             })
 
+    power = supply_check(waveform_results, store, ir)
+    if power:
+        add_hyp(5, power[0])
+        checks.append(power[1])
+
     # Voltage captures on the same measurement point form a ripple comparison,
     # whether or not the uploader labelled them "ripple".
     by_point = {}
     for eid, result in waveform_results.items():
         if result.get("vpp_mV") is None:
             continue
-        by_point.setdefault(result.get("point") or result["channel"], []).append((eid, result))
+        probe = (store.get(eid).get("spec") or {}).get("probe") or ()
+        point_name = result.get("point") or result["channel"]
+        if not probe and re.fullmatch(r"(?:ch(?:annel)?[ _-]?\d+|data|value|signal|y)(?:[ _(].*)?", point_name, re.I):
+            continue  # An instrument channel is not a physical measurement point.
+        point_key = (point_name, tuple(probe))
+        by_point.setdefault(point_key, []).append((eid, result))
     ripple_pairs = [group for group in by_point.values() if len(group) >= 2]
 
     if ripple_pairs:
         (a_id, a), (b_id, b) = ripple_pairs[-1][0], ripple_pairs[-1][-1]
         delta = b["vpp_mV"] - a["vpp_mV"]
-        add_hyp(15, {
+        issues = ripple_comparison((a_id, a), (b_id, b), store)
+        condition = "比较条件未对齐（" + "、".join(issues) + "）" if issues else "已核对两组记录的仪器条件、负载与采样窗"
+        add_hyp(7, {
             "category": "其他", "status": "hypothesis", "confidence": "low",
             "location": {"label": f"{b.get('point') or b['channel']} · 纹波对照"},
             "observation": f"{a_id} 峰峰值 {a['vpp_mV']:.2f} mV，{b_id} 峰峰值 "
-                           f"{b['vpp_mV']:.2f} mV，差值 {delta:+.2f} mV。",
+                           f"{b['vpp_mV']:.2f} mV，差值 {delta:+.2f} mV。{condition}。",
             "evidence": [a_id, b_id],
-            "counter_evidence": "两组仪器条件是否一致尚未核对，差值可能来自测量设置。",
-            "repair": "统一负载、探头、带宽、耦合与选窗长度后重采。",
+            "counter_evidence": ("差值可能来自测量设置，不能据此判断板件优劣。" if issues
+                                 else "一次对比无法确认布局根因，需检查重复性和探头引入的尖峰。"),
+            "repair": ("统一负载、探头、带宽、耦合与选窗长度后重采。" if issues
+                       else "保持输入和负载不变，复采两组并与允许纹波比较。"),
             "revision": "若差异可重复，下版复核输出回路与去耦布局。",
             "verify": "同条件重复采集两组，差值可重复才进入根因判断。",
         })
         checks.append({
-            "id": "check_ripple_control", "evidence": [a_id, b_id],
-            "instruction": "记录并统一输入、负载、探头、带宽、耦合与选窗长度后重采两组。",
+            "id": "check_ripple_control" if issues else "repeat_scope", "evidence": [a_id, b_id],
+            "instruction": ("在波形设置中补齐两组仪器条件，统一工况和选窗后复采。" if issues
+                            else "保持输入、负载和探头连接，重复采集两组并核对纹波容限。"),
             "expected_if_true": "统一条件后差值仍稳定存在。",
             "expected_if_false": "统一条件后差值消失，原差异来自测量设置。",
         })
-    elif waveform_results and not uarts and not i2cs:
+    elif waveform_results and not uarts and not i2cs and not power:
         first_id, first = list(waveform_results.items())[-1]
         if first.get("vpp_mV") is not None:
             freq_txt = (f"，估算频率 {first['estimated_freq_Hz']} Hz（占空比 {first.get('duty_cycle_pct')}%）"
@@ -821,6 +892,8 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
         d = item.get("detail") or {}
         point = d.get("point") or "实测点"
         metric = d.get("metric")
+        if metric == "voltage" and power and eid in power[0]["evidence"]:
+            continue  # Already accounted for by the VIN/EN/VOUT comparison.
         cond = d.get("condition") or "未注明工况"
         if metric == "resistance" and d.get("value_ohm") is not None:
             ohm = d["value_ohm"]
@@ -829,24 +902,24 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                     "category": "其他", "status": "confirmed", "confidence": "high",
                     "location": {"label": f"{point} · 实测低阻（{d['value']:g} {d['unit']}）"},
                     "observation": (f"结构化实测 {eid} 记录 {point} 阻值为 {d['value']:g} {d['unit']}"
-                                    f"（换算 {ohm:g} Ω，工况：{cond}），已证实该节点存在低阻/短路通路。"),
+                                    f"（换算 {ohm:g} Ω，工况：{cond}）。仅确认低阻读数，不能据此判定短路。"),
                     "evidence": [eid],
                     "counter_evidence": "极低阻大功率负载或未彻底放电的大容值储能电容也可能拉低万用表瞬时读数；具体故障器件仍需分段隔离确认。",
-                    "repair": "严禁直接全功率上电！先断开该供电支路上的 0Ω 隔离电阻或电感，用限流电源（≤100mA）配合温升定位具体短路器件。",
+                    "repair": "保持断电并确认储能已释放，核对表笔电阻、并联负载和同型号良板读数，再按电路图分段排查。",
                     "revision": "在主电源输入与分支供电路径预留 0Ω 隔离测试点，便于首板分段排查。",
-                    "verify": f"隔离故障器件后断电复测 {point} 对地阻值恢复高阻（>1 kΩ），再限流上电复测电压与电流。",
+                    "verify": f"断电复测 {point}，与设计预期和同工况良板比较，检查异常低阻是否仍存在。",
                 })
                 checks.insert(0, {
                     "id": f"check_isolate_{d.get('id', eid)}", "evidence": [eid],
-                    "instruction": f"保持断电，断开 {point} 下游 0Ω 隔离电阻或串联电感，分测电源侧与负载侧对地阻值。",
-                    "expected_if_true": "断开后仅一侧保持低阻，即可把短路范围收窄到该支路器件。",
+                    "instruction": f"断电并确认储能释放，核对 {point} 的正常阻值范围，利用已有隔离点分测各支路。",
+                    "expected_if_true": "若低阻明显偏离基准且集中在一侧，优先检查该支路。",
                     "expected_if_false": "两侧均低阻或同时恢复，需核查共地层桥连或表笔接触。",
                 })
             else:
                 add_hyp(20, {
                     "category": "其他", "status": "hypothesis", "confidence": "medium",
                     "location": {"label": f"{point} · 实测阻值（{d['value']:g} {d['unit']}）"},
-                    "observation": f"结构化实测 {eid} 记录 {point} 阻值为 {d['value']:g} {d['unit']}（工况：{cond}），未见明显直接对地短路。",
+                    "observation": f"结构化实测 {eid} 记录 {point} 阻值为 {d['value']:g} {d['unit']}（工况：{cond}），需与设计或良板基准比较。",
                     "evidence": [eid],
                     "counter_evidence": "静态阻值正常不能排除上电后芯片内部保护或控制脚未使能。",
                     "repair": "可采用限流电源上电，逐级测量 VIN、EN、VOUT 与静态电流。",
@@ -857,12 +930,12 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             val = d.get("value")
             if val in ("开路", "高阻开路"):
                 add_hyp(3, {
-                    "category": "虚焊", "status": "confirmed", "confidence": "high",
+                    "category": "其他", "status": "confirmed", "confidence": "high",
                     "location": {"label": f"{point} · 实测开路"},
                     "observation": f"结构化实测 {eid} 确认 {point} 呈{val}（工况：{cond}），存在实际电气断开。",
                     "evidence": [eid],
                     "counter_evidence": "需确认表笔已可靠扎到焊盘本体而非阻焊层/氧化层。",
-                    "repair": "显微镜复检对应焊盘、过孔与串联器件（保险丝/0Ω/磁珠），补焊或飞线连通后复测。",
+                    "repair": "核对两点是否应当导通，断电检查焊盘、过孔与串联器件。不要跨接保险丝等保护器件。",
                     "revision": "核对 PCB 飞线与 DRC，避免未布通或细过孔断连。",
                     "verify": f"返修后断电复测 {point} 通断档恢复低阻导通，再上电验收功能。",
                 })
@@ -880,19 +953,28 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             ]
             matched_uarts = [
                 eid_u for eid_u, ur in candidate_uarts
-                if has_rx_baud and abs(ur["baud"] / rx_baud - 1.0) <= BAUD_TOLERANCE
+                if uart_retest_matches(d, {**ur, "channels": [ur.get("channel")]})
             ]
-            if (d.get("only_receiver_changed") is True
-                    and has_rx_baud
-                    and matched_uarts
-                    and len(tokens) >= 3 and all(t == "55" for t in tokens)):
+            if matched_uarts:
                 ev_list = [eid, matched_uarts[0]]
+                scored_hypotheses[:] = [
+                    entry for entry in scored_hypotheses
+                    if not (matched_uarts[0] in entry[2]["evidence"]
+                            and entry[2]["location"]["label"].endswith(("发送波形", "收发速率不一致")))
+                ]
+                checks[:] = [c for c in checks if c["id"] not in ("check_receiver", "check_receiver_retest")]
+                checks.append({
+                    "id": "verify_uart_reception", "evidence": ev_list,
+                    "instruction": "保留当前配置，用更长的混合帧复测双向接收，记录误码和丢帧。",
+                    "expected_if_true": "长帧仍正常，归档本次配置和波形。",
+                    "expected_if_false": "若仍有间歇误码，检查时钟误差、共地与信号完整性。",
+                })
                 add_hyp(1, {
                     "category": "引脚配置", "status": "confirmed", "confidence": "high",
                     "location": {"label": f"{point} · 串口复测验收通过"},
                     "observation": (f"受控复测 {eid} 在仅调整接收端配置"
                                     f"（{rx_baud} baud）后连续收到 "
-                                    f"{d['rx_hex']}，并与发送波形 {matched_uarts[0]} 匹配，证实此前乱码由收发速率失配引起且已恢复。"),
+                                    f"{d['rx_hex']}，并与发送波形 {matched_uarts[0]} 匹配。本次测试帧通过，支持此前收发速率失配的判断。"),
                     "evidence": ev_list,
                     "counter_evidence": "若后续更换线缆或长帧通信仍有误码，需另测晶振误差与共地噪声。",
                     "repair": "本板已按匹配波特率验证通过，无需改动硬件。",
@@ -901,6 +983,8 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 })
             else:
                 missing_parts = []
+                if not bound_sha:
+                    missing_parts.append("未绑定原始 TX 波形哈希")
                 if not uarts:
                     missing_parts.append("缺少对应的 TX 波形捕获")
                 elif bound_sha and not candidate_uarts:
@@ -909,8 +993,14 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                     missing_parts.append("缺少接收端波特率设置")
                 if d.get("only_receiver_changed") is not True:
                     missing_parts.append("未确认仅修改接收端单一变量")
-                if uarts and has_rx_baud and not matched_uarts:
+                if len(tokens) < 3 or any(t != "55" for t in tokens):
+                    missing_parts.append("未连续收到至少 3 个 55 字节")
+                if candidate_uarts and has_rx_baud and all(
+                    abs(ur["baud"] / rx_baud - 1.0) > BAUD_TOLERANCE for _, ur in candidate_uarts
+                ):
                     missing_parts.append("接收端波特率与实测 TX 波形偏差超过 5%")
+                if not missing_parts:
+                    missing_parts.append("复测点、帧格式或原始波形无法对应")
                 reason_txt = "（" + "；".join(missing_parts) + "）" if missing_parts else ""
                 add_hyp(4, {
                     "category": "引脚配置", "status": "hypothesis", "confidence": "medium",
@@ -924,13 +1014,13 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
                 })
         elif metric == "voltage" and d.get("value_V") is not None:
             v_val = d["value_V"]
-            is_ctrl_or_rail = bool(re.search(r"(?:EN|ENABLE|NRST|RESET|3V3|5V|VOUT|VCC|VDD|VIN)", point, re.I))
+            is_ctrl_or_rail = bool(re.search(r"(?<![A-Za-z0-9])(?:EN|ENABLE|NRST|RESET|3V3|5V|VOUT|VCC|VDD|VIN)(?![A-Za-z0-9])", point, re.I))
             if is_ctrl_or_rail and abs(v_val) <= 0.2:
                 add_hyp(4, {
                     "category": "其他", "status": "confirmed", "confidence": "high",
-                    "location": {"label": f"{point} · 实测电平缺失（{d['value']:g} {d['unit']}）"},
+                    "location": {"label": f"{point} · 实测接近零（{d['value']:g} {d['unit']}）"},
                     "observation": (f"结构化实测 {eid} 确认 {point} 电压仅为 {d['value']:g} {d['unit']}"
-                                    f"（换算 {v_val:g} V，工况：{cond}），低于正常有效电平。"),
+                                    f"（换算 {v_val:g} V，工况：{cond}）。是否异常取决于有效极性与测量时刻。"),
                     "evidence": [eid],
                     "counter_evidence": "仅凭单点低电平尚不能区分上游未供电、使能电阻漏焊/下拉或后级拉死，需结合上游节点与阻值定位根因。",
                     "repair": f"依次核对 {point} 上游供电轨、偏置/分压电阻贴装状态及断电对地阻值。",
@@ -976,7 +1066,10 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             emit("lookup_fault_knowledge", {"symptom": kb_query[:120]}, {}, ok=False, error=str(exc))
 
     kb_attachments: dict[int, tuple[dict | None, str | None]] = {}
-    if kb_result and kb_result.get("matches"):
+    if not scored_hypotheses:
+        scored_hypotheses.extend(structural)
+        checks.extend(structural_checks)
+    if kb_result and kb_result.get("matches") and not cross_findings and not waveform_results:
         kb_added = 0
         for entry in kb_result["matches"]:
             score = float(entry.get("score") or 0.0)
@@ -1017,7 +1110,7 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
             kb_added += 1
 
     # 5. symptom-aware triage & safe electrical checks ------------------------ #
-    profile = _detect_triage_profile(description, consistency, waveform_results,
+    profile = _detect_triage_profile(kb_query, consistency, waveform_results,
                                      firmware_results, store)
     has_photos = any(i.get("kind") == "image" for i in store.items.values())
     if has_photos:
@@ -1026,11 +1119,11 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     if SHORT_SYMPTOM.search(kb_query or description or ""):
         checks.insert(0, {
             "id": "check_power_off_short", "evidence": ["E0"] + design_ids[:1],
-            "instruction": "【安全优先】先彻底断电，用万用表二极管/阻值档测量各主电源轨（VIN/5V/3V3）对地阻值，并检查保险丝、输入二极管和滤波电容是否击穿或连锡。",
-            "expected_if_true": "某电源轨对地呈低阻（<10Ω），需断开电感/0Ω隔离电阻并用限流电源（≤100mA）分段定位发热短路支路。",
-            "expected_if_false": "各电源轨对地阻值正常，可限流上电后逐级测量 VIN、EN、VOUT 与芯片电流。",
+            "instruction": "【安全优先】先彻底断电并确认储能已释放，用万用表二极管/阻值档测量各主电源轨（VIN/5V/3V3）对地阻值，并检查保险丝、输入二极管和滤波电容是否击穿或连锡。",
+            "expected_if_true": "若阻值比良板或设计基准明显偏低，保持断电，确认电容放电后按支路定位。",
+            "expected_if_false": "若阻值符合预期，核查供电极性、额定值、保护与故障记录再决定下一步。",
         })
-    elif SILENT_FAIL_SYMPTOM.search(kb_query or description or "") and len(checks) < 2:
+    elif SILENT_FAIL_SYMPTOM.search(kb_query) and not checks:
         checks.append({
             "id": "check_silent_powerup_chain", "evidence": ["E0"] + design_ids[:1],
             "instruction": "按「供电轨电压 → 使能/复位脚（EN/NRST）电平 → 启动模式脚（BOOT0）→ 晶振/时钟起振 → 通信总线（TX/RX/SDA/SCL）」顺序逐项实测并记录读数。",
@@ -1042,6 +1135,14 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
     check_cancelled()
     scored_hypotheses.sort(key=lambda entry: (entry[0], entry[1]))
     hypotheses = [item for _, _, item in scored_hypotheses[:4]]
+    # A generic symptom such as "reboot" cannot identify a physical board defect.
+    # Keep electrical safety triage first, then reflect the strongest actual finding.
+    if hypotheses and not SHORT_SYMPTOM.search(kb_query or description or ""):
+        primary = hypotheses[0].get("rule_id") or ""
+        if primary.startswith("FW_"):
+            profile = "软硬联合排查·" + RULE_TITLES.get(primary, "固件与运行状态")
+    for hyp in hypotheses:
+        bind_probe(hyp, store)
     # Attach checks and lab boundaries ONLY for knowledge-base hypotheses that
     # survived top-4 truncation so the report stays internally consistent.
     for hyp in hypotheses:
@@ -1057,17 +1158,28 @@ def offline_report(toolbox, description, *, ir=None, evidence_cards=None, on_ste
         checks.append({
             "id": "check_evidence", "evidence": design_ids[:1] or ["E0"],
             "instruction": "补齐能区分候选原因的下一项测量，并保存原始文件与仪器条件。",
-            "expected_if_true": "新测量支持某一候选原因，可将其升级为 confirmed。",
-            "expected_if_false": "新测量与候选原因矛盾，应把该项标记为 ruled_out。",
+            "expected_if_true": "若测量吻合，记录条件并安排对照复测，核实其他可能原因。",
+            "expected_if_false": "若读数矛盾，先复核测点与单位，再调整排查方向。",
         })
-    checks = checks[:4]
+    def check_rank(check):
+        if check["id"] == "check_power_off_short":
+            return -1
+        checked = set(check["evidence"])
+        for rank, hyp in enumerate(hypotheses):
+            if hyp.get("rule_id") and hyp["rule_id"].lower() in check["id"]:
+                return rank
+            if checked == set(hyp["evidence"]) or (checked and checked < set(hyp["evidence"])):
+                if "samplerate" not in check["id"]:
+                    return rank
+        return 10
+
+    checks = sorted(checks, key=check_rank)[:4]
     if not hypotheses:
         notes.append("当前材料不足以提出有正向证据的候选原因，暂不列举。")
     top_status = "confirmed" if any(h["status"] == "confirmed" for h in hypotheses) else "hypothesis"
     report = {
-        "summary": (f"离线确定性模式（{profile}）：已核对 {len(trace)} 步工具结果"
-                    + (f"与 {len(verified_measurements)} 条结构化实测，" if verified_measurements else "，")
-                    + f"给出 {len(hypotheses)} 项候选与 {len(checks)} 项下一步检查。"),
+        "summary": (f"【{profile}】" + (hypotheses[0]["observation"] if hypotheses else
+                    "现有证据不足以判断原因，先补齐下方检查项。")),
         "conclusion_status": top_status,
         "hypotheses": hypotheses,
         "checks": checks,

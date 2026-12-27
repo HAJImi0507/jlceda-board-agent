@@ -457,7 +457,7 @@ def _detect_platform(file_name: str, text: str) -> str:
 
 
 def parse_firmware(evidence_id: str, file_name: str, raw: bytes,
-                   sha256: str | None = None, ir=None) -> dict:
+                   sha256: str | None = None, ir=None, *, headers=None) -> dict:
     """Parse ``.ioc`` / STM32 HAL / ESP-IDF / Arduino / Zephyr / ``.ld`` firmware files."""
     truncated = len(raw) > MAX_FIRMWARE_BYTES
     effective_raw = raw[:MAX_FIRMWARE_BYTES] if truncated else raw
@@ -727,12 +727,19 @@ def parse_firmware(evidence_id: str, file_name: str, raw: bytes,
             fn_name = _enclosing_function(functions, line_no)
             src = _source_anchor(evidence_id, file_name, line_no, function=fn_name)
             int_v, r_stat = _resolve_int_expr(rhs, define_map)
+            definitions = []
+            if int_v is None and headers and r_stat == "unresolved" and line_no not in cond_lines:
+                int_v, definitions = headers.resolve(rhs, line_no)
+                if definitions:
+                    r_stat = "resolved"
             if line_no in cond_lines and r_stat in ("literal", "resolved"):
                 r_stat = "conditional"
             macros[lhs] = redact_sensitive_text(rhs)[0]
             if int_v is not None:
                 inst = uart_instance_label(lhs) or uart_instance_label(fn_name)
                 b_entry = {"key": lhs, "baud": int_v, "source": src, "resolution": r_stat}
+                if definitions:
+                    b_entry["definitions"] = definitions
                 if inst:
                     b_entry["instance"] = inst
                     uarts.setdefault(inst, {"instance": inst}).update({
@@ -788,6 +795,12 @@ def parse_firmware(evidence_id: str, file_name: str, raw: bytes,
             inst = i2c_instance_label(handle) or i2c_instance_label(fn_name)
             has_shift = "<<" in addr_expr
             raw_val, r_stat = _resolve_int_expr(addr_expr, define_map)
+            definitions = []
+            if raw_val is None and headers and r_stat == "unresolved" and line_no not in cond_lines:
+                raw_val, definitions = headers.resolve(addr_expr, line_no)
+                if definitions:
+                    r_stat = "resolved"
+                    has_shift |= any("<<" in headers.values[a["field"]][0] for a in definitions)
             if not has_shift and re.fullmatch(r"[A-Za-z_]\w*", addr_expr.strip("() ")):
                 defs = define_map.get(addr_expr.strip("() "), ())
                 if any("<<" in d for d in defs):
@@ -805,6 +818,8 @@ def parse_firmware(evidence_id: str, file_name: str, raw: bytes,
                 "resolution": "conditional" if line_no in cond_lines else r_stat,
                 "source": src,
             }
+            if definitions:
+                entry["definitions"] = definitions
             i2c_calls.append(entry)
 
         # Non-HAL 7-bit I2C APIs (Arduino Wire / ESP-IDF / Pico SDK) to prevent false positives
@@ -1847,6 +1862,7 @@ def parse_firmware(evidence_id: str, file_name: str, raw: bytes,
         "pins": records,
         "gpio_details": gpio_details[:60],
         "baud": baud,
+        "header_notes": list(dict.fromkeys(headers.notes))[:8] if headers else [],
         "uarts": uarts,
         "i2c_configs": i2c_configs,
         "i2c_calls": i2c_calls[:40],

@@ -8,6 +8,9 @@ const edaMeta = new Map();
 const excludedMeasurementIds = new Set();
 let measurements = [], linkedCheck = null, csvSpecs = Object.create(null);
 let sessionSource = "measured", activeReview = null, onlineAvailable = null;
+let verifiedCliModel = "";
+let demo = null;
+const restored = new Set();
 const design = /\.(esch2|epcb2|eprj3|epro2?|esym|efoo)$/i;
 const description = el("description");
 const originalPlaceholder = description.placeholder;
@@ -44,11 +47,12 @@ async function post(path, data, signal) {
 }
 
 const templates = {
-  damage: "【坏板 · 短路/发烫/烧毁】\n板号与故障经过：\n异常位置或发热器件：\n断电后电源轨对地阻值：\n已有电压、电流记录：",
-  silent: "【隐蔽失效 · 表面完好上电不工作】\n板号与预期功能：\n上电现象：\n电源、复位与时钟读数：\n固件版本与接口配置：",
-  design: "【烂板 · 纹波大/不稳定/设计体检】\n板号与输入、负载条件：\n异常频率与触发条件：\n测点、探头接法与带宽：\n预期与实测峰峰值："
+  damage: "【短路或发热】\n板号与故障经过：\n异常位置或发热器件：\n断电后电源轨对地阻值：\n已有电压、电流记录：",
+  silent: "【上电无响应】\n板号与预期功能：\n上电现象：\n电源、复位与时钟读数：\n固件版本与接口配置：",
+  design: "【输出纹波异常】\n板号与输入、负载条件：\n异常频率与触发条件：\n测点、探头接法与带宽：\n预期与实测峰峰值："
 };
 function countCharacters() {
+  studio.resize();
   el("charCount").textContent = description.value.length + " / " + description.maxLength;
 }
 description.oninput = countCharacters;
@@ -66,20 +70,14 @@ for (const trigger of document.querySelectorAll("[data-template]")) {
     description.scrollTop = description.scrollHeight;
   };
 }
-document.addEventListener("click", e => {
-  const menu = el("quickMenu");
-  if (menu?.open && !menu.contains(e.target)) menu.open = false;
-});
-document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && el("quickMenu")?.open) el("quickMenu").open = false;
-});
-
 /* A check belongs to its original round, even after a newer report arrives. */
 const units = {voltage: ["V", "mV"], resistance: ["Ω", "kΩ", "MΩ"], current: ["mA", "A"]};
 const metric = el("measurementMetric"), readingKind = el("measurementKind");
 function syncSwRetestCaptures() {
-  const sel = el("swRetestCapture");
-  if (!sel) return;
+  updateBindings(el("swRetestCapture"));
+  updateBindings(el("txCapture"));
+}
+function updateBindings(sel) {
   const prev = sel.value;
   const opts = [node("option", "不绑定（仅作待验证记录）")];
   opts[0].value = "";
@@ -97,17 +95,20 @@ function syncReadingFields() {
   el("valueField").hidden = el("unitField").hidden = !choices.length;
   el("measurementUnit").replaceChildren(...choices.map(u => node("option", u)));
   el("continuityField").hidden = metric.value !== "continuity";
-  el("uartFields").hidden = metric.value !== "uart_rx";
+  el("uartFields").hidden = !["uart_rx", "uart_config"].includes(metric.value);
+  el("rxField").hidden = metric.value !== "uart_rx";
   el("swRetestFields").hidden = metric.value !== "sw_retest";
   el("noteField").hidden = metric.value !== "other";
   if (metric.value === "sw_retest") {
     readingKind.value = "retest";
     syncSwRetestCaptures();
   }
+  if (metric.value === "uart_config") readingKind.value = "measured";
+  syncReadingKind();
   el("measurementError").textContent = "";
 }
 function syncReadingKind() {
-  el("receiverField").hidden = readingKind.value !== "retest";
+  el("receiverField").hidden = el("txBinding").hidden = readingKind.value !== "retest" || metric.value !== "uart_rx";
   if (el("receiverField").hidden) el("onlyReceiverChanged").checked = false;
 }
 metric.onchange = syncReadingFields;
@@ -125,6 +126,7 @@ function resetReading() {
     else input.value = "";
   }
   el("continuityValue").value = "";
+  el("txCapture").value = el("swRetestCapture").value = "";
   readingKind.value = "measured";
   metric.value = "voltage";
   syncReadingFields();
@@ -133,6 +135,7 @@ function resetReading() {
 function readingInput() {
   return el(({
     continuity: "continuityValue",
+    uart_config: "receiverBaud",
     uart_rx: "rxHex",
     sw_retest: "swChangeSummary",
     other: "measurementNote"
@@ -154,27 +157,43 @@ function fillCheck(check, round, input) {
   const text = check.instruction;
   metric.value = /通断|导通/.test(text) ? "continuity" : /阻值|电阻/.test(text) ? "resistance"
     : /电流/.test(text) ? "current" : /串口|接收端|UART/i.test(text) ? "uart_rx" : "voltage";
+  if (check.id === "check_receiver" || check.id === "check_receiver_retest") {
+    metric.value = check.id === "check_receiver" ? "uart_config" : "uart_rx";
+    el("measurementPoint").value = "RX";
+    if (metric.value === "uart_rx") readingKind.value = "retest";
+  } else if (check.id === "measure_en") {
+    metric.value = "voltage";
+    el("measurementPoint").value = "EN";
+  } else if (check.id.startsWith("check_fw_")) {
+    const points = {i2c_address_shift: "I2C", clock_tree_scale_mismatch: "RCC",
+      watchdog_reset_loop: "RESET", spi_mode_cs_timing: "SPI", rs485_de_timing: "RS485"};
+    const rule = Object.keys(points).find(k => check.id.startsWith("check_fw_" + k + "_"));
+    metric.value = rule ? "sw_retest" : "other";
+    el("measurementPoint").value = check.target || points[rule] || "";
+  }
   syncReadingFields();
-  el("measurementEditor").open = true;
-  el("measurementEditor").scrollIntoView({block: "center"});
+  studio.readings(true);
   readingInput().focus();
 }
 function renderMeasurements() {
   const list = el("measurementList");
   list.replaceChildren();
   el("measurementCount").textContent = measurements.length;
+  studio.chips();
   for (const [index, m] of measurements.entries()) {
     const item = node("li", undefined, "row");
     const value = m.metric === "other" ? m.value || m.note
+      : m.metric === "uart_config" ? m.receiver_baud + " baud"
       : m.metric === "uart_rx"
         ? [m.rx_hex, m.receiver_baud && m.receiver_baud + " baud", m.only_receiver_changed && "仅改接收端"].filter(Boolean).join(" · ")
         : m.metric === "sw_retest"
-          ? [m.change_summary || m.value, m.passed ? "复测通过" : "未通过", m.only_target_changed && "单变量"].filter(Boolean).join(" · ")
+          ? [m.change_summary || m.value, m.passed ? "记录为已恢复" : "未确认恢复", m.only_target_changed && "单变量"].filter(Boolean).join(" · ")
           : [m.value, m.unit].join(" ").trim();
     const label = node("div");
     label.append(node("strong", [m.point, value].filter(Boolean).join(" · ")),
       node("small", [m.id, m.kind === "retest" ? "返修后复测" : "实测读数", m.condition,
         m.check_id && "第 " + m.check_round + " 轮 " + m.check_id].filter(Boolean).join(" · ")));
+    if (m.stale_reason) label.append(node("small", "已失效 · " + m.stale_reason, "warning"));
     const remove = button("移除", () => {
       if (m.id) excludedMeasurementIds.add(m.id);
       measurements.splice(index, 1);
@@ -204,6 +223,11 @@ el("addMeasurement").onclick = () => {
   } else if (m.metric === "continuity") {
     m.value = value;
     m.unit = "";
+  } else if (m.metric === "uart_config") {
+    if (!input.validity.valid || !Number.isSafeInteger(input.valueAsNumber))
+      return invalid(input, "接收波特率应为 1 至 4000000 的整数。");
+    m.kind = "measured";
+    m.receiver_baud = input.valueAsNumber;
   } else if (m.metric === "uart_rx") {
     if (!/^(?:[0-9a-f]{2}\s*){1,32}$/i.test(value)) return invalid(input, "填写 1 至 32 个十六进制字节，例如 55 55 55 55。");
     m.rx_hex = value.match(/[0-9a-f]{2}/gi).join(" ").toUpperCase();
@@ -213,6 +237,7 @@ el("addMeasurement").onclick = () => {
     }
     if (baud.value) m.receiver_baud = baud.valueAsNumber;
     m.only_receiver_changed = m.kind === "retest" && el("onlyReceiverChanged").checked;
+    if (m.kind === "retest" && el("txCapture").value) m.capture_sha256 = el("txCapture").value;
   } else if (m.metric === "sw_retest") {
     m.kind = "retest";
     m.change_summary = value;
@@ -235,7 +260,8 @@ el("addMeasurement").onclick = () => {
   renderMeasurements();
   resetReading();
   el("measurementEditor").open = false;
-  status("已添加读数，点击分析后纳入本轮证据。");
+  status("读数已添加，将在本轮分析时使用。");
+  if (studio.inOverlay()) studio.panel(false);
 };
 el("measurementEditor").onkeydown = e => {
   if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") {
@@ -254,7 +280,7 @@ function csvUnit(label, time, standalone = false) {
   if (/^(v|volts?)$/.test(key)) return "V";
   if (/^(mv|millivolts?)$/.test(key)) return "mV";
   if (/^(uv|microvolts?)$/.test(key)) return "uV";
-  return key === "logic" || (!standalone && /^(tx|rx|d[0-7])$/.test(key)) ? "logic" : "";
+  return key === "logic" || (!standalone && /^(tx|rx|d[0-7])$/.test(token)) ? "logic" : "";
 }
 
 const PREAMBLE_KEYS = new Set([
@@ -390,7 +416,7 @@ async function drawWave(canvas, file, hint, spec) {
   const unit = spec.unit || csvUnit(unitRow[channelIndex], false) || csvUnit(channel, false);
   const secIdx = spec.secondary_channel ? headers.indexOf(spec.secondary_channel, 1) : -1;
   const secUnit = secIdx > 0 ? (spec.secondary_unit || csvUnit(unitRow[secIdx], false) || csvUnit(headers[secIdx], false)) : "ok";
-  const info = {channels, missing: !time || !unit || !secUnit};
+  const info = {channels, missing: !time || !unit || !secUnit, time, minX, maxX};
   if (invalid || n < 2 || info.missing) {
     hint.className = "warning";
     hint.textContent = invalid || n < 2 ? "请检查数值与时间顺序，至少需要两个递增样本。"
@@ -422,6 +448,9 @@ async function drawWave(canvas, file, hint, spec) {
   ctx.shadowBlur = 4;
   ctx.beginPath();
   let column = -1, low, high, last;
+  // Keep just the sample times at each pixel boundary, regardless of the CSV size.
+  const ticks = [];
+  if (!invalid && time) info.axis = {ticks, width: w, minX, maxX, time};
   function finishColumn() {
     if (column < 0) return;
     if (low !== high) {
@@ -435,11 +464,15 @@ async function drawWave(canvas, file, hint, spec) {
     const x = 6 + Math.floor((data[offset] - minX) / (maxX - minX) * (w - 12));
     const v = data[offset + 1];
     if (column !== x) {
+      ticks.push({x, first: data[offset], last: data[offset]});
       finishColumn();
+      if (column < 0) ctx.moveTo(x, y(v));
+      else if (unit === "logic") ctx.lineTo(x, y(last));
       ctx.lineTo(x, y(v));
       column = x;
       low = high = v;
     }
+    ticks[ticks.length - 1].last = data[offset];
     low = Math.min(low, v);
     high = Math.max(high, v);
     last = v;
@@ -447,6 +480,183 @@ async function drawWave(canvas, file, hint, spec) {
   finishColumn();
   ctx.stroke();
   return info;
+}
+
+function windowEditor(grid, spec, save) {
+  const fields = ["分析起点", "分析终点"].map((label, i) => {
+    const input = node("input");
+    input.type = "number";
+    input.step = "any";
+    input.dataset.window = i ? "end" : "start";
+    input.value = spec.window?.[i] ?? "";
+    input.placeholder = "留空使用全段";
+    input.oninput = commit;
+    const group = node("label", label);
+    group.append(input);
+    grid.append(group);
+    return input;
+  });
+  const message = node("small");
+  const reset = button("恢复全段", () => {
+    for (const field of fields) field.value = "";
+    commit();
+  });
+  const row = node("div", undefined, "wide windowLine");
+  row.append(message, reset);
+  grid.append(row);
+  let preview, axis, overlay, caption;
+  function paint(range) {
+    reset.hidden = !range && !fields.some(f => f.value);
+    const unit = spec.time_unit || axis?.time || "";
+    message.textContent = unit ? "时间单位 " + unit + " · 含起止样本" : "采用 CSV 时间列单位";
+    if (!overlay || !axis) return;
+    const {minX, maxX, width} = axis;
+    const ctx = overlay.getContext("2d");
+    ctx.clearRect(0, 0, width, 106);
+    caption.textContent = range ? "选区 " + range.join(" ～ ") + " " + unit
+      : minX + " ～ " + maxX + " " + unit + " · 拖选分析区间";
+    if (!range) return;
+    const px = t => Math.max(0, Math.min(width, 6 + (t - minX) * (width - 12) / (maxX - minX)));
+    const a = px(range[0]), b = px(range[1]);
+    ctx.fillStyle = "rgba(2,8,14,.72)";
+    ctx.fillRect(0, 0, a, 106);
+    ctx.fillRect(b, 0, width - b, 106);
+    ctx.fillStyle = "#ffd178";
+    ctx.fillRect(a, 0, 1.5, 106);
+    ctx.fillRect(b, 0, 1.5, 106);
+  }
+  function commit() {
+    const [left, right] = fields;
+    const range = fields.map(f => f.valueAsNumber);
+    const empty = fields.every(f => f.value === "");
+    let error = "";
+    if (!empty && (!range.every(Number.isFinite) || range[0] >= range[1])) {
+      error = "请填写两个时间值，起点须小于终点。";
+    } else if (!empty && axis && (range[1] < axis.minX || range[0] > axis.maxX)) {
+      error = "所选区间没有覆盖当前波形。";
+    }
+    left.setCustomValidity(error);
+    right.setCustomValidity(error);
+    if (!error) {
+      if (empty) delete spec.window;
+      else spec.window = range;
+      save();
+    }
+    paint(spec.window);
+    if (error) message.textContent = error;
+    message.className = error ? "warning" : "";
+  }
+  paint(spec.window);
+  return (wrap, info) => {
+    preview = wrap;
+    axis = info?.axis;
+    overlay = preview.querySelector(".windowOverlay");
+    caption = preview.querySelector(".windowCaption");
+    caption.hidden = overlay.hidden = !axis;
+    if (!axis) return;
+    overlay.width = axis.width;
+    overlay.height = 106;
+    let anchor = null;
+    function pick(event) {
+      const rect = overlay.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / rect.width * axis.width;
+      return axis.ticks.reduce((a, b) => Math.abs(x - a.x) <= Math.abs(x - b.x) ? a : b);
+    }
+    function rangeTo(event) {
+      const to = pick(event);
+      return [Math.min(anchor.first, to.first), Math.max(anchor.last, to.last)];
+    }
+    overlay.onpointerdown = event => {
+      if (busy || event.button !== 0 || !event.isPrimary) return;
+      anchor = pick(event);
+      overlay.setPointerCapture(event.pointerId);
+    };
+    overlay.onpointermove = event => { if (anchor && event.isPrimary) paint(rangeTo(event)); };
+    overlay.onpointerup = event => {
+      if (!anchor || !event.isPrimary) return;
+      const range = rangeTo(event);
+      anchor = null;
+      if (!busy && range[0] < range[1]) {
+        fields.forEach((field, i) => { field.value = range[i]; });
+        grid.closest("details").open = true;
+        commit();
+      } else paint(spec.window);
+    };
+    overlay.onpointercancel = () => { anchor = null; paint(spec.window); };
+    paint(spec.window);
+  };
+}
+
+function syncEditor(grid, spec, save, mode) {
+  const sync = node("details", undefined, "wide syncSetup");
+  const fields = node("div", undefined, "compactGrid");
+  sync.append(node("summary", "对齐启动日志与复位波形"),
+    node("small", "使用两份采集中都能辨认的同一事件。两处时刻统一填毫秒，软件仅平移时间轴。"),
+    fields);
+  grid.append(sync);
+  const log = node("select");
+  log.dataset.sync = "log_sha256";
+  log.append(new Option("不对齐，仅看波形", ""));
+  for (const [file, entry] of files) {
+    if (entry.sha && /\.(log|jsonl|txt|dump|crash)$/i.test(file)) log.append(new Option(file, entry.sha));
+  }
+  const hash = spec.sync?.log_sha256;
+  if (hash && ![...log.options].some(o => o.value === hash)) log.append(new Option("原日志已移除，请重新选择", hash));
+  log.value = hash || "";
+  const pick = node("label", "对应启动日志", "wide");
+  pick.append(log);
+  fields.append(pick);
+  const controls = {};
+  const hint = node("small", "", "wide");
+  function update() {
+    const active = Boolean(log.value);
+    for (const input of Object.values(controls)) {
+      input.disabled = !active;
+      input.required = active;
+    }
+    if (active) {
+      spec.sync = {log_sha256: log.value};
+      for (const [key, input] of Object.entries(controls)) {
+        spec.sync[key] = input.value === "" ? null : input.valueAsNumber;
+      }
+      const {wave_ms, log_ms} = spec.sync;
+      hint.textContent = wave_ms == null || log_ms == null ? "请填写共同事件在两边的时刻。"
+        : "对齐时刻 = 日志时刻 " + (wave_ms < log_ms ? "− " : "+ ") + Number(Math.abs(wave_ms - log_ms).toFixed(6)) + " ms";
+    } else {
+      delete spec.sync;
+      hint.textContent = log.options.length > 1 ? "没有可靠共同标记时，请保留不对齐。" : "先上传带时间戳的 .log 或 .jsonl 日志。";
+    }
+    save();
+  }
+  for (const [key, caption] of [["log_ms", "日志标记 (ms)"], ["wave_ms", "波形标记 (ms)"],
+                                 ["max_delay_ms", "复位释放至启动的最大延迟 (ms)"]]) {
+    const label = node("label", caption, key === "max_delay_ms" ? "wide" : "");
+    const input = node("input");
+    input.dataset.sync = key;
+    input.type = "number";
+    input.step = "any";
+    if (key === "max_delay_ms") { input.min = "0.000001"; input.max = "60000"; }
+    input.value = spec.sync?.[key] ?? (key === "max_delay_ms" ? "100" : "");
+    input.oninput = update;
+    controls[key] = input;
+    label.append(input);
+    fields.append(label);
+  }
+  fields.append(hint);
+  log.onchange = update;
+  const toggle = () => {
+    sync.hidden = Boolean(mode.value && mode.value !== "reset");
+    if (sync.hidden && log.value) { log.value = ""; update(); }
+  };
+  mode.addEventListener("change", toggle);
+  toggle();
+  for (const input of Object.values(controls)) input.disabled = !hash;
+  if (hash) {
+    sync.open = true;
+    update();
+  } else {
+    hint.textContent = log.options.length > 1 ? "没有可靠共同标记时，请保留不对齐。" : "先上传带时间戳的 .log 或 .jsonl 日志。";
+  }
 }
 
 function csvSettings(li, name, entry) {
@@ -499,6 +709,7 @@ function csvSettings(li, name, entry) {
     grid.append(label);
     return input;
   }
+  let bindWindow;
   function controls(info) {
     const channels = info?.channels || [];
     if (channels.length > 1 || (channels.length && spec.channel)) {
@@ -507,19 +718,60 @@ function csvSettings(li, name, entry) {
       field("通道", "channel").parentElement.className = "wide";
     }
     if (channels.length > 1) {
-      const secChoices = channels.filter(c => c !== (spec.channel || channels[0]));
-      field("第二通道（I²C）", "secondary_channel", secChoices.length ? secChoices : channels).parentElement.className = "wide";
+      field("第二通道", "secondary_channel", channels).parentElement.className = "wide";
     } else if (!channels.length && spec.secondary_channel) {
-      field("第二通道（I²C）", "secondary_channel").parentElement.className = "wide";
+      field("第二通道", "secondary_channel").parentElement.className = "wide";
     }
     field("时间单位", "time_unit", ["s", "ms", "us", "ns"]);
-    field("数值单位", "unit", ["V", "mV", "logic"]);
+    field("数值单位", "unit", ["V", "mV", "uV", "logic"]);
     if (channels.length > 1 || spec.secondary_channel || spec.secondary_unit) {
-      field("第二通道单位", "secondary_unit", ["V", "mV", "logic"]);
+      field("第二通道单位", "secondary_unit", ["V", "mV", "uV", "logic"]);
     }
-    field("分析模式", "task", ["dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"]);
+    const mode = field("分析模式", "task", ["dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"]);
     field("测点名", "point");
-    if (entry.settingsOpen === undefined && (info?.missing || channels.length > 1)) details.open = true;
+    bindWindow = windowEditor(grid, spec, () => { csvSpecs[key] = spec; });
+    const binding = node("label", "对应 PCB 焊盘");
+    const pin = node("input");
+    pin.placeholder = "位号-引脚，如 H4-15";
+    pin.value = spec.probe?.join("-") || "";
+    pin.maxLength = 120;
+    pin.oninput = () => {
+      const match = /^(.+)-([^-]+)$/.exec(pin.value.trim());
+      if (match) spec.probe = match.slice(1);
+      else delete spec.probe;
+      pin.setCustomValidity(pin.value.trim() && !match ? "请输入位号-引脚，如 H4-15" : "");
+      csvSpecs[key] = spec;
+    };
+    binding.append(pin);
+    grid.append(binding);
+    syncEditor(grid, spec, () => { csvSpecs[key] = spec; }, mode);
+    const setup = node("details", undefined, "wide captureSetup");
+    const setupFields = node("div", undefined, "compactGrid");
+    setup.append(node("summary", "纹波对照条件"), setupFields);
+    grid.append(setup);
+    for (const [keyName, title, type] of [
+      ["load_mA", "负载 (mA)", "number"], ["input_V", "输入 (V)", "number"],
+      ["bandwidth_MHz", "带宽 (MHz)", "number"], ["sample_rate_Hz", "采样率 (Hz)", "number"],
+      ["probe", "探头与接地", "text"], ["coupling", "耦合方式", "select"]
+    ]) {
+      const label = node("label", title);
+      const item = node(type === "select" ? "select" : "input");
+      if (type === "select") item.append(new Option("未填", ""), new Option("AC"), new Option("DC"));
+      else item.type = type;
+      if (type === "number") { item.min = "0"; item.step = "any"; }
+      if (type === "text") item.maxLength = 120;
+      item.value = spec.setup?.[keyName] ?? "";
+      item.dataset.setup = keyName;
+      item.oninput = () => {
+        spec.setup ||= {};
+        if (item.value.trim()) spec.setup[keyName] = item.value.trim();
+        else delete spec.setup[keyName];
+        csvSpecs[key] = spec;
+      };
+      label.append(item);
+      setupFields.append(label);
+    }
+    if (entry.settingsOpen === undefined && info?.missing) details.open = true;
   }
   function preview() {
     const selection = JSON.stringify([spec.channel, spec.time_unit, spec.unit, spec.secondary_channel, spec.secondary_unit]);
@@ -530,7 +782,13 @@ function csvSettings(li, name, entry) {
       const hint = node("small", "正在读取波形…");
       li.querySelector(".wavePreview")?.remove();
       const wrap = node("div", undefined, "wavePreview");
-      wrap.append(canvas, hint);
+      const overlay = node("canvas", undefined, "windowOverlay");
+      const caption = node("small", "", "windowCaption");
+      overlay.setAttribute("aria-hidden", "true");
+      overlay.hidden = caption.hidden = true;
+      const plot = node("div", undefined, "wavePlot");
+      plot.append(canvas, overlay);
+      wrap.append(plot, hint, caption);
       details.before(wrap);
       entry.preview = {wrap, selection, ready: drawWave(canvas, entry.file, hint, {...spec}).catch(() => {
         hint.textContent = "无法预览，请检查 CSV 格式。";
@@ -540,7 +798,9 @@ function csvSettings(li, name, entry) {
     const cached = entry.preview;
     details.before(cached.wrap);
     cached.ready.then(info => {
-      if (details.isConnected && entry.preview === cached && !grid.childElementCount) controls(info);
+      if (!details.isConnected || entry.preview !== cached) return;
+      if (!grid.childElementCount) controls(info);
+      bindWindow(cached.wrap, info);
     });
   }
   if (entry.file) preview();
@@ -553,18 +813,20 @@ function kind(name) {
   if (/\.zip$/i.test(name)) return "ZIP";
   if (/\.csv$/i.test(name)) return "波形 CSV";
   if (/\.(png|jpe?g|webp)$/i.test(name)) return "板照";
-  if (/\.(ioc|c|h|cpp|hpp|ino|ld|dts|dtsi|conf|ini)$/i.test(name)) return "固件";
+  if (/\.(ioc|c|h|cpp|hpp|ino|ld|dts|dtsi|conf|ini)$|(?:^|\/)sdkconfig$/i.test(name)) return "固件";
+  if (/\.(elf|axf)$/i.test(name)) return "调试映像";
   if (/\.(log|jsonl|crash|dump|map)$/i.test(name) || /\.snapshot\.json$/i.test(name)) return "运行态";
   if (/\.pdf$/i.test(name)) return "PDF";
   return "文本";
 }
 
 function setIncluded(entry, include) {
-  const stored = sent.get(entry.sha);
+  const stored = sent.get(entry.sha) || entry.retainedMembers;
   if (!stored) return;
   for (const sha of stored.hashes) {
-    if (include) excluded.delete(sha);
-    else excluded.add(sha);
+    if (include) {
+      if (excluded.delete(sha)) restored.add(sha);
+    } else { excluded.add(sha); restored.delete(sha); }
   }
 }
 
@@ -594,6 +856,7 @@ function renderFiles() {
   const list = el("filesList");
   list.replaceChildren();
   el("fileCount").textContent = files.size;
+  studio.chips();
   for (const [name, entry] of files) {
     const li = node("li", undefined, "attachment");
     const type = kind(name);
@@ -609,7 +872,7 @@ function renderFiles() {
     }, "quiet");
     remove.setAttribute("aria-label", "移除 " + name);
     head.append(node("span", type, "badge"), node("strong", name), remove);
-    li.append(head, node("small", [size, entry.file ? (sent.has(entry.sha) ? "已上传" : "待上传")
+    li.append(head, node("small", [size, entry.file ? (entry.memoryOnly ? "仅内存 · 下一轮重新读取" : sent.has(entry.sha) ? "已上传" : "待上传")
       : "已上传 · 历史附件只读，可移除或重新选择原文件"].filter(Boolean).join(" · ")));
     list.append(li);
     if (type === "波形 CSV") csvSettings(li, name, entry);
@@ -655,8 +918,17 @@ async function addFiles(selected, folder = false) {
   if (busy || !selected.length) return;
   const names = el("files").accept.split(",");
   const valid = selected.filter(file => folder ? design.test(file.name)
-    : names.some(ext => file.name.toLowerCase().endsWith(ext)));
+    : file.name.toLowerCase() === "sdkconfig" || names.some(ext => file.name.toLowerCase().endsWith(ext)));
   if (!valid.length) { status(folder ? "文件夹中未找到支持的 EDA 文件。" : "没有可用的附件，请检查文件类型。", true); return; }
+  const newNames = new Set();
+  for (const file of valid) {
+    const name = file.webkitRelativePath || file.name;
+    if (newNames.has(name)) {
+      status("同批附件中存在同名文件 " + name + "，请分别命名后再上传。", true);
+      return;
+    }
+    newNames.add(name);
+  }
   if (valid.length > 160 || valid.reduce((sum, file) => sum + file.size, 0) > 48 * 1024 * 1024) {
     status("一次最多选择 160 个文件，合计不超过 48 MiB。", true);
     return;
@@ -673,14 +945,131 @@ async function addFiles(selected, folder = false) {
     renderFiles();
     showIdentity();
     setBusy(false);
+    if (!studio.inOverlay() && valid.some(file => /\.(csv|pdf|jpe?g|png|webp)$/i.test(file.name))) studio.panel(true, "files", false);
   }
+}
+
+function projectKind(path) {
+  const parts = path.toLowerCase().split("/");
+  const base = parts.pop();
+  if (path.length > 450 || parts.some(p => p.startsWith(".") || ["node_modules", "__pycache__", "venv"].includes(p))
+      || base.startsWith(".") || /(?:^|[_.-])(?:secrets?|credentials?|private[_-]?key|passwords?|tokens?)(?:[_.-]|$)/.test(base)) return "";
+  if (design.test(base) || /\.(ioc|ld|dts|dtsi)$/.test(base)) return "工程与配置";
+  if (/\.(elf|axf|map)$/.test(base)) return "调试映像";
+  if (/\.(jsonl|dump|crash|log|snapshot\.json|csv)$/.test(base)) return "日志与波形";
+  if (/\.(c|cpp|h|hpp|ino)$/.test(base)) {
+    return parts.some(p => /^(drivers|libraries|cmsis|third[_-]?party|middlewares?|vendor|build|hal|sdk|frameworks|freertos|esp-idf)$/.test(p))
+      ? "依赖源码" : "应用源码";
+  }
+  if (base === "sdkconfig" || /\.(conf|ini)$/.test(base)) return "其他配置";
+  return "";
+}
+
+function chooseProject(selected) {
+  if (busy || !selected.length) return;
+  const dialog = el("projectPicker");
+  const entries = [];
+  for (const file of selected) {
+    const path = file.webkitRelativePath || file.name;
+    const kind = projectKind(path);
+    if (kind && file.size > 0) entries.push({path, file, kind, selected: ["工程与配置","应用源码"].includes(kind)});
+  }
+  if (!entries.length) return status("工程目录未找到支持的设计、固件、日志或调试文件。", true);
+  if (entries.every(entry => design.test(entry.file.name))) return addFiles(entries.map(e => e.file), true);
+  const size = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MiB" : n >= 1024 ? (n / 1024).toFixed(1) + " KiB" : n + " B";
+  let kind = "", page = 0, filtered = [];
+  const limit = 60;
+  const buttons = new Map();
+  const search = el("projectSearch"), group = el("projectTypes"), list = el("projectFiles");
+  entries.sort((a, b) => Number(b.selected) - Number(a.selected) || a.path.localeCompare(b.path, "zh"));
+  el("projectInfo").textContent = (entries[0].path.split("/")[0] || "本地工程") + " · 识别 " + entries.length
+    + " 个文件，跳过 " + (selected.length - entries.length) + " 个。先在本机筛选，点「分析故障」才会提交。";
+  el("projectRam").checked = el("memoryOnlySoftware").checked;
+  const folderName = entries[0].path.split("/")[0].trim().replace(/\s+/g, " ");
+  studio.suggestFolder(folderName);
+  search.value = "";
+  group.replaceChildren();
+  for (const name of ["", ...new Set(entries.map(e => e.kind))]) {
+    const count = name ? entries.filter(e => e.kind === name).length : entries.length;
+    const control = button((name || "全部") + " " + count, () => { kind = name; filter(); });
+    buttons.set(name, control);
+    group.append(control);
+  }
+  function update() {
+    const chosen = entries.filter(e => e.selected);
+    const bytes = chosen.reduce((total, e) => total + e.file.size, 0);
+    const full = bytes > 48 * 1048576 || chosen.length > 160;
+    el("addProject").disabled = full || !chosen.length;
+    el("projectStatus").textContent = "已选 " + chosen.length + " 项 · " + size(bytes)
+      + (full ? "，请缩减到 160 项、48 MiB 以内" : "");
+    el("projectStatus").classList.toggle("warning", full);
+  }
+  function draw() {
+    list.replaceChildren();
+    const fragment = document.createDocumentFragment();
+    for (const entry of filtered.slice(page * limit, (page + 1) * limit)) {
+      const row = node("label");
+      const box = node("input");
+      box.type = "checkbox";
+      box.checked = entry.selected;
+      box.onchange = () => { entry.selected = box.checked; update(); };
+      row.append(box, node("span", entry.path), node("small", size(entry.file.size)));
+      fragment.append(row);
+    }
+    if (!filtered.length) fragment.append(node("p", "没有匹配的文件。"));
+    list.append(fragment);
+    list.scrollTop = 0;
+    el("projectCount").textContent = "筛选结果 " + filtered.length + " 项";
+    el("projectPage").textContent = (page + 1) + " / " + Math.max(1, Math.ceil(filtered.length / limit));
+    el("projectPage").parentElement.hidden = filtered.length <= limit;
+    el("projectPrev").disabled = page === 0;
+    el("projectNext").disabled = (page + 1) * limit >= filtered.length;
+    update();
+  }
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    for (const [id, control] of buttons) control.setAttribute("aria-pressed", String(id === kind));
+    filtered = entries.filter(e => (!kind || e.kind === kind) && e.path.toLowerCase().includes(query));
+    page = 0;
+    draw();
+  }
+  search.oninput = filter;
+  el("projectMark").onclick = () => { for (const e of filtered) e.selected = true; draw(); };
+  el("projectClear").onclick = () => { for (const e of filtered) e.selected = false; draw(); };
+  el("projectPrev").onclick = () => { page--; draw(); };
+  el("projectNext").onclick = () => { page++; draw(); };
+  el("cancelProject").onclick = () => dialog.close();
+  el("addProject").onclick = async () => {
+    const chosen = entries.filter(e => e.selected).map(e => e.file);
+    el("addProject").disabled = true;
+    try { await studio.useFolder(folderName); }
+    catch (error) {
+      el("projectStatus").textContent = error.message;
+      el("addProject").disabled = false;
+      return;
+    }
+    if (!dialog.open) return;
+    el("memoryOnlySoftware").checked = el("projectRam").checked;
+    dialog.close();
+    addFiles(chosen);
+  };
+  dialog.onclose = () => {
+    list.replaceChildren();
+    group.replaceChildren();
+    search.oninput = null;
+    for (const id of ["projectMark", "projectClear", "projectPrev", "projectNext", "cancelProject", "addProject"]) el(id).onclick = null;
+  };
+  filter();
+  dialog.showModal();
+  search.focus();
 }
 
 for (const id of ["files", "folder"]) {
   el(id).onchange = e => {
     const selected = Array.from(e.target.files);
     e.target.value = "";
-    addFiles(selected, id === "folder");
+    if (id === "folder") chooseProject(selected);
+    else addFiles(selected);
   };
 }
 const dropZone = el("dropZone");
@@ -759,11 +1148,13 @@ roiDialog.onclose = () => {
   origin = draft = roiEntry = null;
 };
 
-/* Pairing. A completed batch stops /receive, but locate still needs the code. */
+/* Keep the pairing alive for later batches and explicit selection receipts. */
 const pairStatus = el("pairStatus");
 let countdown, expiresAt;
 function connection(text, state = "") {
-  el("connection").textContent = "EDA " + text;
+  el("connection").textContent = text;
+  el("openClient").classList.toggle("connected", state === "online");
+  el("openClient").querySelector("span").textContent = state === "online" ? "同步 EDA" : "连接 EDA";
   el("connection").className = "connection " + state;
 }
 function updateClock() {
@@ -783,7 +1174,162 @@ el("copyCode").onclick = async () => {
     pairStatus.textContent = "已选中连接码，请手动复制。";
   }
 };
+let directClient = false;
+let clientExpiry, syncedAtRound = -1;
+function releaseBinding(code) {
+  if (!code) return;
+  fetch("/api/client/disconnect", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({code}), keepalive: true
+  }).catch(() => {}); // The server also expires abandoned connections.
+}
+function detachClient(message) {
+  if (!directClient) return;
+  clearTimeout(clientExpiry);
+  releaseBinding(pairCode);
+  directClient = false;
+  pairCode = "";
+  el("disconnectClient").hidden = true;
+  connection("未连接");
+  pairStatus.textContent = message || "";
+}
+el("disconnectClient").onclick = () => {
+  pairVersion++;
+  detachClient("已断开直连。已同步的文件仍可用于分析，EDA 工程保持打开。");
+};
+window.addEventListener("pagehide", event => {
+  if (!event.persisted && directClient) releaseBinding(pairCode);
+});
+const clientDialog = el("clientDialog");
+const clientWindow = el("clientWindow");
+const clientStatus = el("clientStatus");
+let listing = 0;
+
+async function listClientWindows() {
+  const generation = ++listing;
+  clientStatus.className = "hint";
+  clientStatus.textContent = "正在检查本机客户端…";
+  clientWindow.replaceChildren(new Option("正在查找工程…", ""));
+  clientWindow.disabled = el("syncClient").disabled = el("refreshClient").disabled = true;
+  try {
+    const {projects} = await post("/api/client/projects", {}, AbortSignal.timeout(17000));
+    if (generation !== listing) return;
+    clientWindow.replaceChildren();
+    for (const [index, item] of projects.entries()) {
+      clientWindow.add(new Option((index + 1) + " · " + item.title + (item.hidden ? "（后台窗口）" : ""), item.id));
+    }
+    if (projects.length) {
+      clientWindow.disabled = el("syncClient").disabled = false;
+      clientStatus.textContent = "找到 " + projects.length + " 个窗口。请确认工程，多板工程需先激活目标图页。";
+    } else {
+      clientWindow.add(new Option("未发现已打开的工程", ""));
+      clientStatus.textContent = "请在桌面客户端打开目标工程后刷新，或使用扩展配对。";
+    }
+  } catch (error) {
+    if (generation !== listing) return;
+    clientWindow.replaceChildren(new Option("暂不可连接", ""));
+    clientStatus.textContent = error.message;
+    clientStatus.className = "error";
+  } finally {
+    if (generation === listing) el("refreshClient").disabled = false;
+  }
+}
+
+el("openClient").onclick = () => {
+  if (busy || receiving) return;
+  el("clientDemo").checked = sessionSource === "synthetic";
+  el("clientDemo").disabled = rounds > 0 || sessionSource === "synthetic";
+  clientDialog.showModal();
+  listClientWindows();
+};
+el("refreshClient").onclick = listClientWindows;
+el("closeClient").onclick = () => clientDialog.close();
+clientDialog.addEventListener("cancel", event => { if (receiving) event.preventDefault(); });
+clientDialog.addEventListener("close", () => { listing++; });
+
+el("syncClient").onclick = async () => {
+  if (busy || receiving || !clientWindow.value) return;
+  const version = ++pairVersion;
+  const synthetic = el("clientDemo").checked;
+  el("clientDemo").disabled = true;
+  detachClient();
+  let pendingCode;
+  stopClock();
+  pairCode = "";
+  directClient = false;
+  receiving = true;
+  setBusy(true);
+  connection("读取中", "pending");
+  clientStatus.className = "hint";
+  clientStatus.textContent = "正在读取原理图和 PCB，请暂时不要切换 EDA 图页…";
+  const buttons = [clientWindow, el("syncClient"), el("refreshClient"), el("closeClient")];
+  for (const field of buttons) field.disabled = true;
+  try {
+    const batch = await post("/api/client/sync", {window: clientWindow.value}, AbortSignal.timeout(145000));
+    pendingCode = batch.code;
+    const expires = Date.now() + batch.seconds * 1000;
+    if (version !== pairVersion) return;
+    if ([...edaMeta.values()].some(info => info.projectUuid && batch.project.projectUuid &&
+        (info.projectUuid !== batch.project.projectUuid ||
+          (info.boardName && batch.project.boardName && info.boardName !== batch.project.boardName)))) {
+      throw Error("当前诊断已关联其他工程或板号。请新建诊断后再连接。");
+    }
+    const staged = [];
+    for (let i = 0; i < batch.count; i++) {
+      const item = await post("/api/eda/receive", {code: batch.code});
+      if (version !== pairVersion) return;
+      if (!item.data || !item.identity || item.identity.projectUuid !== batch.project.projectUuid) {
+        throw Error("收到的图页不完整或工程不一致，请重新同步。");
+      }
+      const bytes = Uint8Array.from(atob(item.data), c => c.charCodeAt(0));
+      staged.push({file: new File([bytes], item.name), identity: item.identity});
+      await post("/api/eda/ack", {code: batch.code, ids: [item.id]});
+      clientStatus.textContent = "已接收 " + (i + 1) + " / " + batch.count + " 个图页";
+    }
+    if (version !== pairVersion) return;
+    const incoming = new Set(staged.map(x => x.identity.documentUuid));
+    for (const [key, info] of edaMeta) {
+      if (info.projectUuid === batch.project.projectUuid && !incoming.has(info.documentUuid)) removeFile(key);
+    }
+    for (const entry of staged) await addFile(entry.file, entry.file.name, entry.identity, version);
+    if (version !== pairVersion) return;
+    pairCode = batch.code;
+    directClient = true;
+    pendingCode = "";
+    syncedAtRound = rounds;
+    el("disconnectClient").hidden = false;
+    clientExpiry = setTimeout(() => {
+      if (version === pairVersion) detachClient("直连已过期。请重新同步并分析，再定位。");
+    }, Math.max(0, expires - Date.now()));
+    if (synthetic) {
+      sessionSource = "synthetic";
+      renderDemo();
+    }
+    renderFiles();
+    showIdentity();
+    connection("已直连", "online");
+    pairStatus.textContent = (batch.project.boardName || "当前工程") + " · 已同步 " + staged.length +
+      " 个图页，可分析并反向定位。修改设计后请重新同步。";
+    clientDialog.close();
+    status(pairStatus.textContent);
+  } catch (error) {
+    if (version !== pairVersion) return;
+    connection("未连接");
+    clientStatus.className = "error";
+    clientStatus.textContent = pairStatus.textContent = error.message;
+  } finally {
+    if (pendingCode) releaseBinding(pendingCode);
+    for (const field of buttons) field.disabled = false;
+    el("clientDemo").disabled = rounds > 0 || sessionSource === "synthetic";
+    if (version === pairVersion) {
+      receiving = false;
+      setBusy(false);
+    }
+  }
+};
+
 el("pair").onclick = async () => {
+  detachClient();
   const version = ++pairVersion;
   stopClock();
   pairCode = "";
@@ -804,11 +1350,12 @@ el("pair").onclick = async () => {
       await new Promise(resolve => setTimeout(resolve, 1500));
       if (version !== pairVersion) return;
       if (busy) continue;
-      receiving = true;
-      el("analyze").disabled = true;
       const result = await post("/api/eda/receive", {code: pairCode});
       if (version !== pairVersion) return;
+      if (busy) continue;  // No ack yet. The same document will be offered again.
       if (!result.pending) {
+        receiving = true;
+        el("analyze").disabled = true;
         const bytes = Uint8Array.from(atob(result.data), c => c.charCodeAt(0));
         await addFile(new File([bytes], result.name), result.name, result.identity, version);
         if (version !== pairVersion) return;
@@ -821,12 +1368,11 @@ el("pair").onclick = async () => {
       }
       receiving = false;
       el("analyze").disabled = busy;
-      if (result.batch_done && (result.pending || !result.remaining)) {
+      if (result.batch_done && !result.remaining && (!result.pending || !el("pairInfo").hidden)) {
         stopClock();
         connection("已接收", "online");
         if (result.project) showIdentity([result.project]);
-        pairStatus.textContent = "本批图页已全部接收，可开始分析。";
-        return;
+        pairStatus.textContent = "本批图页已接收，可分析或继续同步。";
       }
       if (result.expires_in !== undefined) {
         expiresAt = Date.now() + result.expires_in * 1000;
@@ -847,22 +1393,66 @@ el("pair").onclick = async () => {
   }
 };
 
-async function locateInEda(hypothesis, feedback) {
-  if (!pairCode) {
-    feedback.textContent = "请先点击「从 EDA 导入」完成配对。";
+async function locateInEda(hypothesis, feedback, control, round, targetDomain = "") {
+  if (!pairCode || round !== rounds) {
+    feedback.textContent = !pairCode ? "请先直连客户端或使用扩展配对。" : "历史轮次无法定位，请查看最新诊断。";
     return;
   }
-  const loc = hypothesis.location || {};
+  const loc = hypothesis.location || {}, code = pairCode, version = pairVersion;
+  if (directClient && round <= syncedAtRound) {
+    feedback.textContent = "工程刚刚同步，请先分析当前文件，再从新报告定位。";
+    return;
+  }
+  control.disabled = true;
   try {
-    await post("/api/eda/locate", {
-      code: pairCode, session_id: sessionId,
+    const request = {
+      code, session_id: sessionId, round,
       documentUuid: loc.document_uuid || "", documentType: loc.document_type || null,
       ref: loc.ref || "", net: loc.net || "", pin: loc.pin || "", objectIds: loc.object_ids || [],
-      summary: hypothesis.category + " · " + (loc.label || "") + " · " + hypothesis.status
-    });
-    feedback.textContent = "已下发定位指令，请在嘉立创 EDA 中查看高亮。";
+      summary: hypothesis.category + " · " + (loc.label || "")
+    };
+    if (targetDomain && loc.ref) {
+      // Resolve the designator again on the chosen drawing. Never reuse an ID from the other side.
+      Object.assign(request, {targetDomain, documentUuid: "", documentType: null,
+        objectIds: [], net: "", pin: ""});
+    }
+    if (directClient) {
+      feedback.textContent = "正在核对目标图页和选中对象…";
+      const result = await post("/api/client/locate", request, AbortSignal.timeout(52000));
+      if (version !== pairVersion || !feedback.isConnected || round !== rounds) {
+        feedback.textContent = "会话已更新，未确认本次定位。";
+        return;
+      }
+      const side = targetDomain === "SCH" ? "原理图 · " : targetDomain === "PCB" ? "PCB · " : "";
+      feedback.textContent = result.state === "selected"
+        ? "EDA 已确认选中 " + side + (loc.ref || loc.net || "目标图元") + "。" : (result.detail || "未能核实选中状态。");
+      return;
+    }
+    const {id} = await post("/api/eda/locate", request);
+    feedback.textContent = "定位已排队，等待插件领取。";
+    const until = Date.now() + 22000;
+    while (Date.now() < until) {
+      await new Promise(resolve => setTimeout(resolve, 850));
+      if (version !== pairVersion || !feedback.isConnected || round !== rounds) {
+        feedback.textContent = "会话已更新，未确认本次定位。";
+        return;
+      }
+      const receipt = await post("/api/eda/locate-status", {code, id}, AbortSignal.timeout(3500));
+      if (receipt.state === "delivered") feedback.textContent = "插件已收到，等待 EDA 选中对象。";
+      if (receipt.state === "selected") {
+        feedback.textContent = "EDA 已确认选中 " + (loc.ref || loc.net || "目标图元") + "。";
+        return;
+      }
+      if (["expired", "failed"].includes(receipt.state)) {
+        feedback.textContent = receipt.detail || "未能在目标图页选中对象。";
+        return;
+      }
+    }
+    feedback.textContent = "尚未收到选中回执。请检查 EDA 连接，或更新至 0.4.0 扩展。";
   } catch (error) {
     feedback.textContent = error.message;
+  } finally {
+    control.disabled = false;
   }
 }
 
@@ -900,7 +1490,7 @@ function riskText(item) {
 function consistencyPanel(data) {
   const panel = node("details", undefined, "consistency");
   const boards = data.per_board || [];
-  let total = 0;
+  let total = 0, unresolved = 0;
   for (const board of boards) {
     const section = node("section");
     const counts = board.counts || {};
@@ -911,7 +1501,8 @@ function consistencyPanel(data) {
       const items = board[key];
       if (!Array.isArray(items)) continue;
       if (!items.length) { clear.push(label); continue; }
-      total += items.length;
+      if (key === "unresolved_pins") unresolved += items.length;
+      else total += items.length;
       const group = node("details");
       group.append(node("summary", label + " · " + items.length));
       const list = node("ul");
@@ -923,9 +1514,10 @@ function consistencyPanel(data) {
     if (clear.length) section.append(node("strong", "未见异常项", "pass"), node("small", clear.join("、")));
     panel.append(section);
   }
-  panel.prepend(node("summary", "工程一致性与隐患体检 · " + boards.length + " 块板 · 检出 " + total + " 项"));
+  panel.prepend(node("summary", "工程一致性 · " + boards.length + " 块板 · " + total + " 项线索" +
+    (unresolved ? " · " + unresolved + " 个引脚未解析" : "")));
   panel.append(node("small", "仅统计本次返回的检查项。未见异常仍需结合完整图页和实测确认。"));
-  panel.open = total > 0;
+  panel.open = false;
   return panel;
 }
 
@@ -938,6 +1530,7 @@ function evidenceIndex(cards) {
     const item = node("li");
     item.tabIndex = -1;
     item.append(node("code", e.id), node("span", e.name));
+    if (e.stale) item.append(node("small", "已失效 · 不参与确认", "warning"));
     if (e.sha256) item.append(node("small", "SHA-256 " + e.sha256));
     list.append(item);
     targets.set(e.id, item);
@@ -1008,7 +1601,7 @@ function checklist(items, references, round) {
     input.type = "checkbox";
     input.checked = measurements.some(m => m.check_id === check.id && m.check_round === round);
     input.onchange = progress;
-    label.append(input, node("span", "操作"), node("strong", check.instruction));
+    label.append(input, node("span", check.instruction));
     const row = node("div", undefined, "row");
     const fill = button("回填实测", () => fillCheck(check, round, input), "fillCheck");
     fill.id = "fillCheck-" + round + "-" + check.id;
@@ -1019,6 +1612,49 @@ function checklist(items, references, round) {
   }
   progress();
   section.append(title, progressBar, list);
+  return section;
+}
+
+function codeWindow(snippet, start, end = start) {
+  const pre = node("pre", undefined, "sourceWindow");
+  pre.tabIndex = 0;
+  pre.setAttribute("aria-label", snippet.file + " 第 " + start + " 行附近的代码");
+  for (const item of snippet.lines) {
+    const hit = item.line >= start && item.line <= end;
+    const row = node("span", undefined, hit ? "lineHit" : "");
+    row.append(node("span", String(item.line)), document.createTextNode(item.text));
+    pre.append(row);
+  }
+  return pre;
+}
+
+function crashPanel(sites, references, snippets) {
+  const section = node("section", undefined, "crashPanel");
+  const head = node("div", undefined, "row");
+  head.append(node("h3", "崩溃地址定位"), node("small", sites.length + " 个地址"));
+  section.append(head);
+  for (const [index, site] of sites.entries()) {
+    const item = node("details");
+    item.open = index === 0;
+    const line = node("summary");
+    line.append(node("code", site.role + " " + site.address),
+      node("strong", site.symbol + site.offset_hex),
+      node("span", site.line ? site.source_file + ":" + site.line : "仅函数区间"));
+    const ids = [site.runtime_id, site.map_evidence_id, site.source_id].filter(Boolean);
+    const source = node("div", undefined, "frameSources");
+    source.append(badge(site.build_id_match ? "构建编号匹配" : "构建版本待核对",
+      site.build_id_match ? "profile" : "confidence"), node("small", site.map_file), references(ids));
+    item.append(line, source);
+    if (site.gnu_build_id) item.append(node("small", "GNU Build ID  " + site.gnu_build_id, "buildId"));
+    const snippet = snippets[site.source_id + ":" + site.line + "-" + site.line];
+    if (snippet?.lines?.length) {
+      item.append(codeWindow(snippet, site.line), node("small", "同名源码对照，请核对源文件是否来自本次构建。"));
+    } else if (site.line) {
+      item.append(node("small", "行号来自调试映像。查看代码需提供同版本源文件。"));
+    }
+    if (["LR", "RA"].includes(site.role)) item.append(node("small", "返回地址用于还原调用关系，可能指向调用后的指令。"));
+    section.append(item);
+  }
   return section;
 }
 
@@ -1046,12 +1682,7 @@ function candidate(h, references, images, snippets) {
       const key = s.evidence_id + ":" + s.line_start + "-" + (s.line_end || s.line_start);
       const snip = snippets && snippets[key];
       if (snip && Array.isArray(snip.lines) && snip.lines.length) {
-        const pre = node("pre");
-        pre.textContent = snip.lines.map(item => {
-          const mark = item.line >= s.line_start && item.line <= (s.line_end || s.line_start) ? ">" : " ";
-          return mark + " " + String(item.line).padStart(4, " ") + " | " + item.text;
-        }).join("\n");
-        swWrap.append(pre);
+        swWrap.append(node("small", s.file || s.evidence_id), codeWindow(snip, s.line_start, s.line_end));
       } else {
         swWrap.append(node("small", (s.file || s.evidence_id) + " 第 " + s.line_start + " 行" + (s.peripheral ? " · " + s.peripheral : "")));
       }
@@ -1068,9 +1699,148 @@ function candidate(h, references, images, snippets) {
   if (loc.ref || loc.pin || loc.net || loc.object_ids?.length) {
     const feedback = node("small");
     feedback.setAttribute("role", "status");
-    card.append(button("在嘉立创 EDA 中定位高亮", () => locateInEda(h, feedback), "edaLocateBtn"), feedback);
+    const round = rounds;
+    let target;
+    const types = new Set([...edaMeta.values()].map(meta => meta.documentType));
+    if (loc.ref && types.has(1) && types.has(3)) {
+      target = node("select", undefined, "edaTarget");
+      target.setAttribute("aria-label", "选择 " + loc.ref + " 的定位图页");
+      target.append(new Option("按报告定位", ""), new Option("原理图 · " + loc.ref, "SCH"),
+        new Option("PCB · " + loc.ref, "PCB"));
+      target.onchange = () => { feedback.textContent = ""; };
+      card.append(target);
+    }
+    const control = button("在嘉立创 EDA 中定位高亮", async () => {
+      if (target) target.disabled = true;
+      try { await locateInEda(h, feedback, control, round, target?.value); }
+      finally { if (target) target.disabled = false; }
+    }, "edaLocateBtn");
+    card.append(control, feedback);
   }
   return card;
+}
+
+function changeLine(changes, report) {
+  const row = node("div", undefined, "changeLine");
+  const updates = [
+    ["added", "新增"], ["removed", "移除"], ["settings_changed", "更新条件"]
+  ].flatMap(([key, verb]) => {
+    const names = changes[key] || [];
+    return names.length ? [verb + " " + names.slice(0, 3).join("、") +
+      (names.length > 3 ? " 等 " + names.length + " 项" : "")] : [];
+  });
+  if (changes.board_changed) updates.push("目标板已切换");
+  if (changes.previous_status !== report.conclusion_status) {
+    updates.push(statusLabels[changes.previous_status] + " → " + statusLabels[report.conclusion_status]);
+  }
+  row.append(node("strong", "对比第 " + changes.previous_round + " 轮"),
+    node("span", updates.join(" · ") || "附件与设置未变"));
+  return row;
+}
+
+function timelinePanel(t, references) {
+  const card = node("section", undefined, "timelinePanel");
+  const heading = node("div", undefined, "row");
+  const name = {"linked":"已对齐", "partial":"部分匹配", "unmatched":"未匹配", "invalid":"需重选", "unlinked":"仅波形"};
+  heading.append(node("h3", "复位时序"), badge(name[t.status] || "未匹配", t.status === "linked" ? "profile" : "confidence"));
+  const fields = ["start_ms", "end_ms", "width_us", "rail_min_V", "dip_sample_ms", "boot_line", "boot_log_ms", "boot_ms", "delay_ms"];
+  const save = button("导出时序 CSV", () => {
+    const rows = t.events.map(e => fields.map(k => Number.isFinite(e[k]) ? e[k] : ""));
+    const raw = [fields, ...rows].map(row => row.join(",")).join("\r\n");
+    download("Board-Agent-" + t.wave_id + "-reset.csv", raw, "text/csv;charset=utf-8");
+  }, "saveTimeline");
+  if (t.events.length) heading.append(save);
+  card.append(heading);
+  const sites = [t.wave_id, t.log_id].filter(Boolean);
+  const line = node("div", undefined, "frameSources");
+  line.append(references(sites));
+  if (t.log_id && t.offset_ms != null) {
+    line.append(node("small", "日志平移 " + (t.offset_ms > 0 ? "+" : "") + t.offset_ms + " ms · 允许延迟 " +
+      t.max_delay_ms + " ms · 匹配 " + t.matched + " / " + t.count));
+  }
+  card.append(line);
+  if (t.events.length) {
+    const group = node("div", undefined, "timingRows");
+    const fmt = v => v == null ? "—" : v + " ms";
+    for (const [index, event] of t.events.entries()) {
+      const row = node("details");
+      const brief = node("summary");
+      const label = (caption, value) => {
+        const cell = node("span");
+        cell.append(node("small", caption), node("strong", value));
+        brief.append(cell);
+      };
+      label("复位 " + String(index + 1).padStart(2, "0"), fmt(event.start_ms));
+      label("邻域最低", event.rail_min_V == null ? "—" : event.rail_min_V + " V");
+      label("释放时刻", event.clipped_end ? "超出窗口" : fmt(event.end_ms));
+      label("启动延迟", event.delay_ms == null ? event.reason || "—" : fmt(event.delay_ms));
+      row.append(brief);
+      const parts = [];
+      if (event.clipped_start || event.clipped_end) parts.push("窗口截断，脉宽不完整");
+      else parts.push("低电平持续约 " + event.width_us + " µs");
+      if (event.dip_delta_ms != null) {
+        parts.push(event.dip_delta_ms === 0 ? "电压首个低值与复位在同一采样点"
+          : "首个电压低值比复位拉低" + (event.dip_delta_ms < 0 ? "早 " : "晚 ") + fmt(Math.abs(event.dip_delta_ms)));
+      }
+      if (event.boot_line) parts.push("日志第 " + event.boot_line + " 行，" + fmt(event.boot_log_ms) +
+        " → 波形时基 " + fmt(event.boot_ms));
+      row.append(node("p", parts.join("。") + "。"));
+      group.append(row);
+    }
+    card.append(group);
+  }
+  card.append(node("small", t.note, "timelineNote"));
+  return card;
+}
+
+function signalRows(signals, references) {
+  const wrap = node("section", undefined, "signalRows");
+  wrap.setAttribute("aria-label", "波形复算结果");
+  const deck = node("div", undefined, "signals");
+  for (const wave of signals) {
+    const line = node("div", undefined, "signalRow");
+    const id = node("div", undefined, "signalId");
+    const ref = references([wave.id]);
+    const title = node("div", undefined, "row");
+    title.append(ref, node("strong", wave.task.toUpperCase()));
+    id.append(title, node("small", wave.name));
+    if (wave.selected_window) id.append(node("small", wave.selected_window.join(" ～ ") + " " + wave.time_unit));
+    id.title = [wave.channel, wave.secondary_channel, wave.samples + " 点",
+      wave.sample_rate_Hz && "采样间隔中位数对应 " + wave.sample_rate_Hz + " Hz"].filter(Boolean).join(" · ");
+    const values = node("dl", undefined, "signalValues");
+    for (const metric of wave.readings) {
+      const cell = node("div");
+      const value = node("dd", metric.value);
+      if (metric.unit) value.append(node("small", " " + metric.unit));
+      cell.append(node("dt", metric.label), value);
+      values.append(cell);
+    }
+    if (!wave.readings.length) values.append(node("small", "未提取到稳定的协议特征"));
+    line.append(id, values);
+    deck.append(line);
+  }
+  if (signals.length > 3) {
+    const details = node("details");
+    details.append(node("summary", "波形读数 · " + signals.length + " 份"), deck);
+    wrap.append(details);
+  } else wrap.append(deck);
+  return wrap;
+}
+
+function factDetails(facts, references) {
+  const details = node("details", undefined, "record factDetails");
+  details.append(node("summary", "规则引用的事实 · " + facts.length + " 项"));
+  const names = {static_intent: "固件配置", physical_measured: "波形实测", runtime_log: "运行记录",
+    controlled_retest: "受控复测"};
+  for (const fact of facts) {
+    const row = node("div");
+    const target = fact.target?.peripheral || "";
+    const value = typeof fact.value === "object" ? JSON.stringify(fact.value, null, 2) : String(fact.value);
+    row.append(node("strong", [fact.fact_id, names[fact.trust_level] || fact.type, target].filter(Boolean).join(" · ")),
+      node("small", fact.type), node("pre", [value, fact.unit].filter(Boolean).join(" ")), references(fact.evidence_ids));
+    details.append(row);
+  }
+  return details;
 }
 
 function show(result, descriptionText) {
@@ -1080,59 +1850,121 @@ function show(result, descriptionText) {
   const {index, references} = evidenceIndex(evidence);
   const history = el("history");
   if (!rounds) history.replaceChildren();
-  else history.firstElementChild.open = false;
+  else {
+    history.lastElementChild.open = false;
+    history.querySelector(".nextDemo")?.remove();
+  }
   rounds = result.round || rounds + 1;
   const article = node("details", undefined, "round");
   article.open = true;
   const engine = result.engine || trace.mode;
-  const info = [engine === "offline" ? "确定性诊断" : engine === "agent_loop" ? "Agent 联合诊断" : engine,
-    trace.provider, trace.model].filter(Boolean).join(" · ");
-  const heading = node("summary", "第 " + rounds + " 轮");
-  heading.append(node("small", info));
+  const view = r.diagnostic || {};
+  const info = engine === "offline" ? "离线计算 · " + (result.trace?.length || 0) + " 步"
+    : [engine === "agent_loop" ? "Agent 联合诊断" : engine, trace.provider, trace.model].filter(Boolean).join(" · ");
+  const heading = node("summary");
+  heading.append(node("span", "第 " + rounds + " 轮"),
+    node("span", view.title || r.summary.slice(0, 54), "collapsedTitle"), node("small", info));
+  article.append(heading);
+  if (descriptionText) {
+    const question = node("div", undefined, "questionBlock");
+    const prompt = node("div", descriptionText, "userPrompt");
+    question.append(prompt);
+    const docs = evidence.filter(e => e.sha256);
+    if (docs.length) {
+      const bar = node("div", undefined, "promptFiles");
+      for (const e of docs.slice(0, 2)) {
+        const file = node("span", undefined);
+        file.append(studio.icon("clip"), node("span", e.name));
+        file.title = e.name;
+        bar.append(file);
+      }
+      if (docs.length > 2) bar.append(node("small", "另 " + (docs.length - 2) + " 份"));
+      question.append(bar);
+    }
+    article.append(question);
+  }
+  const byline = node("div", undefined, "responseHead");
+  const avatar = node("span", undefined, "tinyLogo");
+  avatar.append(studio.icon("wave"));
+  byline.append(avatar, node("strong", "Board Agent"));
+  article.append(byline);
+  const traceItems = result.trace || trace.tool_calls || [];
+  if (traceItems.length) {
+    const tools = node("details", undefined, "toolHistory");
+    const summary = node("summary", traceItems.length + " 步工具记录");
+    const steps = node("ol");
+    steps.append(...traceItems.map(traceStep));
+    tools.append(summary, steps);
+    article.append(tools);
+  }
   const hero = node("div", undefined, "reportHero reportHero--" + (r.conclusion_status || "hypothesis"));
   const tags = node("div", undefined, "actions");
-  tags.append(badge(statusLabels[r.conclusion_status] || r.conclusion_status, "conclusion " + r.conclusion_status));
-  if (trace.triage_profile) tags.append(badge(trace.triage_profile, "profile"));
+  const isDemo = view.source === "synthetic" || result.source === "synthetic";
+  const label = view.controlled_retest ? "受控复测通过"
+    : view.observation_only ? "读数已核对，根因待验证" : statusLabels[r.conclusion_status] || r.conclusion_status;
+  tags.append(badge(label, "conclusion " + r.conclusion_status));
+  if (isDemo) tags.append(badge("模拟数据", "profile"));
+  if (view.board) tags.append(badge("板号 " + view.board, "confidence"));
+  const alerts = warnings.filter(w => !(isDemo && w.includes("source=synthetic")));
   const metrics = node("div", undefined, "metrics");
   for (const [label, items, cls] of [
     ["候选原因", r.hypotheses, "metric-hypotheses"],
     ["下一步检查", r.checks, "metric-checks"],
-    ["告警", warnings, "metric-warnings"],
+    ["告警", alerts, "metric-warnings"],
     ["证据", evidence, "metric-evidence"]
   ]) {
-    const stat = node("div", undefined, cls + (items === warnings && items.length ? " warning" : ""));
+    const stat = node("div", undefined, cls + (items === alerts && items.length ? " warning" : ""));
     stat.append(node("strong", String(items.length)), node("small", label));
     metrics.append(stat);
   }
-  hero.append(tags, node("p", r.summary, "reportSummary"), metrics);
-  article.append(heading, hero);
-  if (descriptionText) {
-    const record = node("details", undefined, "record");
-    record.append(node("summary", "本轮故障与补测记录"), node("p", descriptionText));
-    article.append(record);
+  hero.append(tags);
+  if (view.title) hero.append(node("h3", view.title));
+  const summary = engine === "offline" ? r.summary.replace(/^【[^】]+】/, "") : r.summary;
+  hero.append(node("p", summary, "reportSummary"));
+  if (view.changes) hero.append(changeLine(view.changes, r));
+  if (r.checks?.[0]) {
+    const first = node("div", undefined, "priorityCheck");
+    first.append(node("strong", view.controlled_retest ? "后续验收" : "优先检查"), node("span", r.checks[0].instruction));
+    hero.append(first);
   }
-  for (const message of warnings) article.append(node("p", message, "warningBanner"));
+  hero.append(metrics);
+  article.append(hero);
+  if (isDemo && demo && demo.stage < demo.steps.length) {
+    const {id, stage, steps} = demo;
+    const next = button("下一步  ·  " + steps[stage] + "  →", () => loadSample(id, stage + 1), "nextDemo");
+    article.append(next);
+  }
+  if (view.crash_sites?.length) article.append(crashPanel(view.crash_sites, references, result.software_snippets || {}));
+  if (view.signals?.length) article.append(signalRows(view.signals, references));
+  for (const timeline of view.timelines || []) article.append(timelinePanel(timeline, references));
+  for (const message of alerts) article.append(node("p", message, "warningBanner"));
   if (result.consistency) article.append(consistencyPanel(result.consistency));
-  article.append(checklist(r.checks, references, rounds), node("h3", "候选原因 · " + r.hypotheses.length));
+  if (view.facts?.length) article.append(factDetails(view.facts, references));
+  article.append(checklist(r.checks, references, rounds));
+  article.append(node("h3", "判读依据 · " + r.hypotheses.length));
   for (const h of r.hypotheses) article.append(candidate(h, references, result.roi_images || [], result.software_snippets || {}));
   if (!r.hypotheses.length) article.append(node("small", "现有证据不足以列出候选原因，请按检查清单补测。"));
   if (r.out_of_scope_notes?.length) {
     const lab = node("section", undefined, "labCard");
     const ul = node("ul");
     for (const note of r.out_of_scope_notes) ul.append(node("li", note));
-    lab.append(node("h4", "物理黑盒 · 超出当前材料可确认范围（实验室 FA 边界）"), ul);
+    lab.append(node("h4", "当前证据的局限"), ul);
     article.append(lab);
   }
   article.append(index);
-  history.prepend(article);
+  history.append(article);
   showIdentity(boards);
   lastMarkdown = result.markdown || "";
-  lastJson = JSON.stringify(result, null, 2);
+  // Keep raw crops and snippets out of the hand-off file, including in memory-only mode.
+  const {roi_images, software_snippets, ...exported} = result;
+  lastJson = JSON.stringify(exported, null, 2);
+  el("saveHistory").hidden = rounds < 2;
+  el("saveHistory").textContent = "导出全部 " + rounds + " 轮";
   el("saveMd").hidden = !lastMarkdown;
   el("saveJson").hidden = false;
-  el("analyze").textContent = "根据补充证据重新分析";
+  el("analyze").setAttribute("aria-label", "根据补充证据重新分析");
   description.placeholder = "补充上轮问题的回答、新测点或返修后的读数…";
-  el("roundLabel").textContent = "第 " + String(rounds + 1).padStart(2, "0") + " 轮";
+  el("roundLabel").textContent = "已完成 " + rounds + " 轮";
 }
 
 function download(name, text, type) {
@@ -1143,6 +1975,17 @@ function download(name, text, type) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+el("saveHistory").onclick = async () => {
+  const control = el("saveHistory"), id = sessionId, count = rounds;
+  control.disabled = true;
+  try {
+    const response = await fetch("/api/session/" + encodeURIComponent(id) + "/report.md");
+    if (!response.ok) throw new Error("诊断历程读取失败，请从历史记录恢复会话后重试。");
+    const body = await response.text();
+    if (sessionId === id) download("Board-Agent-诊断历程-" + count + "轮.md", body, "text/markdown;charset=utf-8");
+  } catch (err) { status(err.message, true); }
+  finally { control.disabled = false; }
+};
 el("saveMd").onclick = () => download("Board-Agent-诊断报告.md", lastMarkdown, "text/markdown;charset=utf-8");
 el("saveJson").onclick = () => download("Board-Agent-证据包.json", lastJson, "application/json;charset=utf-8");
 
@@ -1156,7 +1999,8 @@ function traceLine(state, title, text) {
 }
 function traceStep(step) {
   const state = step.ok === false ? "failed" : step.ok === true ? "success" : "running";
-  const text = String(step.error || step.summary || "");
+  const source = step.provider === "offline" ? "本机预检" : "模型请求";
+  const text = source + " · " + String(step.error || step.summary || "");
   return traceLine(state, step.tool, text.length > 240 ? text.slice(0, 240) + "…" : text);
 }
 async function streamReview(payload, signal) {
@@ -1209,13 +2053,14 @@ async function streamReview(payload, signal) {
 
 function setBusy(value) {
   busy = value;
-  for (const control of document.querySelectorAll("#form fieldset, #description, #resetCase, #openConfig, #openHistory, .templates button, .samples button, .fillCheck")) {
+  for (const control of document.querySelectorAll("#form fieldset, #description, #resetCase, #openConfig, #openHistory, #boardTarget, #demoOffline, .templates button, .samples button, #standbySamples button, .fillCheck, .nextDemo")) {
     control.disabled = value;
   }
   el("analyze").disabled = busy || receiving;
   el("stopAnalysis").hidden = !activeReview;
   el("stopAnalysis").disabled = false;
-  el("stopAnalysis").textContent = "停止分析";
+  el("stopAnalysis").setAttribute("aria-label", "停止分析");
+  studio.lock(value);
   el("form").setAttribute("aria-busy", String(value));
 }
 function dataOf(file, signal) {
@@ -1234,9 +2079,16 @@ function rememberUploads(pending, cards, memoryOnlyShas = []) {
   const memSet = new Set(memoryOnlyShas || []);
   for (const [name, entry] of pending) {
     // Keep memory-only software attachments unsent so subsequent rounds in this tab resend them.
-    if (memSet.has(entry.sha)) continue;
+    if (memSet.has(entry.sha)) { entry.memoryOnly = true; continue; }
     // ZIP and some .eprj3 uploads are stored as individual members.
     const members = cards.filter(card => card.sha256 && card.name.startsWith(name + "/"));
+    if (members.some(card => memSet.has(card.sha256))) {
+      entry.memoryOnly = true;
+      entry.retainedMembers = {hashes: members.filter(c => !memSet.has(c.sha256)).map(c => c.sha256)};
+      continue;
+    }
+    delete entry.retainedMembers;
+    entry.memoryOnly = false;
     const hashes = [entry.sha, ...members.map(card => card.sha256)];
     sent.set(entry.sha, {name, hashes});
   }
@@ -1253,7 +2105,7 @@ el("stopAnalysis").onclick = () => {
   if (!activeReview) return;
   const {requestId, controller} = activeReview;
   el("stopAnalysis").disabled = true;
-  el("stopAnalysis").textContent = "正在停止…";
+  el("stopAnalysis").setAttribute("aria-label", "正在停止…");
   activeReview.cancel = post("/api/review/cancel", {session_id: sessionId, request_id: requestId},
     AbortSignal.timeout(3000)).catch(() => null);
   controller.abort();
@@ -1265,6 +2117,15 @@ el("form").onsubmit = async e => {
   const text = description.value.trim();
   if (!text && !files.size && !excluded.size && !measurements.length && !excludedMeasurementIds.size) {
     status("请先描述故障、添加读数或附件。", true);
+    return;
+  }
+  const invalidField = el("filesList").querySelector(":invalid");
+  if (invalidField) {
+    studio.panel(true, "files");
+    for (let parent = invalidField.parentElement; parent; parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS") parent.open = true;
+    }
+    invalidField.reportValidity();
     return;
   }
   const entries = [...files];
@@ -1286,13 +2147,17 @@ el("form").onsubmit = async e => {
     request_id: requestId, source: sessionSource, csv_specs: csvSpecs,
     // The server merges retained IDs. Resending those records would duplicate them.
     measurements: measurements.filter(m => !m.id), excluded_measurement_ids: [...excludedMeasurementIds],
-    files: [], excluded_shas: [...excluded], regions, pdf_pages: pdfPages,
+    files: [], excluded_shas: [...excluded], restored_shas: [...restored], regions, pdf_pages: pdfPages,
+    target_board: el("boardTarget").value, sample: demo,
     eda_meta: Object.fromEntries(edaMeta), session_id: sessionId,
     memory_only_software: Boolean(el("memoryOnlySoftware")?.checked),
-    mode: el("mode").value, provider_config: providerConfig()
+    mode: effectiveMode(),
+    provider_config: demo && el("demoOffline").checked ? {} : providerConfig()
   };
   setBusy(true);
-  status("正在读取证据并运行联合诊断…");
+  const firstRound = !rounds;
+  studio.pending(payload.description);
+  status("正在核对证据…");
   try {
     for (const [name, entry] of pending) {
       controller.signal.throwIfAborted();
@@ -1301,14 +2166,19 @@ el("form").onsubmit = async e => {
     const result = await streamReview(payload, controller.signal);
     controller.signal.throwIfAborted();
     rememberUploads(pending, result.evidence || [], result.memory_only_shas || []);
+    restored.clear();
     rememberSession(result.session_id || sessionId);
     applyState(result);
     renderFiles();
+    if (payload.mode === "claude_cli") {
+      const trace = result.report?.model_trace;
+      setCliModel(result.engine === "agent_loop" && trace?.provider === "claude_cli" ? trace.model : "");
+    }
     show(result, text);
     description.value = "";
     countCharacters();
-    status("本轮已完成。可补充读数或附件，再次分析。");
-    if (window.matchMedia("(max-width: 900px)").matches) el("history").scrollIntoView({block: "start"});
+    status("");
+    await studio.completed(firstRound);
   } catch (error) {
     if (controller.signal.aborted || error.name === "AbortError") {
       status("已停止本轮分析");
@@ -1320,30 +2190,72 @@ el("form").onsubmit = async e => {
   } finally {
     activeReview = null;
     setBusy(false);
+    studio.finish();
   }
 };
 
+const examples = {
+  A: ["供电使能", "输入正常，输出近零", "VIN / EN", 2],
+  B: ["UART 乱码", "固定发送 0x55", "TX / RX", 3],
+  C: ["输出纹波", "同一测点的两次采集", "Δ Vpp", 2],
+  D: ["I²C 无应答", "外接传感器持续 NACK", "SCL / SDA", 3],
+  E: ["串口速率异常", "两端配置一致仍乱码", "SYSCLK", 2],
+  F1: ["周期重启 ①", "每秒重启，联查供电", "3V3 / NRST", 1],
+  F2: ["周期重启 ②", "看门狗与采样漏检", "IWDG", 3],
+  G: ["RS485 丢帧", "末字节丢失与 CRC 报错", "TX / DE", 2],
+  H: ["跳转后 HardFault", "Bootloader 启动异常", "VTOR / PC", 1],
+  I: ["异常定位到源码", "用编译映像核对崩溃现场", "PC / ELF", 2],
+};
 function sampleButtons(container, prefix) {
   if (!container) return;
-  for (const [id, title] of Object.entries({A: "供电使能", B: "UART 乱码", C: "输出纹波"})) {
+  container.replaceChildren();
+  for (const [id, [title, symptom, signal, count]] of Object.entries(examples)) {
     const label = "案例 " + id + " · " + title;
-    const trigger = button(label, () => {
-      if (el("quickMenu")) el("quickMenu").open = false;
-      loadSample(id);
-    });
+    const trigger = button(undefined, () => studio.sample(id));
+    const code = node("span", id, "sampleCode");
+    const text = node("span", undefined, "sampleCopy");
+    text.append(node("strong", title), node("small", symptom));
+    trigger.append(code, text, node("small", count + " 轮", "sampleRounds"));
     trigger.id = prefix + id;
-    trigger.setAttribute("aria-label", label + "（模拟数据）");
+    trigger.setAttribute("aria-label", label + "（模拟数据，" + count + " 轮）");
     trigger.disabled = busy;
     container.append(trigger);
   }
 }
+function renderDemo() {
+  el("sourceBadge").hidden = sessionSource !== "synthetic";
+  el("demoName").textContent = demo ? "模拟案例 " + demo.id + " · " + demo.title : "模拟数据";
+  el("demoProgress").textContent = demo ? demo.stage + " / " + demo.steps.length + " 步" : "";
+  el("demoOffline").parentElement.hidden = !demo;
+  const steps = el("demoSteps");
+  steps.replaceChildren();
+  for (const [idx, step] of (demo?.steps || []).entries()) {
+    const part = node("span", (idx + 1) + "  " + step, idx + 1 === demo.stage ? "current" : idx < demo.stage ? "done" : "");
+    if (idx + 1 === demo.stage) part.setAttribute("aria-current", "step");
+    steps.append(part);
+  }
+}
+function boardOptions(state) {
+  const options = state.board_options || [];
+  const board = state.target_board || "";
+  const select = el("boardTarget");
+  select.replaceChildren(new Option("全部板号 · 分板核对", ""));
+  for (const item of options) select.append(new Option(item.label, item.value));
+  if (board && !options.some(o => o.value === board)) select.append(new Option(board, board));
+  select.value = board;
+  el("boardField").hidden = options.length <= 1 && !board;
+}
+el("boardTarget").onchange = () => { studio.chips(); status("已更改诊断范围。重新分析后更新工程定位与候选原因。"); };
 function standby() {
-  el("history").replaceChildren(el("standby").content.cloneNode(true));
-  sampleButtons(el("standbySamples"), "standbySample");
+  el("history").replaceChildren();
+  studio.setScreen("landing");
 }
 function applyState(state) {
   sessionSource = state.source || sessionSource;
-  el("sourceBadge").hidden = sessionSource !== "synthetic";
+  demo = state.sample || null;
+  renderDemo();
+  boardOptions(state);
+  if (typeof state.memory_only_software === "boolean") el("memoryOnlySoftware").checked = state.memory_only_software;
   if (Array.isArray(state.measurements)) {
     measurements = state.measurements.filter(m => m.active !== false);
     excludedMeasurementIds.clear();
@@ -1352,11 +2264,13 @@ function applyState(state) {
   if (state.csv_specs) csvSpecs = Object.assign(Object.create(null), state.csv_specs);
 }
 function clearWorkspaceState() {
+  detachClient();
   pairVersion++;
   receiving = false;
   el("analyze").disabled = false;
   stopClock();
   pairCode = "";
+  directClient = false;
   el("pairCode").textContent = "";
   el("countdown").textContent = "";
   el("copyCode").textContent = "复制连接码";
@@ -1366,6 +2280,10 @@ function clearWorkspaceState() {
   for (const name of files.keys()) removeFile(name);
   sent.clear();
   excluded.clear();
+  restored.clear();
+  studio.saved();
+  demo = null;
+  boardOptions({});
   edaMeta.clear();
   measurements = [];
   excludedMeasurementIds.clear();
@@ -1386,37 +2304,45 @@ function clearWorkspaceState() {
   showIdentity();
   el("tracePanel").hidden = true;
   el("trace").replaceChildren();
-  el("sessionList").replaceChildren();
   el("historyStatus").textContent = "";
   standby();
-  el("saveMd").hidden = el("saveJson").hidden = true;
+  el("saveHistory").hidden = el("saveMd").hidden = el("saveJson").hidden = true;
   el("roundLabel").textContent = "第 01 轮";
-  el("analyze").textContent = "分析故障";
+  el("analyze").setAttribute("aria-label", "分析故障");
+  studio.chips();
   status("");
 }
-el("resetCase").onclick = clearWorkspaceState;
+
 
 async function getJson(path, signal) {
   const res = await fetch(path, {cache: "no-store", signal});
   if (!res.ok) throw Error((await res.json()).error || "读取失败");
   return res.json();
 }
-async function loadSample(id) {
+async function loadSample(id, stage = 1) {
   if (busy) return;
+  const followup = stage > 1;
+  if (followup && (demo?.id !== id || stage !== demo.stage + 1)) return;
+  if (!followup && studio.dirty() &&
+      !window.confirm("载入案例会替换当前未提交的材料，是否继续？")) return;
   setBusy(true);
   status("正在载入模拟数据…");
-  let sample;
   try {
-    sample = await getJson("/api/sample/" + id);
-  } catch (error) {
-    status("载入模拟数据失败 · " + error.message, true);
-    setBusy(false);
-    return;
-  }
-  clearWorkspaceState();
-  try {
-    applyState({...sample, source: "synthetic"});
-    description.value = sample.description;
+    const sample = await getJson("/api/sample/" + id + "/" + stage);
+    if (!followup) {
+      clearWorkspaceState();
+      studio.clearProject();
+      applyState(sample);
+    } else {
+      demo = sample.sample;
+      renderDemo();
+      measurements.push(...sample.measurements);
+      renderMeasurements();
+      for (const [name, spec] of Object.entries(sample.csv_specs)) {
+        csvSpecs[files.get(name)?.sha || name] = spec;
+      }
+    }
+    description.value = [description.value.trim(), sample.description].filter(Boolean).join("\n");
     countCharacters();
     for (const file of sample.files) {
       const bytes = Uint8Array.from(atob(file.data), c => c.charCodeAt(0));
@@ -1424,52 +2350,26 @@ async function loadSample(id) {
     }
     renderFiles();
     showIdentity();
-    status("已载入" + sample.title + "（模拟数据），点击「分析故障」开始。");
-    el("sourceBadge").scrollIntoView({block: "nearest"});
+    if (!followup) {
+      const preview = node("div", undefined, "readySample");
+      const mark = node("span", undefined, "sampleMark");
+      mark.append(studio.icon("flask"));
+      preview.append(mark, node("small", "模拟案例 " + id + "  /  第 1 轮"),
+        node("h2", demo.title), node("p", sample.description.split("\n").slice(1).join("\n")),
+        node("small", "已载入 " + sample.files.length + " 份证据 · " + demo.steps[0]));
+      el("history").replaceChildren(preview);
+    } else {
+      el("history").querySelector(".nextDemo")?.remove();
+    }
+    status("");
+    studio.finish();
+    if (followup) studio.setScreen("conversation");
   } catch (error) {
-    clearWorkspaceState();
     status("载入模拟数据失败 · " + error.message, true);
   } finally {
     setBusy(false);
   }
 }
-
-const historyDialog = el("historyDialog");
-el("closeHistory").onclick = () => historyDialog.close();
-el("openHistory").onclick = async () => {
-  const list = el("sessionList"), message = el("historyStatus");
-  list.replaceChildren();
-  message.textContent = "正在读取历史记录…";
-  message.className = "";
-  historyDialog.showModal();
-  const controller = new AbortController();
-  historyDialog.onclose = () => controller.abort();
-  try {
-    const {sessions} = await getJson("/api/sessions", controller.signal);
-    if (controller.signal.aborted) return;
-    message.textContent = sessions.length ? "切换会话将清空当前未提交的内容。" : "还没有完成的诊断。";
-    for (const item of sessions) {
-      const open = button("", () => {
-        historyDialog.close();
-        clearWorkspaceState();
-        restoreSession(item.id);
-      }, "sessionItem");
-      open.id = "session-" + item.id;
-      const head = node("span", undefined, "actions");
-      head.append(node("strong", item.board || "未载入工程"), badge(item.rounds + " 轮"),
-        badge(statusLabels[item.conclusion_status] || item.conclusion_status, item.conclusion_status));
-      if (item.source === "synthetic") head.append(badge("模拟数据", "hypothesis"));
-      const updated = item.updated || item.created;
-      const date = new Date(typeof updated === "number" && updated < 1e12 ? updated * 1000 : updated);
-      open.append(head, node("span", item.summary), node("small", date.toLocaleString("zh-CN")));
-      list.append(open);
-    }
-  } catch (error) {
-    if (controller.signal.aborted) return;
-    message.textContent = "读取历史记录失败 · " + error.message;
-    message.className = "error";
-  }
-};
 
 /* Provider configuration & optional local persistence for external APIs. */
 const CONFIG_STORAGE_KEY = "board-agent-api-config";
@@ -1507,7 +2407,8 @@ function loadSavedConfig() {
 function persistConfigIfChecked() {
   try {
     if (el("rememberConfig").checked) {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({
+      const mode = el("mode").value;
+      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(mode === "claude_cli" ? {mode} : {
         mode: el("mode").value,
         apiBase: el("apiBase").value.trim(),
         apiKey: el("apiKey").value,
@@ -1523,19 +2424,32 @@ function persistConfigIfChecked() {
   } catch { /* Storage disabled. */ }
 }
 
+function setCliModel(model) {
+  verifiedCliModel = model && model !== "unknown" ? model : "";
+  if (el("mode").value === "claude_cli") {
+    el("modeLabel").textContent = verifiedCliModel || el("mode").selectedOptions[0].textContent;
+    updateApiDot();
+  }
+}
+
+function effectiveMode() {
+  return demo && el("demoOffline").checked ? "offline" : el("mode").value;
+}
 function updateApiDot() {
   const dot = el("apiDot");
   if (!dot) return;
-  const mode = el("mode").value;
+  const mode = effectiveMode();
   let state = "offline";
   if (mode === "openai_compat") {
     state = el("apiBase").value.trim() ? "online" : "auto";
   } else if (mode === "gemini") {
     state = el("geminiKey").value.trim() ? "online" : "auto";
+  } else if (mode === "claude_cli") {
+    state = verifiedCliModel ? "online" : "auto";
   } else if (mode === "dsh") {
     state = "online";
   } else if (mode === "auto") {
-    state = onlineAvailable ? "online" : onlineAvailable === false ? "offline" : "auto";
+    state = onlineAvailable === false ? "offline" : "auto";
   }
   dot.className = "apiDot " + state;
 }
@@ -1550,10 +2464,13 @@ function syncPresetHighlights() {
 
 function syncOfflineWarning() {
   const visual = [...files.keys()].some(name => /\.(png|jpe?g|webp|pdf)$/i.test(name));
-  const mode = el("mode").value;
-  const key = el("apiKey").value.trim() || el("geminiKey").value.trim();
-  const offline = mode === "offline" || (mode === "auto" && onlineAvailable === false && !key);
-  el("offlineWarning").hidden = !(visual && offline);
+  const mode = effectiveMode();
+  const offline = mode === "offline" || (mode === "auto" && onlineAvailable === false);
+  const warning = el("offlineWarning");
+  warning.textContent = mode === "claude_cli"
+    ? "本机 CLI 只处理文本。含图片或 PDF 时会保留本机分析，不会将图像发送到模型。"
+    : "当前将运行离线确定性模式，不对板照或 PDF 图像做视觉识别。";
+  warning.hidden = !(visual && (offline || mode === "claude_cli"));
 }
 function providerConfig() {
   const mode = el("mode").value;
@@ -1571,8 +2488,12 @@ function syncModeFields() {
   el("openaiFields").hidden = mode.value !== "openai_compat";
   el("geminiFields").hidden = mode.value !== "gemini";
   el("autoHint").hidden = mode.value !== "auto";
+  const cli = mode.value === "claude_cli";
+  el("cliHint").hidden = !cli;
+  el("configHint").hidden = cli;
+  el("rememberText").textContent = cli ? "仅记住使用本机 CLI，不保存任何密钥" : "记住外接 API 配置到本机浏览器（刷新不丢失）";
   el("rememberRow").hidden = mode.value === "offline" || mode.value === "dsh";
-  el("modeLabel").textContent = providerConfig().model || mode.selectedOptions[0].textContent;
+  el("modeLabel").textContent = (cli && verifiedCliModel) || providerConfig().model || mode.selectedOptions[0].textContent;
   el("openConfig").title = "外接 API 与模型后端 · " + mode.selectedOptions[0].textContent;
   el("configStatus").textContent = "";
 }
@@ -1634,15 +2555,19 @@ el("mode").onchange = () => {
 el("openConfig").onclick = () => el("configDialog").showModal();
 el("testConfig").onclick = async () => {
   const output = el("configStatus");
+  const mode = el("mode").value;
   output.textContent = "正在测试…";
   el("testConfig").disabled = true;
   try {
-    const result = await post("/api/config/test", {mode: el("mode").value, config: providerConfig()});
-    if (!output.textContent) return;
+    const result = await post("/api/config/test", {mode, config: providerConfig()});
+    if (!output.textContent || mode !== el("mode").value) return;
+    if (mode === "claude_cli") setCliModel(result.ok ? result.model : "");
     output.textContent = (result.ok ? "连通正常 · " : "不可用 · ") + (result.detail || "")
       + (result.model ? " · " + result.model : "");
     output.className = result.ok ? "" : "error";
   } catch (error) {
+    if (!output.textContent || mode !== el("mode").value) return;
+    if (mode === "claude_cli") setCliModel("");
     output.textContent = error.message;
     output.className = "error";
   } finally {
@@ -1651,12 +2576,13 @@ el("testConfig").onclick = async () => {
 };
 
 /* Restore only metadata, never fabricate local File objects or re-upload them. */
-async function restoreSession(id) {
+async function restoreSession(id, switching = false) {
   if (!id) return;
   setBusy(true);
   status("正在恢复会话…");
   try {
     const state = await getJson("/api/session/" + encodeURIComponent(id));
+    if (switching) clearWorkspaceState();
     applyState(state);
     const history = state.rounds || [];
     const latest = history.filter(round => round.report).at(-1);
@@ -1682,25 +2608,24 @@ async function restoreSession(id) {
       if (!round.report) continue;
       show({
         ...round, session_id: state.id, source: sessionSource,
-        measurements, csv_specs: csvSpecs,
+        measurements, csv_specs: round.csv_specs || csvSpecs,
         engine: round.engine || round.report.model_trace?.mode || "offline",
         consistency: round.consistency || (round === latest ? state.consistency : null),
         evidence: round.evidence?.length ? round.evidence
           : (round.attachments || []).map(a => ({id: a.name, name: a.name, sha256: a.sha256}))
       }, round.description);
     }
-    if (latest?.trace?.length) {
-      el("tracePanel").hidden = false;
-      el("tracePanel").querySelector("details").open = false;
-      el("trace").replaceChildren(...latest.trace.map(traceStep));
-    }
     rememberSession(state.id || id);
-    status(latest ? "已恢复 " + rounds + " 轮历史记录，可继续补充证据。" : "该会话暂无诊断报告。");
+    studio.saved();
+    if (latest?.memory_only_shas?.length) {
+      status("已恢复历史报告。仅内存分析的固件与日志未保存，继续分析前请重新选择需要的文件。");
+    } else status(latest ? "" : "该会话暂无诊断报告。");
   } catch (error) {
-    clearWorkspaceState();
+    if (!switching) clearWorkspaceState();
     status("未能完整恢复会话 · " + error.message, true);
   } finally {
     setBusy(false);
+    studio.finish();
   }
 }
 
@@ -1712,10 +2637,17 @@ try {
 syncModeFields();
 syncReadingFields();
 syncReadingKind();
-sampleButtons(el("quickSamples"), "quickSample");
+sampleButtons(el("standbySamples"), "standbySample");
+studio.start();
 standby();
 getJson("/api/config").then(config => {
-  onlineAvailable = (config.available || []).some(mode => mode !== "offline");
+  onlineAvailable = (config.available || []).some(mode => mode !== "offline" && mode !== "claude_cli");
+  if (config.capabilities && !config.capabilities.pdf) {
+    const warning = el("supportWarning");
+    warning.hidden = false;
+    warning.textContent = (config.capabilities.photos ? "PDF" : "图片和 PDF") +
+      " 依赖未安装，工程、CSV 与固件可照常分析。需启用时运行 python -m pip install -r requirements-web.txt。";
+  }
   syncOfflineWarning();
   updateApiDot();
 }).catch(() => { /* Explicit offline mode still works if backend discovery fails. */ });

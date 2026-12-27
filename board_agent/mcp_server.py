@@ -24,6 +24,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from . import __version__
 from ._console import configure_console
 from .eda_parser import DESIGN_SUFFIXES, BoardIR, ParseError, parse_files
 from .evidence import (
@@ -37,7 +38,7 @@ from .knowledge import load_catalog
 from .tools import TOOL_NAMES, TOOL_SCHEMAS, EvidenceStore, ToolBox, ToolError
 
 SERVER_NAME = "board-agent"
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = __version__
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
 MAX_FILE_BYTES = 48 * 1024 * 1024
@@ -53,7 +54,7 @@ ARCHIVE_EXTS = {".epro", ".epro2", ".zip"}
 FIRMWARE_EXTS = {".ioc", ".c", ".h", ".cpp", ".hpp", ".ino", ".ld", ".txt", ".dts", ".dtsi", ".conf", ".ini"}
 RUNTIME_LOG_EXTS = {".log", ".jsonl"}
 CRASH_DUMP_EXTS = {".crash", ".dump"}
-SYMBOL_MAP_EXTS = {".map"}
+SYMBOL_MAP_EXTS = {".map", ".elf", ".axf"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 FILE_BACKED_TOOLS = {"analyze_waveform", "parse_firmware_config", "inspect_image_roi", "analyze_runtime"}
 
@@ -99,7 +100,7 @@ def _detect_evidence_kind(path: Path) -> str:
         return "image"
     raise ValueError(
         f"不支持的证据文件类型 {ext or '(无扩展名)'}；支持波形 .csv、多平台固件/链接脚本 .ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.dtsi/.conf/.ini/sdkconfig/.txt、"
-        "运行日志/崩溃 .log/.jsonl/.crash/.dump/.snapshot.json、符号表 .map 或板照 .png/.jpg/.webp。"
+        "运行日志/崩溃 .log/.jsonl/.crash/.dump/.snapshot.json、链接文件 .map/.elf/.axf 或板照 .png/.jpg/.webp。"
     )
 
 
@@ -206,7 +207,7 @@ def _mcp_tool_definitions() -> list[dict]:
             "name": "load_evidence_file",
             "description": (
                 "向当前只读诊断会话注册一份测量证据文件（示波器/逻辑分析仪波形 .csv、多平台固件/链接脚本 .ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.dtsi/.conf/.ini/sdkconfig/.txt、"
-                "运行日志/崩溃转储 .log/.jsonl/.crash/.dump/.snapshot.json、符号表 .map 或板照 .png/.jpg/.webp），保存不可变哈希快照并返回分配的 evidence_id（如 E1）与结构摘要。"
+                "运行日志/崩溃转储 .log/.jsonl/.crash/.dump/.snapshot.json、链接文件 .map/.elf/.axf 或板照 .png/.jpg/.webp），保存不可变哈希快照并返回分配的 evidence_id（如 E1）与结构摘要。"
             ),
             "inputSchema": {
                 "type": "object",

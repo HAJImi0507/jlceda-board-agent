@@ -335,7 +335,8 @@ class SoftwareP1Tests(unittest.TestCase):
     def test_case_f2_watchdog_loop_and_controlled_retest_closure(self):
         f2_dir = ROOT / "examples" / "F2"
         case_meta = json.loads((f2_dir / "case.json").read_text(encoding="utf-8"))
-        after_bytes = (f2_dir / "nrst_3v3_wdt_after.csv").read_bytes()
+        # The 500 ms fixture can miss a 40 ms pulse. Positive control uses the 5 ms acquisition.
+        after_bytes = (f2_dir / "nrst_3v3_wdt_dense.csv").read_bytes()
         after_sha = hashlib.sha256(after_bytes).hexdigest()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,7 +363,7 @@ class SoftwareP1Tests(unittest.TestCase):
                 "mode": "offline",
                 "description": "仅在 Sensor_Poll_Loop 增加超时退出，硬件与电源未动，重抓 5 秒 NRST+3V3 波形 0 次重启。",
                 "files": [
-                    _file_payload(f2_dir / "nrst_3v3_wdt_after.csv"),
+                    _file_payload(f2_dir / "nrst_3v3_wdt_dense.csv"),
                 ],
                 "measurements": [{
                     "kind": "retest",

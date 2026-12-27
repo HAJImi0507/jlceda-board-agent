@@ -1,6 +1,5 @@
 """Local interactive demo. Run python -m board_agent.web from the checkout."""
 import argparse
-import base64
 import json
 import os
 import queue
@@ -16,18 +15,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .__main__ import diagnose, load, markdown
+from .__main__ import diagnose, markdown
+from .samples import MissingExampleError, bundle, load_example
 from ._console import configure_console
 from .agent import ReviewCancelled
-from .eda_pair import SIZE_LIMIT, pair
+from .eda_pair import SIZE_LIMIT, disconnect_client, pair
+from . import eda_client
+from .workspace import Workspace
 from .intake import review
+from .launcher import PORT, capabilities
 from .providers import ProviderError, available_modes, build, build_auto_candidates
 from .session import SessionStore
+from .report import session_markdown
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = Path(__file__).with_name("web_assets")
 CASES = {"A": 2, "B": 3, "C": 2}
-PORT = 8765
 READ_TIMEOUT = 60
 BODY_LIMIT = 68 * 1024 ** 2
 
@@ -35,13 +38,6 @@ _session_locks: dict[str, tuple] = {}
 _locks_guard = threading.Lock()
 _active_cancels: dict[str, threading.Event] = {}
 LOCK_IDLE_SECONDS = 900
-
-SAMPLE_TITLES = {
-    "A": "案例 A · TPS54331 供电使能排查",
-    "B": "案例 B · STM32 UART 乱码",
-    "C": "案例 C · TPS54331 输出纹波对照",
-}
-
 
 def register_cancel(keys: list[str]) -> threading.Event:
     event = threading.Event()
@@ -69,64 +65,12 @@ def trigger_cancel(session_id: str = "", request_id: str = "") -> bool:
     return triggered
 
 
-class MissingExampleError(ValueError):
-    def __init__(self):
-        super().__init__("当前安装环境未包含内置示例工程，请克隆完整仓库体验示例"
-                         "或直接上传您自己的 .epro/.csv 文件。")
-
-
 def _load_example(case_id):
-    if case_id not in CASES:
-        raise ValueError("未知样例编号")
-    folder = ROOT / "examples" / case_id
-    case_path = folder / "case.json"
-    if not case_path.is_file():
-        raise MissingExampleError()
-    case = load(case_path)
-    proj_path = (folder / case["project"]).resolve()
-    if ROOT.resolve() not in proj_path.parents or not proj_path.is_file():
-        raise MissingExampleError()
-    return folder, case, proj_path
+    return load_example(case_id, ROOT)
 
 
-def sample_bundle(case_id):
-    """Build a read-only allowlisted synthetic sample bundle for the home desk."""
-    folder, case, proj_path = _load_example(case_id)
-    files = [{
-        "name": proj_path.name,
-        "data": base64.b64encode(proj_path.read_bytes()).decode("ascii"),
-    }]
-    seen_csv = set()
-    csv_specs = {}
-    for _, spec in (case.get("captures") or {}).items():
-        fname = spec["file"]
-        csv_path = (folder / fname).resolve()
-        if folder.resolve() not in csv_path.parents or not csv_path.is_file():
-            continue
-        if fname not in seen_csv:
-            seen_csv.add(fname)
-            files.append({
-                "name": fname,
-                "data": base64.b64encode(csv_path.read_bytes()).decode("ascii"),
-            })
-        csv_specs.setdefault(fname, {
-            "time_unit": spec.get("time_unit") or "",
-            "unit": spec.get("unit") or "",
-            "channel": spec.get("channel") or "",
-            "task": "uart" if case.get("kind") == "uart" else ("ripple" if case.get("kind") == "ripple" else "auto"),
-            "point": spec.get("point") or "",
-        })
-    desc = (f"【模拟演示样例 · source=synthetic · {SAMPLE_TITLES[case_id]}】\n"
-            f"目标板：{case['board']}｜现象：{case['symptom']}\n"
-            "说明：工程为真实开源 .epro，波形为明确标注的模拟数据，仅用于体验多模态联合诊断流程。")
-    return {
-        "id": case_id,
-        "title": SAMPLE_TITLES[case_id],
-        "source": "synthetic",
-        "description": desc,
-        "files": files,
-        "csv_specs": csv_specs,
-    }
+def sample_bundle(case_id, stage=1):
+    return bundle(case_id, stage, ROOT)
 
 
 def session_lock(session_id):
@@ -252,42 +196,62 @@ def resolve_locate(data, store=None):
     on the PCB; guessing wrong would make the extension call the wrong select
     control, so the backend fills ``documentUuid`` and ``documentType`` in.
     """
-    index = {}
     session_id = data.get("session_id")
-    if session_id:
-        try:
-            index = (store or SessionStore()).load(session_id).state.get("design_index") or {}
-        except ValueError:
-            index = {}
-    documents = {d["uuid"]: d for d in index.get("documents", [])}
-    ref = data.get("ref") or ""
-    net = data.get("net") or ""
-    object_ids = list(data.get("objectIds") or [])
-    document_uuid = data.get("documentUuid") or ""
-    if not document_uuid and object_ids:
-        for oid in object_ids:
-            found = (index.get("object_docs") or {}).get(oid)
-            if found:
-                document_uuid = found
-                break
-    if not document_uuid and ref:
-        candidates = index.get("refs", {}).get(ref, [])
-        # Prefer PCB when a ref exists on both schematic and PCB.
-        pcb_first = [u for u in candidates if (documents.get(u) or {}).get("domain") == "PCB"]
-        document_uuid = (pcb_first or candidates)[0] if candidates else ""
-    if not document_uuid and net:
-        candidates = (index.get("nets") or {}).get(net, [])
-        pcb_first = [u for u in candidates if (documents.get(u) or {}).get("domain") == "PCB"]
-        document_uuid = (pcb_first or candidates)[0] if candidates else ""
-    entry = documents.get(document_uuid)
-    if entry:
-        data["documentUuid"] = document_uuid
-        data["documentType"] = 3 if entry.get("domain") == "PCB" else 1
-    elif data.get("documentType") is None:
-        data["documentType"] = 1
-    if not data.get("objectIds") and ref and entry:
-        data["objectIds"] = entry.get("objects", {}).get(ref, [])
-    return data
+    out = dict(data)
+    if not session_id:
+        if out.get("documentType") is None:
+            out["documentType"] = 1
+        return out
+    session = (store or SessionStore()).load(session_id)
+    index = session.state.get("design_index") or {}
+    docs = index.get("documents") or []
+    if not docs:
+        raise ValueError("当前诊断没有可定位的图页，请先同步并分析工程。")
+    if data.get("round") is not None and data["round"] != len(session.rounds):
+        raise ValueError("定位结果属于历史轮次，请查看最新诊断。")
+    ref, net = out.get("ref") or "", out.get("net") or ""
+    uid = out.get("documentUuid") or ""
+    candidates = [d for d in docs if d.get("uuid") and (not uid or d["uuid"] == uid)]
+    for key, target in (("refs", ref), ("nets", net)):
+        if not target or key not in index:
+            continue
+        matches = set(index[key].get(target, []))
+        if not matches:
+            raise ValueError(f"当前工程找不到 {target}，请重新同步后再定位。")
+        candidates = [d for d in candidates if d["uuid"] in matches]
+    object_ids = out.get("objectIds") or []
+    if not isinstance(object_ids, list) or any(not isinstance(oid, str) for oid in object_ids):
+        raise ValueError("无效的图元编号")
+    for oid in object_ids:
+        owners = (index.get("object_docs") or {}).get(oid)
+        owners = owners if isinstance(owners, list) else [owners]
+        candidates = [d for d in candidates if d["uuid"] in owners]
+    if not candidates or not (ref or net or object_ids):
+        raise ValueError("位号、网络或图元与目标图页不匹配，未执行定位。")
+    identities = {(d.get("project"), d.get("board")) for d in candidates}
+    if len(identities) != 1:
+        raise ValueError("定位目标跨多个板号，请先选择目标板重新分析。")
+    domain = out.get("targetDomain")
+    if domain:
+        if domain not in ("SCH", "PCB") or not ref:
+            raise ValueError("请指定已解析的位号与原理图或 PCB。")
+        domains = {"SCH", "SCH_PAGE"} if domain == "SCH" else {"PCB"}
+        candidates = [d for d in candidates if d["domain"] in domains]
+        if not candidates:
+            raise ValueError("该位号未在指定类型的图页中找到，请核对最新工程。")
+    candidates = [d for d in candidates if d["domain"] == "PCB"] or candidates
+    if len(candidates) != 1:
+        raise ValueError("定位目标不唯一，请指定图页。")
+    entry = candidates[0]
+    out.update(documentUuid=entry["uuid"], documentType=3 if entry["domain"] == "PCB" else 1,
+               projectUuid=entry.get("project"), boardName=entry.get("board"))
+    if ref:
+        expected = entry.get("objects", {}).get(ref, [])
+        if object_ids and expected and not set(object_ids).issubset(expected):
+            raise ValueError("位号与所选图元不匹配，请重新分析工程。")
+        if not object_ids:
+            out["objectIds"] = expected
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -313,6 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         assets = {"/": ("intake.html", "text/html"),
                   "/examples": ("index.html", "text/html"),
                   "/intake.js": ("intake.js", "text/javascript"),
+                  "/workspace.js": ("workspace.js", "text/javascript"),
                   "/intake.css": ("intake.css", "text/css"),
                   "/app.js": ("app.js", "text/javascript"),
                   "/style.css": ("style.css", "text/css")}
@@ -330,22 +295,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, case_preview(route[-1]))
             except MissingExampleError as exc:
                 return self.reply(404, {"error": str(exc)})
+        if route == "/api/health":
+            return self.reply(200, capabilities())
         if route == "/api/config":
-            return self.reply(200, {"modes": ["offline", "openai_compat", "gemini", "dsh"],
-                                    "available": available_modes()})
-        if route == "/api/sessions":
+            return self.reply(200, {"modes": ["offline", "openai_compat", "gemini", "dsh", "claude_cli"],
+                                    "available": available_modes(), "capabilities": capabilities()})
+        if route in ("/api/sessions", "/api/workspace"):
             host = self.headers.get("Host")
             port = self.server.server_port
             if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
                 return self.reply(403, {"error": "请从本机诊断页面访问"})
+            if route == "/api/workspace":
+                try:
+                    return self.reply(200, Workspace(SessionStore()).view())
+                except (ValueError, OSError):
+                    return self.reply(500, {"error": "无法加载项目列表。可从历史记录继续诊断。"})
             return self.reply(200, {"sessions": SessionStore().list_sessions(limit=20)})
-        if route in {"/api/sample/" + c for c in CASES}:
+        sample = re.fullmatch(r"/api/sample/([A-Z][0-9]?)(?:/([1-9]))?", route)
+        if sample:
             host = self.headers.get("Host")
             port = self.server.server_port
             if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
                 return self.reply(403, {"error": "请从本机诊断页面访问"})
             try:
-                return self.reply(200, sample_bundle(route[-1]))
+                return self.reply(200, sample_bundle(sample[1], int(sample[2] or 1)))
             except ValueError as exc:
                 return self.reply(404, {"error": str(exc)})
         if route.startswith("/api/session/"):
@@ -354,7 +327,12 @@ class Handler(BaseHTTPRequestHandler):
             if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
                 return self.reply(403, {"error": "请从本机诊断页面访问"})
             try:
-                session = SessionStore().load(route.rsplit("/", 1)[1])
+                identifier = route[len("/api/session/"):]
+                if identifier.endswith("/report.md"):
+                    session = SessionStore().load(identifier[:-len("/report.md")])
+                    body = session_markdown(session.state)
+                    return self.reply(200, body.encode("utf-8"), "text/markdown; charset=utf-8")
+                session = SessionStore().load(identifier)
             except ValueError as exc:
                 return self.reply(404, {"error": str(exc)})
             return self.reply(200, session.state)
@@ -462,7 +440,9 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_POST(self):
-        routes = {"/api/run", "/api/review", "/api/review/cancel", "/api/config/test"}
+        routes = {"/api/run", "/api/review", "/api/review/cancel", "/api/config/test", "/api/workspace",
+                  "/api/client/projects", "/api/client/sync", "/api/client/locate",
+                  "/api/client/disconnect"}
         if self.path not in routes and not self.path.startswith("/api/eda/"):
             return self.reply(404, {"error": "接口不存在"})
         host = self.headers.get("Host")
@@ -493,7 +473,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/review" and data.get("stream"):
             return self.stream_review(data)
         try:
-            if self.path.startswith("/api/eda/"):
+            if self.path == "/api/workspace":
+                result = Workspace(SessionStore()).change(data)
+            elif self.path == "/api/client/projects":
+                result = eda_client.projects()
+            elif self.path == "/api/client/disconnect":
+                result = disconnect_client(data.get("code"))
+            elif self.path == "/api/client/sync":
+                result = eda_client.sync(data.get("window"), port)
+            elif self.path == "/api/client/locate":
+                if not data.get("session_id") or type(data.get("round")) is not int:
+                    raise ValueError("请先完成诊断，再从最新报告定位。")
+                result = eda_client.locate(resolve_locate(data), port)
+            elif self.path.startswith("/api/eda/"):
                 action = self.path.rsplit("/", 1)[1]
                 if action == "locate":
                     data = resolve_locate(data)
@@ -548,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
             turn = provider.complete("只回复 OK。", [{"role": "user", "text": "连通性测试"}], [])
         except ProviderError as exc:
             return {"ok": False, "mode": mode, "detail": str(exc)}
+        if mode == "claude_cli" and not re.fullmatch(r"OK[.!。！]?", (turn.get("text") or "").strip(), re.I):
+            return {"ok": False, "mode": mode, "detail": "模型未按要求回复 OK，请检查本机 CLI 的配置。"}
         return {"ok": True, "mode": mode, "provider": turn.get("provider"),
                 "model": turn.get("model"), "detail": (turn.get("text") or "")[:120]}
 
@@ -599,13 +593,21 @@ def main(argv=None) -> int:
         load_dotenv(args.env_file)
     elif (ROOT / "pyproject.toml").is_file():
         load_dotenv(ROOT / ".env")
-    if args.port != PORT:
-        print(f"提示：嘉立创 EDA 插件默认连接 127.0.0.1:{PORT}，当前监听端口为 {args.port}。",
-              file=sys.stderr)
+    if not 0 <= args.port <= 65535:
+        parser.error("端口应为 0 到 65535，0 表示自动选择空闲端口")
     if args.host not in ("127.0.0.1", "localhost"):
         print("提示：本机 API 校验仅放行回环访问，请使用 127.0.0.1 或 localhost。", file=sys.stderr)
-    url = f"http://{args.host}:{args.port}/"
-    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+    try:
+        listener = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        print(f"无法监听 {args.host}:{args.port}。请确认端口空闲，或用 --port 0 自动选择。{exc}", file=sys.stderr)
+        return 1
+    with listener as server:
+        port = args.port or server.server_port
+        if port != PORT:
+            print(f"提示：嘉立创 EDA 插件默认连接 127.0.0.1:{PORT}，当前监听端口为 {port}。",
+                  file=sys.stderr)
+        url = f"http://{args.host}:{port}/"
         print(f"Board Agent: {url}", flush=True)
         if args.open:
             threading.Timer(0.6, webbrowser.open, args=(url,)).start()

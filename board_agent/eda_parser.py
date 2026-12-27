@@ -225,6 +225,8 @@ class BoardIR:
         self.footprints: dict[str, dict] = {}
         self.warnings: list[str] = []
         self.project: dict = {}
+        self.board_options: list[dict] = []
+        self.target_board = ""
         self._index_dirty = True
 
     # -- construction ------------------------------------------------------- #
@@ -367,6 +369,38 @@ class BoardIR:
     def anonymous_groups(self):
         """Groups whose identity could not be verified from the source."""
         return [key for key in self.groups() if key[0] is None and key[1] is None]
+
+    def scoped(self, target: str = "") -> BoardIR:
+        """Select an entire group before building evidence, tools and location indexes."""
+        groups = self.groups()
+        names = [key[1] for key in groups]
+        options, selected = [], None
+        for key, docs in groups.items():
+            ident = docs[0].identity or {}
+            name = key[1]
+            project = ident.get("project_name") or ident.get("source_file") or "未命名工程"
+            value = name
+            label = f"{project} / {name or '未标板号'}"
+            if not name or names.count(name) != 1:
+                suffix = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+                value = f"board-{suffix}"
+                label += f" · {suffix[:6]}"
+            options.append({"value": value, "label": label})
+            if value == target:
+                selected = docs
+        if not target:
+            self.board_options = options
+            return self
+        if selected is None:
+            raise ValueError("所选板号不存在或重名，请先选“全部板号”重新解析，再指定目标板。")
+        scoped = BoardIR()
+        scoped.board_options, scoped.target_board = options, target
+        scoped.symbols, scoped.footprints, scoped.project = self.symbols, self.footprints, self.project
+        scoped.warnings = [w for w in self.warnings
+                           if not w.startswith(("本轮工程包含多块板", "CROSS_BOARD_WARNING"))]
+        for doc in selected:
+            scoped.add(doc)
+        return scoped
 
     def board_names(self):
         return sorted({(d.identity or {}).get("board_name") for d in self.documents
@@ -1368,6 +1402,8 @@ def parse_document(name: str, raw: bytes, meta: dict | None = None) -> BoardIR:
                                                          "SCH_PAGE", _sha256(raw), name)))
     else:
         for domain, uuid, doc_meta, records in _read_v3(raw):
+            if domain in ("SCH", "SCH_PAGE", "PCB"):
+                uuid = uuid or meta.get("documentUuid", "")
             identity = _identity(meta.get("projectName"), meta.get("projectUuid"),
                                  meta.get("boardName"), uuid or meta.get("documentUuid"),
                                  domain, _sha256(raw), name)
@@ -1679,6 +1715,11 @@ def pcb_connectivity_hints(doc: Document) -> dict:
         vias = vias_by_net.get(net, [])
         has_pour = net in poured_nets
         if not traces and not has_pour:
+            # Put two distinct components first. Probing two internally bonded
+            # pins of the same MOSFET cannot establish continuity to the load.
+            other = next((i for i, pad in enumerate(pads) if pad["ref"] != pads[0]["ref"]), None)
+            if other is not None:
+                pads[1], pads[other] = pads[other], pads[1]
             unrouted.append({
                 "net": net,
                 "pads": [f"{p['ref']}-{p['pin']}" for p in pads[:12]],
@@ -1785,6 +1826,10 @@ def similar_net_candidates(nets: list[str], pin_counts: dict[str, list[str]]) ->
             b = clean[j]
             bu = b.upper()
             bn = _norm(b)
+            # PA11 and PB11 are different MCU ports, even with low fan-out.
+            if (re.fullmatch(r"P[A-K](?:1[0-5]|[0-9])", au)
+                    and re.fullmatch(r"P[A-K](?:1[0-5]|[0-9])", bu)):
+                continue
             # Ignore deliberate indexed siblings like LED1/LED2, PA0/PA1, CH1/CH2, D0/D1.
             ma, mb = _INDEXED_NET.match(au), _INDEXED_NET.match(bu)
             if ma and mb and ma.group(1) == mb.group(1) and ma.group(2) != mb.group(2):

@@ -19,23 +19,16 @@ from .eda_parser import AmbiguousDesignator, parse_path
 TIME_FACTORS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "ns": 1e-9}
 VALUE_FACTORS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "µV": 1e-6, "logic": 1.0}
 STANDARD_BAUDS = (9600, 19200, 38400, 57600, 115200, 921600)
-UNIT_TOKENS = {
-    "time": ("s", "ms", "us", "µs", "ns", "sec", "second", "seconds",
-             "millisecond", "milliseconds", "microsecond", "microseconds",
-             "nanosecond", "nanoseconds"),
-    "volt": ("v", "mv", "uv", "µv", "volt", "volts",
-             "millivolt", "millivolts", "microvolt", "microvolts"),
-}
 TIME_ALIASES = {
     "s": "s", "sec": "s", "second": "s", "seconds": "s",
     "ms": "ms", "msec": "ms", "millisecond": "ms", "milliseconds": "ms",
-    "us": "us", "µs": "us", "usec": "us", "microsecond": "us", "microseconds": "us",
+    "us": "us", "µs": "us", "μs": "us", "usec": "us", "microsecond": "us", "microseconds": "us",
     "ns": "ns", "nsec": "ns", "nanosecond": "ns", "nanoseconds": "ns",
 }
 VALUE_ALIASES = {
     "v": "V", "volt": "V", "volts": "V",
     "mv": "mV", "millivolt": "mV", "millivolts": "mV",
-    "uv": "uV", "µv": "uV", "microvolt": "uV", "microvolts": "uV",
+    "uv": "uV", "µv": "uV", "μv": "uV", "microvolt": "uV", "microvolts": "uV",
     "logic": "logic",
 }
 SCL_COL_RE = re.compile(r"(?<![a-z0-9])(i2c\d*_)?scl\d*(?![a-z0-9])", re.I)
@@ -79,46 +72,28 @@ def number(value):
     return result
 
 
+def _header_unit(column):
+    """Read an explicit unit token in a header, never a substring of a signal name."""
+    text = str(column or "").strip().lower()
+    if text.endswith(("]", ")")):
+        match = re.search(r"(?:\[([^\[\]]+)\]|\(([^()]+)\))$", text)
+        if not match:
+            return None
+        token = (match[1] or match[2]).strip()
+    else:
+        token = re.split(r"[_\s]+", text)[-1]
+    return token if token in TIME_ALIASES or token in VALUE_ALIASES else None
+
+
 def infer_time_unit(column):
-    token = str(column or "").strip().lower()
-    for suffix, canonical in (
-        ("milliseconds", "ms"), ("millisecond", "ms"), ("msec", "ms"),
-        ("microseconds", "us"), ("microsecond", "us"), ("usec", "us"),
-        ("nanoseconds", "ns"), ("nanosecond", "ns"), ("nsec", "ns"),
-        ("seconds", "s"), ("second", "s"), ("sec", "s"),
-        ("ns", "ns"), ("us", "us"), ("µs", "us"), ("ms", "ms"), ("s", "s"),
-    ):
-        if token.endswith("_" + suffix) or token.endswith("(" + suffix + ")") \
-                or token.endswith("[" + suffix + "]"):
-            return canonical
-    return None
+    return TIME_ALIASES.get(_header_unit(column))
 
 
 def infer_value_unit(column):
     token = str(column or "").strip().lower()
-    for suffix, canonical in (
-        ("millivolts", "mV"), ("millivolt", "mV"),
-        ("microvolts", "uV"), ("microvolt", "uV"),
-        ("mv", "mV"), ("uv", "uV"), ("µv", "uV"),
-        ("volts", "V"), ("volt", "V"), ("v", "V"),
-    ):
-        if token.endswith("_" + suffix) or token.endswith("(" + suffix + ")") \
-                or token.endswith("[" + suffix + "]"):
-            return canonical
-    if token in ("tx", "rx", "logic", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"):
+    if token in ("tx", "rx", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"):
         return "logic"
-    return None
-
-
-def _header_unit(column):
-    """Unit token embedded in a column header such as ``time_ms`` or ``vin (V)``."""
-    token = str(column or "").strip().lower()
-    for group in UNIT_TOKENS.values():
-        for unit in group:
-            if token.endswith("_" + unit) or token.endswith("(" + unit + ")") \
-                    or token.endswith("[" + unit + "]") or token == unit:
-                return unit
-    return None
+    return VALUE_ALIASES.get(_header_unit(column))
 
 
 def _clean_unit_cell(cell):
@@ -1475,8 +1450,11 @@ def _reset_analysis(times, primary_name, primary_values, primary_unit,
         w_us = round((times[e_i] - times[s_i]) * 1e6, 2)
         starts.append(times[s_i])
         pulse_records.append({
-            "start_ms": round(times[s_i] * 1e3, 3),
-            "end_ms": round(times[e_i] * 1e3, 3),
+            "start_ms": round(times[s_i] * 1e3, 6),
+            "end_ms": round(times[e_i] * 1e3, 6),
+            "clipped_start": s_i == 0,
+            "clipped_end": not rst_logic[e_i],
+            "observed_low_ms": round((times[e_i - 1 if rst_logic[e_i] else e_i] - times[s_i]) * 1e3, 6),
             "width_us": w_us,
         })
 
@@ -1493,6 +1471,7 @@ def _reset_analysis(times, primary_name, primary_values, primary_unit,
         "rail_channel": rail_name,
         "reset_pulse_count": len(pulse_records),
         "reset_pulses": pulse_records[:20],
+        "max_gap_ms": round(max((b - a for a, b in zip(times, times[1:])), default=0) * 1000, 6),
         "reset_intervals_ms": intervals_ms[:16],
         "reset_period_ms": period_ms,
         "is_periodic": is_periodic,
@@ -1513,28 +1492,15 @@ def _reset_analysis(times, primary_name, primary_values, primary_unit,
         rail_min = min(rail_vals)
         rail_max = max(rail_vals)
         global_max_dip = max(0.0, rail_nom - rail_min)
-        # Inspect rail voltage strictly around each reset pulse (within +/- 3% of window or +/- 25ms)
+        from .timing import pulse_power
         win_margin = min(max((times[-1] - times[0]) * 0.03, 1e-3), 0.05)
-        near_mins = []
-        near_dips = []
-        for s_i, e_i in pulses:
-            t0 = times[s_i] - win_margin
-            t1 = times[e_i] + win_margin
-            seg = [rail_vals[k] for k in range(len(times)) if t0 <= times[k] <= t1]
-            if seg:
-                seg_min = min(seg)
-                near_mins.append(seg_min)
-                near_dips.append(max(0.0, rail_nom - seg_min))
-        if pulses and near_dips:
-            near_dip = max(near_dips)
-            near_min = min(near_mins)
-            brownout = (near_dip >= 0.45) or (rail_nom >= 1.5 and near_min < rail_nom * 0.82)
-            stable = (not brownout) and (near_dip <= 0.20) and (rail_nom >= 1.5)
-        else:
-            near_dip = global_max_dip
-            near_min = rail_min
-            brownout = (global_max_dip >= 0.45) or (rail_nom >= 1.5 and rail_min < rail_nom * 0.82)
-            stable = (not brownout) and (global_max_dip <= 0.20) and (rail_nom >= 1.5)
+        near_min = pulse_power(times, rail_vals, rail_nom, pulses, pulse_records, win_margin) if pulses else rail_min
+        near_dip = max(0.0, rail_nom - near_min)
+        brownout = (near_dip >= 0.45) or (rail_nom >= 1.5 and near_min < rail_nom * 0.82)
+        stable = (not brownout) and (near_dip <= 0.20) and (rail_nom >= 1.5)
+        out["rail_margin_ms"] = round(win_margin * 1000, 6)
+        out["dip_before_or_at_reset"] = any(
+            p.get("dip_order") in ("before", "same") and not p["clipped_start"] for p in pulse_records)
         out.update({
             "rail_nominal_V": round(rail_nom, 4),
             "rail_min_V": round(near_min, 4),
@@ -1548,13 +1514,13 @@ def _reset_analysis(times, primary_name, primary_values, primary_unit,
         })
         if brownout:
             findings.append(
-                f"复位瞬间电源轨 {rail_name} 从标称 {rail_nom:.2f} V 跌落至最低 {near_min:.2f} V（跌落 {near_dip:.2f} V），"
-                "强指向硬件供电带载跌落/欠压掉电复位（BOR），而非单纯软件看门狗。"
+                f"电源轨 {rail_name} 的采样基线 {rail_nom:.2f} V，最低 {near_min:.2f} V（变化 {near_dip:.2f} V）。"
+                "请核对跌落与复位的先后关系、芯片欠压门限和探头接地。"
             )
-        elif stable and len(pulse_records) >= 1:
+        elif stable and pulses:
             findings.append(
-                f"复位发生期间电源轨 {rail_name} 保持平稳（标称 {rail_nom:.2f} V，复位邻域最低 {near_min:.2f} V，最大跌落 {near_dip * 1000:.0f} mV），"
-                "基本排除电源欠压掉电，应优先排查看门狗超时、软件复位或 NRST 外部干扰。"
+                f"复位期间电源轨 {rail_name} 的基线为 {rail_nom:.2f} V，复位邻域最低 {near_min:.2f} V，"
+                "本次采样未见明显跌落，仍不能排除采样间隙内的毛刺。"
             )
     out["reset_findings"] = findings
     return out
@@ -1991,7 +1957,43 @@ def _usb_analysis(times, col1, vals1, unit1, col2=None, vals2=None, unit2=None):
     return out
 
 
-def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
+_SUPPLY_COLUMN = re.compile(
+    r"^(VIN|VOUT|EN|ENABLE|VDD|VCC|3V3|5V|1V8)(?:[_ (\[]+(?:[muµ]?V|volts?)[)\]]?)?$", re.I)
+
+
+def _supply_columns(table, spec, primary_unit):
+    """Group clearly labelled DC rails only. No unit inheritance between channels."""
+    cols = {}
+    errors = []
+    for i, column in enumerate(table["headers"]):
+        if column == spec["time"]:
+            continue
+        main = column == spec["channel"]
+        label = str(spec.get("point") or "") if main else ""
+        match = _SUPPLY_COLUMN.fullmatch(label.strip() or column.strip())
+        if not match:
+            continue
+        role = match[1].upper()
+        if role == "ENABLE":
+            role = "EN"
+        units = {u for u in (
+            primary_unit if main else None,
+            normalize_value_unit(spec.get("secondary_unit")) if column == spec.get("secondary_channel") else None,
+            infer_value_unit(column),
+            normalize_value_unit(table["unit_row"][i]) if table["unit_row"] else None,
+        ) if u}
+        if len(units) != 1 or not units.issubset({"V", "mV", "uV", "µV"}):
+            errors.append(f"{column} 电压单位缺失或冲突，未纳入电源分析")
+            continue
+        if role in cols:
+            errors.append(f"{role} 存在多个同名测点，未合并通道")
+            cols[role] = None
+        else:
+            cols[role] = (column, units.pop())
+    return {k: v for k, v in cols.items() if v}, errors
+
+
+def capture(base, spec, task="auto", raw_bytes: bytes | None = None, *, _parsed_table=None):
     """Read an inclusive time window. Headers, units and probe identity are explicit.
 
     ``task`` selects the analysis: ``auto`` decides from the declared unit and
@@ -2009,7 +2011,7 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
         file_label = path.name
     else:
         file_label = Path(spec.get("file") or "capture.csv").name
-    table = parse_csv_table(raw_bytes)
+    table = _parsed_table if _parsed_table is not None else parse_csv_table(raw_bytes)
     headers = table["headers"]
     unit_row = table["unit_row"]
     row_time_unit = None
@@ -2211,13 +2213,26 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None):
     else:
         norm_sec_unit = None
         sec_values = None
+        rails, omissions = _supply_columns(table, spec, norm_v_decl) if mode == "dc" else ({}, [])
+        dc_columns = list(dict.fromkeys([spec["channel"]] + [col for col, _ in rails.values()]))
         all_times, series_list = _series_from_table(
-            table, file_label, spec["time"], [spec["channel"]])
+            table, file_label, spec["time"], dc_columns)
         pairs = [(t, v) for t, v in zip(all_times, series_list[0]) if start <= t <= end]
         if len(pairs) < 2:
             raise ValueError(f"{file_label} 选窗至少需要两个样本")
         times = [t * time_factor for t, _ in pairs]
         values = [v * factor for _, v in pairs]
+        if omissions:
+            meta["channel_warnings"] = omissions
+        if rails:
+            meta["supply_channels"] = {}
+            for role, (col, unit) in rails.items():
+                samples = series_list[dc_columns.index(col)]
+                volts = [v * VALUE_FACTORS[unit] for t, v in zip(all_times, samples) if start <= t <= end]
+                meta["supply_channels"][role] = {
+                    "channel": col, "unit": unit, "mean_V": statistics.fmean(volts),
+                    "min_V": min(volts), "max_V": max(volts),
+                }
 
     meta.update(unit=norm_v_decl, window=[start, end], time_unit=norm_t_decl,
                 samples=len(values))

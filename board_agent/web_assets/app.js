@@ -3,6 +3,20 @@ const $ = id => document.getElementById(id);
 const labels = {A:'供电使能诊断', B:'UART 乱码诊断', C:'输出纹波诊断'};
 const stages = {A:['分析供电读数','补入 EN 电压'], B:['分析 TX 波形','补入接收配置','验证复测字节'], C:['比较两组波形','补入测量条件']};
 let current='B', preview=null, history=[], busy=false, receiver=115200, version=0;
+function applyTheme(value) {
+  const light = value === 'light';
+  document.documentElement.dataset.theme = light ? 'light' : 'dark';
+  $('themeToggle').textContent = light ? '深色模式' : '浅色模式';
+  draw();
+}
+try { applyTheme(localStorage.getItem('board-desk-theme')); }
+catch { applyTheme('dark'); }
+$('themeToggle').onclick = () => {
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  applyTheme(theme);
+  try { localStorage.setItem('board-desk-theme', theme); } catch { /* Session only. */ }
+};
+window.addEventListener('storage', e => { if (e.key === 'board-desk-theme') applyTheme(e.newValue); });
 function elem(tag, text, cls){
   const n=document.createElement(tag);
   if(text!==undefined)n.textContent=text;
@@ -38,6 +52,8 @@ function draw(){
   const canvas=$('chart'), w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
   canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
   const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);
+  const style = getComputedStyle(canvas);
+  const axis = style.getPropertyValue('--muted').trim();
   const series = preview.series;
   let minx = Infinity, maxx = -Infinity, miny = Infinity, maxy = -Infinity;
   for (const channel of series) {
@@ -61,7 +77,7 @@ function draw(){
     ctx.setLineDash(i===4?[]:[2,5]);
     ctx.beginPath();ctx.moveTo(px,topY);ctx.lineTo(px,botY);ctx.stroke();
     ctx.restore();
-    if(i%2===0){ctx.fillStyle='#87a3ba';ctx.textAlign='center';ctx.fillText(Number(t.toFixed(2)),px,h-8);}
+    if(i%2===0){ctx.fillStyle=axis;ctx.textAlign='center';ctx.fillText(Number(t.toFixed(2)),px,h-8);}
   }
   for(let i=0;i<=4;i++){
     const v=miny+(maxy-miny)*i/4, py=Math.round(y(v))+0.5;
@@ -70,9 +86,9 @@ function draw(){
     ctx.setLineDash(i===2?[]:[2,5]);
     ctx.beginPath();ctx.moveTo(leftX,py);ctx.lineTo(rightX,py);ctx.stroke();
     ctx.restore();
-    if(i===0||i===2||i===4){ctx.fillStyle='#87a3ba';ctx.textAlign='right';ctx.fillText(Number(v.toFixed(2)),leftX-8,py+4);}
+    if(i===0||i===2||i===4){ctx.fillStyle=axis;ctx.textAlign='right';ctx.fillText(Number(v.toFixed(2)),leftX-8,py+4);}
   }
-  const palette=['#54e5c3','#ffc571'];
+  const palette=['--mint','--amber'].map(name => style.getPropertyValue(name).trim());
   const glowColors=['rgba(84,229,195,0.45)','rgba(255,197,113,0.42)'];
   const fillTops=['rgba(84,229,195,0.14)','rgba(255,197,113,0.11)'];
   series.forEach((s,i)=>{
@@ -95,7 +111,7 @@ function draw(){
     }
     ctx.save();
     ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=2.1;
-    ctx.shadowColor=glowColors[i%2];ctx.shadowBlur=6;
+    ctx.shadowColor=glowColors[i%2];ctx.shadowBlur=document.documentElement.dataset.theme === 'light' ? 0 : 3;
     samples.forEach(([t,v],j)=>{if(!j){ctx.moveTo(x(t),y(v));return;}
       if(s.unit==='logic')ctx.lineTo(x(t),y(samples[j-1][1]));ctx.lineTo(x(t),y(v));});
     ctx.stroke();

@@ -17,8 +17,43 @@ from .firmware import (
     uart_instance_label,
 )
 
-BAUD_TOLERANCE = 0.05
+from .verification import BAUD_TOLERANCE
+from .timing import reset_timeline, retest_gap
 RATIO_TOLERANCE = 0.06
+
+
+def _fault_sources(rt, symbols, firmware, locations, evidence):
+    """A line table can name code. Only an unambiguous uploaded body can be quoted."""
+    if not symbols:
+        return ("（符号表未唯一命中，请核对运行版本、映像及地址范围）" if rt.get("symbol_maps_loaded")
+                else "（请加入同一构建的 .elf / .axf 或 .map 定位函数）")
+    parts = []
+    for s in symbols:
+        text = f"{s['role']}→{s['symbol']}({s['offset_hex']})"
+        if s.get("source_line_available"):
+            line = s["line"]
+            text += f" · {s['source_file']}:{line}"
+            candidates = [(eid, fw) for eid, fw in firmware.items()
+                          if fw["file"].replace("\\", "/").rsplit("/", 1)[-1] == s["source_file"]]
+            if len(candidates) == 1 and len(locations) < 8:
+                eid, fw = candidates[0]
+                spans = [f for f in fw.get("functions", ())
+                         if f["name"] == s["symbol"] and f["line_start"] <= line <= f["line_end"]]
+                if len(spans) == 1 and line <= fw.get("total_lines", 0):
+                    if eid not in evidence:
+                        evidence.append(eid)
+                    locations.append({"evidence_id": eid, "file": fw["file"], "function": s["symbol"],
+                                      "line_start": line, "line_end": line, "peripheral": "CPU",
+                                      "field": f"{s['role']} · DWARF 同名源码对照"})
+                else:
+                    text += "（同名文件的函数范围与行表不符）"
+            elif len(candidates) > 1:
+                text += "（存在多份同名源码）"
+        parts.append(text)
+    qualifier = "构建编号匹配" if rt.get("build_id_match") else "构建版本待核对"
+    if not any(s.get("source_line_available") for s in symbols):
+        qualifier += "，仅含函数区间，不含源码行号"
+    return "，" + "、".join(parts) + f"（{qualifier}）"
 
 
 def _norm_peripheral(peripheral: str | None) -> tuple[str, str]:
@@ -298,8 +333,10 @@ def cross_check(
                 is_cond_call = call.get("resolution") == "conditional"
                 # Classic HAL shift bug: code passes 0x50 without << 1; wire sees 0x28 NACK!
                 if wire_7 in nacks and intended_7 not in nacks and intended_7 not in acks:
+                    definitions = call.get("definitions") or []
+                    origins = list(dict.fromkeys([fid, *(d["evidence_id"] for d in definitions)]))
                     f_fw = next_fact(
-                        "fw_i2c_address_arg", [fid],
+                        "fw_i2c_address_arg", origins,
                         {"api": call["api"], "arg": intended_7, "has_shift": False, "wire_7bit": wire_7},
                         trust="static_intent",
                         target={"peripheral": eff_inst},
@@ -309,7 +346,7 @@ def cross_check(
                         target={"peripheral": eff_inst, "point": w.get("point") or w.get("scl_channel")},
                     )
                     facts.extend([f_fw, f_wave])
-                    ev_ids = [eid_w, fid]
+                    ev_ids = [eid_w, *origins]
                     rt_hits = []
                     for rid, rt in runtime_analyses.items():
                         for ev in rt.get("i2c_events") or ():
@@ -360,9 +397,9 @@ def cross_check(
                             "target": eff_inst,
                             "result": "conflict",
                             "facts": [f_fw, f_wave],
-                            "fact_ids": [f["fact_id"] for f in facts[-3:]],
+                            "fact_ids": [f_fw["fact_id"], f_wave["fact_id"], f_ret["fact_id"]],
                             "evidence_ids": list(dict.fromkeys(ev_ids)),
-                            "software_locations": [sw_loc],
+                            "software_locations": [sw_loc, *definitions],
                             "alternatives": ["若更换硬件或从机地址脚电平同步改变，则需重新单变量验证"],
                             "missing": [],
                             "eligible_for_confirmation": True,
@@ -385,7 +422,7 @@ def cross_check(
                             "facts": [f_fw, f_wave],
                             "fact_ids": [f_fw["fact_id"], f_wave["fact_id"]],
                             "evidence_ids": list(dict.fromkeys(ev_ids)),
-                            "software_locations": [sw_loc],
+                            "software_locations": [sw_loc, *definitions],
                             "alternatives": [
                                 "板上实际烧录固件版本可能与上传源码不同",
                                 "目标从机实际硬件地址脚（A0/A1/AD0）电平或供电状态可能异常",
@@ -437,7 +474,10 @@ def cross_check(
 
         # Collect firmware UART bauds with instance binding
         fw_bauds = []
+        has_c = any(fr.get("file", "").lower().endswith((".c", ".cpp", ".ino")) for fr in firmware_analyses.values())
         for fid, fr in firmware_analyses.items():
+            if has_c and fr.get("file", "").lower().endswith((".h", ".hpp")):
+                continue
             for b in fr.get("baud") or ():
                 if b.get("baud"):
                     fw_bauds.append((
@@ -495,6 +535,12 @@ def cross_check(
                     sw_locs.append({**fw_sysclk_src, "peripheral": "RCC", "field": "SYSCLK"})
                 if cw[6]:
                     sw_locs.append({**cw[6], "peripheral": target_label, "field": "BaudRate"})
+                    for baud in firmware_analyses[cw[5]].get("baud", ()):
+                        if baud.get("source") == cw[6]:
+                            for loc in baud.get("definitions", ()):
+                                ev_ids.append(loc["evidence_id"])
+                                sw_locs.append(loc)
+                            break
 
                 # Do NOT claim an extra PWM/frequency waveform is "synchronously scaled" unless its target frequency is known.
                 extra_freq_txt = ""
@@ -578,6 +624,7 @@ def cross_check(
         # Inspect whether physical waveforms prove rail brownout or rail stability
         brownout_waves = [
             (eid, w) for eid, w in reset_waves if w.get("rail_brownout_detected") is True
+            and w.get("dip_before_or_at_reset") is True
         ]
         stable_reset_waves = [
             (eid, w) for eid, w in reset_waves
@@ -622,7 +669,7 @@ def cross_check(
                 if bor_causes or rt.get("boot_count", 0) >= 2:
                     ev_ids.append(rid)
                     if bor_causes:
-                        bor_note = f"；运行日志 {rid} 同步记录到欠压/掉电复位标志 {bor_causes[0]['cause']}（重启 {rt.get('boot_count', 0)} 次）"
+                        bor_note = f"。日志 {rid} 也记录了复位标志 {bor_causes[0]['cause']}（启动记录 {rt.get('boot_count', 0)} 次）"
                         sw_locs.append({
                             "evidence_id": rid, "file": rt["file"],
                             "line_start": bor_causes[0]["line"], "line_end": bor_causes[0]["line"],
@@ -645,9 +692,11 @@ def cross_check(
                 "missing": ["power_supply_load_step_retest"],
                 "eligible_for_confirmation": False,
                 "observation": (
-                    f"波形 {bw_eid} 实测复位期间供电轨 {rail_lbl} 从标称 {nom_v:.2f} V 跌落至最低 {min_v:.2f} V"
-                    f"（压降 {dip_v:.2f} V）{bor_note}，表明反复重启的直接诱因是硬件供电带载跌落/欠压掉电（BOR），"
-                    "而非单纯软件看门狗复位。"
+                    f"波形 {bw_eid} 的供电轨 {rail_lbl} 采样基线为 {nom_v:.2f} V，最低 {min_v:.2f} V"
+                    f"（压降 {dip_v:.2f} V）{bor_note}。"
+                    + ("至少一次电压跌落出现在复位拉低前或同一采样点，优先核查欠压门限和负载瞬态。"
+                       if bw.get("dip_before_or_at_reset") else
+                       "当前未同步采集复位线，不能据此确定压降与复位的先后关系。")
                 ),
                 "repair": "优先检查电源输入限流、Buck 电感饱和电流与输出储能电容容值/ESR，并在外设突发负载前加测输入电流。",
                 "revision": "按峰值脉冲电流复核 Buck/LDO 带载余量，在近端增加低 ESR 储能电容并优化电源走线宽度。",
@@ -716,13 +765,13 @@ def cross_check(
                 fact_ids.append(f_rail["fact_id"])
                 p_str = f"、周期约 {sw_w['reset_period_ms']:.0f} ms" if sw_w.get("reset_period_ms") else ""
                 rail_txt = (
-                    f"；同步波形 {sw_eid} 证实复位期间电源轨 {sw_w.get('rail_channel')} 保持平稳"
+                    f"。波形 {sw_eid} 中，复位期间电源轨 {sw_w.get('rail_channel')} 的采样值平稳"
                     f"（标称 {sw_w['rail_nominal_V']:.2f} V，最低 {sw_w['rail_min_V']:.2f} V，NRST 脉冲 {sw_w['reset_pulse_count']} 次{p_str}），"
-                    "已排除硬件供电跌落导致的欠压复位"
+                    "本次采样未见同步欠压，仍需注意采样间隔内的短时跌落"
                 )
             elif stable_rail_only:
                 sr_eid, sr_w = stable_rail_only[0]
-                stable_wave_id = sr_eid
+                # A DC-only trace has no reset edge and cannot serve as a retest baseline.
                 ev_ids.append(sr_eid)
                 f_rail = next_fact(
                     "power_rail_stable", [sr_eid],
@@ -732,8 +781,8 @@ def cross_check(
                 facts.append(f_rail)
                 fact_ids.append(f_rail["fact_id"])
                 rail_txt = (
-                    f"；电源轨波形 {sr_eid} 实测平稳（均值 {sr_w['mean_V']:.2f} V，峰峰值 {sr_w['vpp_mV']:.0f} mV），"
-                    "不支持供电跌落假说"
+                    f"。电源轨波形 {sr_eid} 实测平稳（均值 {sr_w['mean_V']:.2f} V，峰峰值 {sr_w['vpp_mV']:.0f} mV），"
+                    "缺少同步复位线，无法排除复位瞬间的供电跌落"
                 )
 
             # Controlled sw_retest confirmation: requires NRST released (not stuck low), sufficient observation window,
@@ -746,28 +795,41 @@ def cross_check(
             if orig_period_ms is None:
                 orig_period_ms = rt.get("boot_period_ms")
             min_after_window_ms = (orig_period_ms * 1.5) if orig_period_ms else 0.0
-            clean_after_waves = [
-                ew2 for ew2, w2 in reset_waves
-                if ew2 != stable_wave_id
-                and w2.get("reset_pulse_count", 0) == 0
-                and w2.get("nrst_released") is True
-                and not w2.get("nrst_stuck_low")
-                and not w2.get("rail_brownout_detected")
-                and float(w2.get("window_duration_ms") or 0.0) >= min_after_window_ms
-            ]
+            gaps = {}
+            if stable_wave_id is not None:
+                timing = reset_timeline(stable_wave_id, sw_w, runtime_analyses, store_items)
+                for ew2, w2 in reset_waves:
+                    reason = None
+                    if ew2 == stable_wave_id or not w2.get("nrst_released") or w2.get("reset_pulse_count"):
+                        reason = "复测需绑定新的复位波形，确认复位线释放且没有再次拉低"
+                    elif len(stable_reset_waves) != 1 or len(wdt_rt_hits) != 1:
+                        reason = "存在多组复位记录，请仅保留同一故障的原始波形和看门狗日志"
+                    elif timing["status"] not in ("linked", "unlinked") or timing.get("log_id", rid) != rid:
+                        reason = "指定的启动日志与原始复位波形尚未完整对齐"
+                    elif not orig_period_ms or float(w2.get("window_duration_ms") or 0) < min_after_window_ms:
+                        reason = "原始复位周期未知或复测观测时间不足"
+                    else:
+                        reason = retest_gap(sw_w, w2)
+                    gaps[ew2] = reason
+            rejected = ""
             for r_eid, rd in _sw_retests_for(store_items, "reset", "RESET"):
                 bound_sha = rd.get("capture_sha256")
                 if rd.get("only_target_changed") is True and rd.get("passed") is True and bound_sha:
                     matched_after = [
-                        ew2 for ew2 in clean_after_waves
+                        ew2 for ew2 in gaps
                         if (store_items.get(ew2) or {}).get("sha256") == bound_sha
                     ]
+                    if matched_after and gaps[matched_after[0]]:
+                        rejected = gaps[matched_after[0]]
+                        ev_ids.extend([r_eid, matched_after[0]])
+                        continue
                     if matched_after and stable_wave_id is not None:
                         confirmed = True
                         retest_ev = (r_eid, matched_after[0])
                         f_ret = next_fact(
                             "wdt_retest_no_reset", [r_eid, matched_after[0]],
-                            {"reset_pulse_count": 0}, trust="controlled_retest",
+                            {"reset_pulse_count": 0, "max_gap_ms": valid_waves[matched_after[0]]["max_gap_ms"],
+                             "window_ms": valid_waves[matched_after[0]]["window_duration_ms"]}, trust="controlled_retest",
                             target={"peripheral": "RESET"},
                         )
                         facts.append(f_ret)
@@ -790,22 +852,24 @@ def cross_check(
                     "需确认启动时已清除历史 RCC_CSR 标志以防旧复位位残留",
                 ],
                 "missing": [] if confirmed else (
-                    ["controlled_sw_retest_with_after_waveform"] if stable_wave_id else ["power_rail_waveform", "controlled_retest"]
+                    ["controlled_sw_retest_with_after_waveform"] if stable_wave_id else ["synchronized_nrst_and_power_waveform", "controlled_retest"]
                 ),
                 "eligible_for_confirmation": confirmed,
                 "observation": (
-                    f"运行日志 {rid} 记录到 {rt['boot_count']} 次重启{period_txt}且包含看门狗复位标志 {first_wdt['cause']}"
-                    f"{rail_txt}，优先指向软件任务阻塞、死循环或喂狗超时。"
-                    + (f"仅修复软件阻塞/喂狗逻辑后的受控复测 {retest_ev[0]} 与新波形 {retest_ev[1]} 已证实连续运行 0 次复位，闭环确认。"
-                       if confirmed and retest_ev else "")
+                    f"日志 {rid} 有 {rt['boot_count']} 条启动记录{period_txt}，包含看门狗复位标志 {first_wdt['cause']}"
+                    f"{rail_txt}。建议排查软件任务阻塞、死循环或喂狗超时。"
+                    + (f"调整任务逻辑后的受控复测 {retest_ev[0]} 与新波形 {retest_ev[1]} 在观测窗口内未检出复位脉冲。"
+                       if confirmed and retest_ev else "复测证据不足，暂不通过验收。" if rejected else "")
                 ),
                 "repair": (
-                    "本板固件已消除阻塞并恢复正常喂狗，无需改动电源或复位硬件。"
+                    "保留本轮固件和采样设置，继续观察更长时段及不同负载。"
                     if confirmed else
+                    rejected + "。" if rejected else
+                    "同步采集 NRST 和电源轨波形，先核对复位时刻的供电，再排查看门狗超时。" if not stable_wave_id else
                     "排查主循环/中断中的死等阻塞点与 IWDG 喂狗周期配置；仅修改该软件路径后重抓 NRST+电源轨波形复测。"
                 ),
                 "revision": "启动读取 RCC_CSR 后及时调用 __HAL_RCC_CLEAR_RESET_FLAGS()，并为阻塞外设等待增加硬超时上限。",
-                "verify": "单变量消除阻塞后连续运行超过 5 倍看门狗周期，NRST 无周期脉冲且串口无重复 BOOT。",
+                "verify": "单独调整阻塞逻辑后，在相同工况下延长复测，覆盖至少 5 个原重启周期。核对 NRST 和串口启动记录。",
             })
 
     # ------------------------------------------------------------------ #
@@ -837,11 +901,8 @@ def cross_check(
                     "line_start": first_ln, "line_end": first_ln,
                     "peripheral": "CPU", "field": "CFSR/PC",
                 }]
-                sym_txt = (
-                    "，经符号表反查命中 " + "、".join(f"{s['role']}→{s['symbol']}({s['offset_hex']})" for s in syms)
-                    + "（.map 仅含函数区间，不含源码行号）"
-                    if syms else "（未上传 .map 符号表，暂无法将 PC/LR 映射至具体函数名）"
-                )
+                sym_txt = _fault_sources(rt, syms, firmware_analyses, sw_locs, ev_ids)
+                division = "UFSR.DIVBYZERO" in flag_names
                 addr_txt = f"，故障地址 {cm['fault_address_source']}={cm['fault_address']}" if cm.get("fault_address") else ""
                 exc_txt = f"，异常前处于 {cm['exc_return_mode']}" if cm.get("exc_return_mode") else ""
                 findings.append({
@@ -855,7 +916,7 @@ def cross_check(
                     "software_locations": sw_locs,
                     "alternatives": [
                         "硬件电源瞬态跌落、Flash 读等待周期不足或 EMI 干扰也可能诱发指令/总线异常",
-                        "若 .map 文件与板上烧录固件非同一构建，符号反查结果可能偏移",
+                        "若映像、源码与板上运行程序版本不同，符号和源码定位可能偏移",
                     ],
                     "missing": ([] if syms else ["symbol_map"]) + ["controlled_retest"],
                     "eligible_for_confirmation": False,
@@ -864,9 +925,14 @@ def cross_check(
                         f"置位 {', '.join(flag_names) or '见寄存器'}，PC={cm.get('pc_hex') or '未知'}"
                         f"{addr_txt}{exc_txt}{sym_txt}。"
                     ),
-                    "repair": "优先对照异常类型与命中函数排查空指针/越界访问、栈溢出、非对齐访问或未开外设时钟。",
+                    "repair": ("在对应除法指令前记录分母、输入和调用路径，检查首次采样、计时回绕或未初始化时分母能否为零。"
+                               if division and syms else
+                               "请加入同一次编译的 ELF 和源文件，核对 PC 与除法指令，记录触发时的分母。"
+                               if division else
+                               "优先对照异常类型与命中函数排查空指针、越界访问、栈溢出、非对齐访问或未开外设时钟。"),
                     "revision": "在 HardFault_Handler 中固化 CFSR/HFSR/MMFAR/BFAR/PC/LR 与构建版本号输出，保留对应发布 .map 归档。",
-                    "verify": "修复疑似越界/指针/栈大小问题后单变量复测，长时运行不再触发 HardFault。",
+                    "verify": ("对比零分母、最小非零值和正常输入的结果，保留修正前后异常快照与构建编号。"
+                               if division else "修复疑似越界、指针或栈大小问题后单变量复测，确认长时运行不再触发 HardFault。"),
                 })
 
             esp = rt.get("esp32_fault")
@@ -900,11 +966,7 @@ def cross_check(
                     (f"，EXCVADDR={esp['excvaddr']}" if esp.get("excvaddr") else "")
                 )
                 bt_txt = f"，含 {len(esp['backtrace'])} 层 Backtrace" if esp.get("backtrace") else ""
-                sym_txt = (
-                    "，经 .map 反查命中 " + "、".join(f"{s['role']}→{s['symbol']}({s['offset_hex']})" for s in syms)
-                    + "（不含源码行号）"
-                    if syms else ""
-                )
+                sym_txt = _fault_sources(rt, syms, firmware_analyses, sw_locs, ev_ids)
                 core_lbl = f"Core {p0['core']} " if has_core else ""
                 findings.append({
                     "rule_id": "FW_HARDFAULT_CONTEXT",
@@ -1643,7 +1705,7 @@ def cross_check(
                     "observation": (
                         f"链接脚本 {ld_fid} 将 App 起始地址链接在 {ld_reg['origin_hex']}（偏移 0x{expected_off:X}），"
                         f"但 {'；'.join(mismatch_msgs[:4])}，与 App 真实中断向量表地址冲突，"
-                        "一旦触发 SysTick 或任意外设中断即会跳回旧向量表引发 HardFault/跑飞。"
+                        "触发中断时可能从旧向量表取址。需核对跳转时序和首次异常现场。"
                     ),
                     "repair": f"将 App 中 `VECT_TAB_OFFSET` 改为相对偏移 `0x{expected_off:X}`（使 `SCB->VTOR` 指向绝对基址 `{ld_reg['origin_hex']}`），并确保满足 Cortex-M 向量表对齐要求后复测。",
                     "revision": "通过构建脚本将链接脚本 APP_ORIGIN 宏自动同步到固件 VECT_TAB_OFFSET，避免手工维护漂移。",

@@ -9,14 +9,19 @@
 // the target document, selects the suspect component/net/primitive and zooms
 // to it.  Nothing here ever writes to the design.
 var edaEsbuildExportName = (() => {
-  const desk = "http://127.0.0.1:8765";
+  // A CLI invocation is one-shot. The installed menu keeps its own pairing and timer.
+  const channel = typeof __CLI__ !== "undefined" && typeof boardAgentChannel !== "undefined"
+    ? boardAgentChannel : null;
+  const desk = channel ? "http://127.0.0.1:" + channel.port : "http://127.0.0.1:8765";
   const state = { code: "", timer: null, busy: false };
 
   function toast(message) {
+    if (channel) return;
     try { eda.sys_Message.showToastMessage(message); } catch (error) { /* ignore */ }
   }
 
   function fail(error) {
+    if (channel) throw error;
     const message = String((error && error.message) || error);
     eda.sys_Dialog.showInformationMessage(
       message + " 请确认本机诊断台已启动、连接码有效，且扩展已获得外部交互权限。",
@@ -56,6 +61,7 @@ var edaEsbuildExportName = (() => {
     try {
       const code = await askCode("连接诊断台（一次配对）");
       if (!code) return;
+      await post("/api/eda/status", { code: code });
       state.code = code;
       startPolling();
       toast("已连接诊断台，可继续一键同步或发送当前图页。");
@@ -71,9 +77,15 @@ var edaEsbuildExportName = (() => {
     if (state.busy || !state.code) return;
     state.busy = true;
     try {
-      const result = await post("/api/eda/poll", { code: state.code });
-      if (result && result.command) await locate(result.command);
+      const code = state.code;
+      const result = await post("/api/eda/poll", { code });
+      if (state.code !== code || !result || !result.command) return;
+      const receipt = await locate(result.command);
+      try {
+        await post("/api/eda/locate-result", {code, id: result.command.id, ...receipt});
+      } catch (error) { if (channel) throw error; }
     } catch (error) {
+      if (channel) throw error;
       if (/连接码无效|已过期/.test(String(error.message || error))) {
         state.code = "";
         clearInterval(state.timer);
@@ -119,13 +131,22 @@ var edaEsbuildExportName = (() => {
     };
   }
 
-  async function sendDocument(code, uuid, documentType, title, boardName, context) {
+  async function activate(uuid, type) {
     const tabId = await eda.dmt_EditorControl.openDocument(uuid);
-    if (!tabId) throw new Error("无法打开图页 " + uuid + "。");
-    await eda.dmt_EditorControl.activateDocument(tabId);
-    if (eda.dmt_EditorControl.waitForDocumentReady) {
-      await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15000);
+    if (!tabId || await eda.dmt_EditorControl.activateDocument(tabId) === false) {
+      throw new Error("无法激活目标图页，请重新同步当前工程。");
     }
+    if (eda.dmt_EditorControl.waitForDocumentReady &&
+        await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15000) === false) {
+      throw new Error("等待目标图页就绪超时，请稍后重试。");
+    }
+    const doc = await currentDocument();
+    if (doc.uuid !== uuid || doc.documentType !== type) throw new Error("当前图页已切换，已停止操作。");
+    return tabId;
+  }
+
+  async function sendDocument(code, uuid, documentType, title, boardName, context) {
+    await activate(uuid, documentType);
     const source = await readSource(uuid);
     return post("/api/eda/send", {
       code: code,
@@ -140,7 +161,7 @@ var edaEsbuildExportName = (() => {
   }
 
   async function markBatchDone(code) {
-    try { await post("/api/eda/batch", { code: code }); } catch (error) { /* non fatal */ }
+    await post("/api/eda/batch", { code: code });
   }
 
   async function sendPage() {
@@ -186,17 +207,19 @@ var edaEsbuildExportName = (() => {
           if (m) targetBoard = context.boardBySchematic.get(m.parentSchematicUuid) || "";
         }
       } catch (error) { targetBoard = ""; }
-      if (!targetBoard) {
-        targetBoard = ((pcbs || []).find(p => p.parentBoardName) || {}).parentBoardName
-          || [...context.boardBySchematic.values()].find(Boolean) || "";
+      const boardNames = new Set([...(pcbs || []).map(p => p.parentBoardName),
+        ...context.boardBySchematic.values()].filter(Boolean));
+      if (!targetBoard && boardNames.size > 1) {
+        throw new Error("当前工程有多块板，请先在 EDA 中打开目标板的图页。");
       }
+      if (!targetBoard) targetBoard = [...boardNames][0] || "";
       const targetPages = (pages || []).filter(page => {
         const b = context.boardBySchematic.get(page.parentSchematicUuid) || "";
-        return !targetBoard || !b || b === targetBoard;
+        return !targetBoard || (!b && boardNames.size < 2) || b === targetBoard;
       });
       const targetPcbs = (pcbs || []).filter(pcb => {
         const b = pcb.parentBoardName || "";
-        return !targetBoard || !b || b === targetBoard;
+        return !targetBoard || (!b && boardNames.size < 2) || b === targetBoard;
       });
       let sent = 0;
       for (const page of targetPages) {
@@ -215,41 +238,77 @@ var edaEsbuildExportName = (() => {
 
   async function locate(command) {
     try {
-      const tabId = await eda.dmt_EditorControl.openDocument(command.documentUuid);
-      if (!tabId) {
-        throw new Error("目标图页不存在或当前打开了其他工程，未做任何选择。");
+      if (command.projectUuid) {
+        const activeProject = await eda.dmt_Project.getCurrentProjectInfo();
+        if (activeProject?.uuid !== command.projectUuid) throw new Error("工程已切换，请重新同步。");
       }
-      await eda.dmt_EditorControl.activateDocument(tabId);
-      if (eda.dmt_EditorControl.waitForDocumentReady) {
-        await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15000);
-      }
+      const tabId = await activate(command.documentUuid, command.documentType);
       const control = command.documentType === 3 ? eda.pcb_SelectControl
         : eda.sch_SelectControl;
       if (!control) throw new Error("当前 EDA 版本缺少选择控制接口，无法反向定位。");
-      // clearSelected / doCrossProbeSelect / doSelectPrimitives all return a
-      // Promise<boolean>; without await an unselected target would be reported
-      // as located because the Promise object itself is truthy.
-      await control.clearSelected();
-      let selected = false;
-      if (command.objectIds && command.objectIds.length) {
-        selected = Boolean(await control.doSelectPrimitives(command.objectIds));
+      // The real client can return true for an unknown designator. Read back the canvas.
+      if (!control.getAllSelectedPrimitives_PrimitiveId) {
+        throw new Error("当前 EDA 版本无法核实已选图元，请更新客户端。");
       }
+      if (await control.clearSelected() === false) throw new Error("无法清除旧选区，请重试。");
+      const ids = command.objectIds || [];
+      let selected = false;
+      if (ids.length) selected = Boolean(await control.doSelectPrimitives(ids));
       if (!selected && (command.ref || command.net)) {
         selected = Boolean(await control.doCrossProbeSelect(
-          command.ref ? [command.ref] : undefined,
-          undefined,
-          command.net ? [command.net] : undefined,
-          true, true));
+          command.ref ? [command.ref] : undefined, undefined,
+          command.net ? [command.net] : undefined, true, true));
       }
-      if (!selected) throw new Error("未能在图页中选中目标对象，可能已被删除。");
+      let actual = [];
+      if (selected) {
+        for (let retry = 0; retry < 4; retry++) {
+          actual = await control.getAllSelectedPrimitives_PrimitiveId() || [];
+          if (actual.length && (!ids.length || ids.some(id => actual.includes(id)))) break;
+          if (typeof setTimeout !== "function" || retry === 3) break;
+          await new Promise(resolve => setTimeout(resolve, 90));
+        }
+      }
+      const current = await currentDocument();
+      if (current.uuid !== command.documentUuid || current.documentType !== command.documentType) {
+        throw new Error("图页已切换，无法核实定位结果。");
+      }
+      if (!Array.isArray(actual) || !actual.length || (ids.length && !ids.some(id => actual.includes(id)))) {
+        throw new Error("未能在图页中选中目标对象，可能已被删除，请重新同步。");
+      }
       if (eda.dmt_EditorControl.zoomToSelectedPrimitives) {
         await eda.dmt_EditorControl.zoomToSelectedPrimitives(tabId);
       }
       toast(command.summary || "已在嘉立创 EDA 中定位疑点。");
+      return {ok: true, detail: "已在目标图页核实选中 " + actual.length + " 个图元。"};
     } catch (error) {
-      toast("定位失败：" + String(error.message || error));
+      const detail = String(error.message || error).slice(0, 240);
+      toast("定位失败：" + detail);
+      return {ok: false, detail};
     }
   }
 
-  return { openDesk: openDesk, connectDesk: connectDesk, syncProject: syncProject, sendPage: sendPage };
+  async function runClient() {
+    if (!channel) throw new Error("此入口仅供客户端直连。");
+    state.code = channel.code;
+    const project = await eda.dmt_Project.getCurrentProjectInfo();
+    if (!project?.uuid || (eda.dmt_Project.waitForReady &&
+        !await eda.dmt_Project.waitForReady(project.uuid, 15000))) {
+      throw new Error("工程尚未就绪，请在 EDA 中打开目标工程后重试。");
+    }
+    if (channel.action === "locate") {
+      await pollOnce();
+    } else if (channel.action === "sync") {
+      const previous = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+      try {
+        await syncProject();
+      } finally {
+        if (previous?.tabId) {
+          try { await eda.dmt_EditorControl.activateDocument(previous.tabId); } catch (_) { /* closed */ }
+        }
+      }
+    } else throw new Error("不支持的直连操作");
+    return {ok: true};
+  }
+
+  return { openDesk, connectDesk, syncProject, sendPage, ...(channel ? {runClient} : {}) };
 })();

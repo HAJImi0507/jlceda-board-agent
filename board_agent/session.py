@@ -146,7 +146,7 @@ class SessionStore:
         return self.create(meta)
 
     def list_sessions(self, limit=20):
-        """Return safe summaries of completed sessions, newest updated first."""
+        """Return completed summaries, newest first. None is for the local project browser."""
         if not self.root.is_dir():
             return []
         entries = []
@@ -162,23 +162,33 @@ class SessionStore:
                 continue
             if not isinstance(state, dict):
                 continue
-            rounds = [r for r in (state.get("rounds") or []) if isinstance(r, dict) and r.get("report")]
+            raw_rounds = state.get("rounds")
+            if not isinstance(raw_rounds, list) or state.get("id", child.name) != child.name:
+                continue
+            rounds = [r for r in raw_rounds if isinstance(r, dict) and isinstance(r.get("report"), dict)
+                      and r["report"]]
             if not rounds:
                 continue
             latest = rounds[-1]
             report = latest.get("report") or {}
             board_names = []
-            for b in ((latest.get("consistency") or {}).get("per_board") or []):
-                label = " / ".join(x for x in (b.get("project"), b.get("board")) if x)
+            consistency = latest.get("consistency")
+            boards = consistency.get("per_board") if isinstance(consistency, dict) else []
+            boards = [b for b in boards if isinstance(b, dict)] if isinstance(boards, list) else []
+            meta = state.get("eda_meta")
+            documents = [b for b in meta.values() if isinstance(b, dict)] if isinstance(meta, dict) else []
+            for b in boards:
+                label = " / ".join(str(x) for x in (b.get("project"), b.get("board")) if x)
                 if label and label not in board_names:
                     board_names.append(label)
             if not board_names:
-                for meta_val in (state.get("eda_meta") or {}).values():
-                    if isinstance(meta_val, dict):
-                        label = " / ".join(x for x in (meta_val.get("projectName"), meta_val.get("boardName")) if x)
-                        if label and label not in board_names:
-                            board_names.append(label)
+                for meta_val in documents:
+                    label = " / ".join(str(x) for x in (meta_val.get("projectName"), meta_val.get("boardName")) if x)
+                    if label and label not in board_names:
+                        board_names.append(label)
             updated = latest.get("created") or state.get("created") or 0
+            if not isinstance(updated, (float, int)):
+                updated = 0
             entries.append({
                 "id": str(state.get("id") or child.name),
                 "created": state.get("created") or 0,
@@ -189,5 +199,22 @@ class SessionStore:
                 "conclusion_status": str(report.get("conclusion_status") or "hypothesis"),
                 "source": str(state.get("source") or "measured"),
             })
+            if limit is None:
+                sample = state.get("sample") if isinstance(state.get("sample"), dict) else {}
+                ids = {str(b.get("projectUuid")) for b in documents if b.get("projectUuid")}
+                ids.update(str(b.get("project_uuid")) for b in boards if b.get("project_uuid"))
+                names = [b.get("projectName") for b in documents] + [b.get("project") for b in boards]
+                names = list(dict.fromkeys(str(name).strip().lstrip("/") for name in names if name))
+                diagnostic = rounds[0]["report"].get("diagnostic")
+                title = diagnostic.get("title") if isinstance(diagnostic, dict) else ""
+                entries[-1].update(
+                    initial_title=str(title or rounds[0]["report"].get("summary") or "")[:64],
+                    sample_id=str(sample.get("id") or "")[:10],
+                    sample_name=str(sample.get("title") or "")[:70],
+                    project_name=" · ".join(names[:2])[:100],
+                    project_ref=next(iter(ids))[:100] if len(ids) == 1 else "",
+                )
         entries.sort(key=lambda item: item["updated"], reverse=True)
+        if limit is None:
+            return entries
         return entries[:max(1, min(int(limit), 50))]

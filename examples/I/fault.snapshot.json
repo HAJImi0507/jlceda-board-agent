@@ -1,0 +1,10 @@
+{
+  "build_id": "88b213a7e6f48d0865ac718ce04f44b5cc4eabcd",
+  "run_id": "pulse-demo-1",
+  "registers": {
+    "CFSR": "0x02000000",
+    "HFSR": "0x40000000",
+    "PC": "0x0800401A",
+    "LR": "0xFFFFFFF9"
+  }
+}

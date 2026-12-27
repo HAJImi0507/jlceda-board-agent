@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jlceda-board-agent"
-version = "2.3.0"
+version = "2.7.0"
 description = "首板故障反推与软硬物理联合诊断 Agent — 嘉立创 EDA 工程解析、示波器/逻辑分析仪原生波形与全协议（UART/I2C/SPI/PWM/复位/CAN/RS485/USB）及多平台固件/运行态联合诊断、零依赖 MCP Server 与本机 Web 工作台"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -52,14 +52,36 @@ Homepage = "https://github.com/HAJImi0507/jlceda-board-agent"
 Repository = "https://github.com/HAJImi0507/jlceda-board-agent"
 Issues = "https://github.com/HAJImi0507/jlceda-board-agent/issues"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["board_agent*"]
+[tool.setuptools]
+packages = ["board_agent", "board_agent.knowledge", "board_agent.bundled.examples", "board_agent.bundled.参考工程"]
+include-package-data = false
+
+[tool.setuptools.package-dir]
+"board_agent.bundled.examples" = "examples"
+"board_agent.bundled.参考工程" = "参考工程"
 
 [tool.setuptools.package-data]
 board_agent = [
-  "bundled/*",
-  "web_assets/*",
-  "knowledge/*.json",
+  "bundled/board-agent.eext",
+  "web_assets/*.js", "web_assets/*.html", "web_assets/*.css",
   "model_driver.cjs",
+]
+"board_agent.knowledge" = ["fault_catalog.json"]
+# Only checked-in demo inputs, never reports, secrets or user sessions.
+"board_agent.bundled.examples" = [
+  "A/case.json", "A/followup.json", "A/en.csv", "A/fault.csv",
+  "B/case.json", "B/followup.json", "B/retest.json", "B/tx.csv",
+  "C/case.json", "C/followup.json", "C/baseline.csv", "C/suspect.csv",
+  "D/case.json", "D/before.csv", "D/after.csv", "D/board.ioc", "D/boot.log", "D/sensor.c",
+  "E/case.json", "E/board.ioc", "E/boot.jsonl", "E/tx_before.csv", "E/tx_after.csv", "E/usart.c",
+  "F1/case.json", "F1/boot_brownout.log", "F1/nrst_3v3_brownout.csv",
+  "F2/case.json", "F2/boot_wdt.log", "F2/nrst_3v3_wdt_before.csv", "F2/nrst_3v3_wdt_after.csv", "F2/wdt_task.c",
+  "F2/nrst_3v3_wdt_dense.csv",
+  "G/case.json", "G/rs485.c", "G/rs485_before.csv", "G/rs485_after.csv",
+  "H/case.json", "H/app.map", "H/crash.snapshot.json", "H/STM32F103C8_APP.ld", "H/system_stm32f1xx.c",
+  "I/case.json", "I/fault.snapshot.json", "I/pulse.c", "I/pulse.elf",
+]
+"board_agent.bundled.参考工程" = [
+  "STM32F103C8T6-Pro/ProPrj_STM32F103C8T6最小系统板pro_2026-12-07.epro",
+  "TPS54331-DCDC/ProPrj_TPS54331降压 DCDC 3.3V_2026-12-07.epro",
 ]

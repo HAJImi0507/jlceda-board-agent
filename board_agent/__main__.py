@@ -200,27 +200,43 @@ def markdown(report):
 def main():
     configure_console()
     parser = argparse.ArgumentParser(description="低压首板诊断 Agent")
-    parser.add_argument("case", type=Path)
+    from .samples import STAGES, replay, sample_root
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("case", type=Path, nargs="?")
+    source.add_argument("--demo", choices=tuple(STAGES), help="按网页联合诊断流程离线重放内置案例")
+    parser.add_argument("--through", type=int, help="仅重放至第 N 轮（配合 --demo）")
     parser.add_argument("--add", type=Path, action="append", default=[],
                         help="追加同一案例的补测 JSON，可重复")
     parser.add_argument("--offline", action="store_true",
                         help="只运行确定性分析并按默认顺序给出检查项")
     parser.add_argument("--provider", default="dsh",
-                        choices=("dsh", "openai_compat", "gemini"),
+                        choices=("dsh", "openai_compat", "gemini", "claude_cli"),
                         help="模型后端；默认本机 DeepSeek Harness")
     parser.add_argument("--json", action="store_true",
                         help="输出机器可读报告及完整布线证据索引")
     parser.add_argument("--out", type=Path, help="将报告写入 UTF-8 文件")
     args = parser.parse_args()
     try:
-        report = diagnose(args.case, args.add, args.offline, args.provider)
-        content = (json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-                   if args.json else markdown(report))
         if args.out:
-            inputs = {p.resolve() for p in [args.case, *args.add]}
-            if args.out.suffix.lower() not in (".md", ".json") \
-                    or args.out.resolve() in inputs:
+            target = args.out.resolve()
+            inputs = {p.resolve() for p in [args.case, *args.add] if p}
+            if target.suffix.lower() not in (".md", ".json") or target in inputs:
                 raise ValueError("输出请使用独立的报告 .md 或 .json 文件")
+            if args.demo and target.exists() and (sample_root() / "examples").resolve() in target.parents:
+                raise ValueError("不能覆盖内置示例材料，请选择独立的输出路径")
+        if args.demo:
+            if args.add:
+                raise ValueError("--demo 使用内置分轮材料，不能同时指定 --add")
+            rounds = replay(args.demo, args.through)
+            content = (json.dumps(rounds, ensure_ascii=False, indent=2) + "\n" if args.json
+                       else "\n\n---\n\n".join(r["markdown"] for r in rounds))
+        else:
+            if args.through is not None:
+                raise ValueError("--through 仅用于 --demo")
+            report = diagnose(args.case, args.add, args.offline, args.provider)
+            content = (json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+                       if args.json else markdown(report))
+        if args.out:
             args.out.write_text(content, encoding="utf-8")
         else:
             print(content, end="")

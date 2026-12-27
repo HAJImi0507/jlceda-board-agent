@@ -80,6 +80,8 @@ class EvidenceStore:
                 card["measurement_id"] = i["measurement_id"]
             if i.get("verified") is not None:
                 card["verified"] = bool(i["verified"])
+            if i.get("stale"):
+                card["stale"] = True
             if i.get("kind") == "csv" and isinstance(i.get("detail"), dict):
                 card["detail"] = {
                     "channels": i["detail"].get("channels") or [],
@@ -102,6 +104,8 @@ class ToolBox:
         self.verified_waveform_modes: dict[str, set[tuple[str, str]]] = {}
         self.waveform_analyses: dict[str, dict] = {}
         self.firmware_analyses: dict[str, dict] = {}
+        self._headers = None
+        self._headers_key = None
         self.runtime_analyses: dict[str, dict] = {}
         self._runtime_cache_sig: dict[str, tuple] = {}
         self.symbol_maps: dict[str, dict] = {}
@@ -109,13 +113,25 @@ class ToolBox:
         self.verified_facts: dict[str, dict] = {}
         self._fact_counter = [0]
 
+    def for_model(self):
+        """Isolate a provider's mutable indexes and new ROI items from the local baseline."""
+        store = EvidenceStore()
+        store.items.update(self.store.items)
+        other = ToolBox(ir=self.ir, store=store, workspace=self.workspace)
+        other._headers, other._headers_key = self._headers, self._headers_key
+        # Analysis results and source byte strings are read-only. Only indexes mutate.
+        for field in ("verified_evidence", "verified_waveform_modes", "waveform_analyses",
+                      "firmware_analyses", "runtime_analyses", "_runtime_cache_sig",
+                      "symbol_maps", "cross_check_findings", "verified_facts", "_fact_counter"):
+            setattr(other, field, getattr(self, field).copy())
+        return other
+
     def evidence_context(self) -> dict[str, dict]:
         """Return verified per-evidence analysis metadata for report validation."""
         ctx: dict[str, dict] = {}
         for eid, item in self.store.items.items():
             kind = item.get("kind", "text")
             detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
-            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
             entry: dict = {"kind": kind, "name": item.get("name", "")}
             if item.get("sha256"):
                 entry["sha256"] = item["sha256"]
@@ -123,11 +139,17 @@ class ToolBox:
                 modes = sorted(self.verified_waveform_modes.get(eid, ()))
                 entry["tasks"] = sorted({task for _, task in modes if task})
                 entry["channels"] = sorted({ch for ch, _ in modes if ch})
-                if spec.get("point"):
-                    entry["point"] = spec["point"]
-                if spec.get("channel") and spec["channel"] not in entry["channels"]:
-                    entry["channels"].append(spec["channel"])
-            elif kind in ("firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "symbol_map", "text"):
+                analysis = self.waveform_analyses.get(eid) or {}
+                for key in ("point", "baud", "frame", "bit_us", "mean_V", "vpp_mV"):
+                    if analysis.get(key) is not None:
+                        entry[key] = analysis[key]
+                if analysis.get("supply_channels"):
+                    entry["rails"] = list(analysis["supply_channels"])
+                    entry["rail_values"] = {
+                        rail: stats["mean_V"] for rail, stats in analysis["supply_channels"].items()
+                        if stats.get("mean_V") is not None
+                    }
+            elif kind in ("firmware", "runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "text"):
                 raw = item.get("raw")
                 if isinstance(raw, (bytes, bytearray)):
                     entry["line_count"] = len(_decode_text(bytes(raw)).splitlines())
@@ -142,8 +164,13 @@ class ToolBox:
                     )
             elif kind in ("measured", "retest"):
                 entry["verified"] = bool(item.get("verified", False))
+                for key in ("value_V", "value_A", "value_ohm", "receiver_baud", "rx_hex"):
+                    if key in detail:
+                        entry[key] = detail[key]
                 if detail.get("metric"):
                     entry["metric"] = detail["metric"]
+                if detail.get("metric") == "continuity":
+                    entry["continuity"] = detail.get("value")
                 if detail.get("point"):
                     entry["point"] = detail["point"]
                 if detail.get("metric") == "uart_rx":
@@ -176,6 +203,8 @@ class ToolBox:
             ctx["__meta__"] = {
                 "eligible_confirmations": eligible,
                 "verified_fact_ids": sorted(self.verified_facts),
+                "fact_sources": {key: list(f.get("evidence_ids") or ())
+                                 for key, f in self.verified_facts.items()},
             }
         return ctx
 
@@ -432,6 +461,8 @@ class ToolBox:
                 "pin_side_missing": pin_side_missing[:20],
                 "dnp": dnp, "not_in_bom": not_in_bom, "critical_dnp": critical_dnp[:12],
                 "ambiguous_refs": ambiguous, "single_pin_nets": dangling,
+                "continuity_note": ("仅检查已解析的非地网，最多列 12 项。未列出不代表导通。"
+                                    "未检出走线、铺铜或连接仅为设计线索，实板开路需断电实测。"),
                 "unrouted_nets": unrouted_nets[:12],
                 "possible_open_nets": possible_open_nets[:12],
                 "similar_nets": similar_nets,
@@ -449,8 +480,49 @@ class ToolBox:
     # ------------------------------------------------------------------ #
     # 4. analyze_waveform
     # ------------------------------------------------------------------ #
+    def _invalidate_waveform(self, evidence_id):
+        """Re-analysis revokes downstream facts tied to the previous capture view."""
+        if evidence_id in self.waveform_analyses:
+            digest = self.store.get(evidence_id).get("sha256")
+            for item in self.store.items.values():
+                if (digest and item.get("kind") == "retest"
+                        and item.get("detail", {}).get("capture_sha256") == digest):
+                    self.verified_evidence.discard(item["id"])
+        self.verified_evidence.discard(evidence_id)
+        self.waveform_analyses.pop(evidence_id, None)
+        self.verified_waveform_modes.pop(evidence_id, None)
+        obsolete = {key for key, fact in self.verified_facts.items()
+                    if evidence_id in (fact.get("evidence_ids") or ())}
+        for key in obsolete:
+            self.verified_facts.pop(key)
+        self.cross_check_findings[:] = [
+            f for f in self.cross_check_findings
+            if evidence_id not in (f.get("evidence_ids") or ())
+            and not obsolete.intersection(f.get("fact_ids") or ())
+        ]
+
     def analyze_waveform(self, evidence_id, channel=None, secondary_channel=None,
                          secondary_unit=None, window=None, task="auto"):
+        if not isinstance(evidence_id, str):
+            raise ToolError("波形证据编号必须是字符串。")
+        try:
+            meta = self._read_waveform(evidence_id, channel, secondary_channel,
+                                       secondary_unit, window, task)
+        except (ToolError, ValueError, KeyError, OSError, TypeError, OverflowError) as exc:
+            if evidence_id in self.waveform_analyses:
+                self._invalidate_waveform(evidence_id)
+            if isinstance(exc, ToolError):
+                raise
+            raise ToolError(f"波形分析失败：{exc}") from exc
+        if meta.get("missing_units") or meta != self.waveform_analyses.get(evidence_id):
+            self._invalidate_waveform(evidence_id)
+        if not meta.get("missing_units"):
+            self.verified_evidence.add(evidence_id)
+            self.verified_waveform_modes[evidence_id] = {(meta["channel"], meta["task"])}
+            self.waveform_analyses[evidence_id] = meta
+        return meta
+
+    def _read_waveform(self, evidence_id, channel, secondary_channel, secondary_unit, window, task):
         if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
             raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c / spi / pwm / reset / can / rs485 / usb")
         item = self.store.get(evidence_id)
@@ -471,6 +543,10 @@ class ToolBox:
                 raise ToolError(f"列 {channel} 不在 {evidence_id} 中；可用：{columns}")
             if channel == spec["time"]:
                 raise ToolError(f"主通道不能与时间列 {channel} 相同。")
+            if channel != spec.get("channel"):
+                # Units, scope probes and declared test points belong to the old channel.
+                for key in ("unit", "point", "probe", "resolved_probe"):
+                    spec.pop(key, None)
             spec["channel"] = channel
         elif "channel" not in spec or spec["channel"] not in columns:
             if len(columns) < 2:
@@ -483,6 +559,8 @@ class ToolBox:
                 raise ToolError(f"第二通道不能与时间列 {secondary_channel} 相同。")
             if secondary_channel == spec["channel"]:
                 raise ToolError(f"第二通道不能与主通道 {secondary_channel} 相同。")
+            if secondary_channel != spec.get("secondary_channel"):
+                spec.pop("secondary_unit", None)
             spec["secondary_channel"] = secondary_channel
         if secondary_unit is not None:
             if not isinstance(secondary_unit, str) or not secondary_unit.strip():
@@ -494,7 +572,7 @@ class ToolBox:
                 raise ToolError("window 必须是包含两个有限数值的 [起点, 终点]。")
             spec["window"] = [float(window[0]), float(window[1])]
         elif "window" not in spec:
-            spec["window"] = _csv_span(raw, spec["time"])
+            spec["window"] = _csv_span(table, spec["time"])
         unit_row = table["unit_row"]
         t_idx = columns.index(spec["time"]) if spec["time"] in columns else 0
         v_idx = columns.index(spec["channel"]) if spec["channel"] in columns else 1
@@ -512,25 +590,7 @@ class ToolBox:
         effective_task = task
         if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
             effective_task = spec["task"]
-        try:
-            meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw)
-        except (KeyError, ValueError, OSError) as exc:
-            # Clear stale cached waveform analyses and modes on forced failure so
-            # downstream cross_check_interface cannot reuse invalidated results.
-            if task != "auto" or channel is not None or secondary_channel is not None:
-                self.verified_evidence.discard(evidence_id)
-                self.waveform_analyses.pop(evidence_id, None)
-                self.verified_waveform_modes.pop(evidence_id, None)
-            raise ToolError(f"波形分析失败：{exc}") from exc
-        if meta.get("missing_units"):
-            self.verified_evidence.discard(evidence_id)
-            self.waveform_analyses.pop(evidence_id, None)
-            self.verified_waveform_modes.pop(evidence_id, None)
-        else:
-            self.verified_evidence.add(evidence_id)
-            self.verified_waveform_modes.setdefault(evidence_id, set()).add(
-                (spec["channel"], meta.get("task", effective_task)))
-            self.waveform_analyses[evidence_id] = meta
+        meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw, _parsed_table=table)
         meta["evidence_id"] = evidence_id
         meta["columns"] = columns
         return meta
@@ -538,6 +598,19 @@ class ToolBox:
     # ------------------------------------------------------------------ #
     # 5. parse_firmware_config
     # ------------------------------------------------------------------ #
+    def _refresh_headers(self):
+        from .headers import HeaderIndex
+        key = tuple((eid, item["name"], item.get("sha256")) for eid, item in self.store.items.items()
+                    if item.get("kind") == "firmware" and item["name"].lower().endswith((".h", ".hpp")))
+        if self._headers_key == key:
+            return
+        if self._headers_key is not None:
+            self.firmware_analyses.clear()
+            self.cross_check_findings.clear()
+            self.verified_facts.clear()
+        self._headers_key = key
+        self._headers = HeaderIndex(self.store.items)
+
     def parse_firmware_config(self, evidence_id, query=None, function=None,
                               start_line=None, end_line=None):
         item = self.store.get(evidence_id)
@@ -546,10 +619,12 @@ class ToolBox:
         raw = item.get("raw")
         if raw is None:
             raise ToolError(f"证据 {evidence_id} 没有可读取的固件文本。")
+        self._refresh_headers()
         try:
             result = parse_firmware(
                 evidence_id, item["name"], raw,
                 sha256=item.get("sha256"), ir=self.ir,
+                headers=self._headers.for_file(item["name"], raw),
             )
         except (ValueError, OverflowError, UnicodeError, IndexError) as exc:
             raise ToolError(f"固件 {evidence_id} 解析失败：{exc}") from exc
@@ -638,7 +713,7 @@ class ToolBox:
                         task="auto", peripheral=None):
         if task not in ("auto", "boot", "errors", "clocks", "i2c", "uart", "fault", "reset"):
             raise ToolError(f"不支持的运行日志分析模式：{task}")
-        # Parse any uploaded .map symbol tables once so crash PC/LR/backtrace can resolve symbols.
+        # Parse uploaded maps and ELF/AXF debug images once so crash PC/LR/backtrace can resolve symbols.
         for mid, mitem in self.store.items.items():
             if mitem.get("kind") == "symbol_map" and mid not in self.symbol_maps:
                 mraw = mitem.get("raw")
@@ -715,6 +790,7 @@ class ToolBox:
         rt_ids = _select_ids(runtime_ids, ("runtime_log", "runtime_trace", "crash_dump", "register_snapshot", "text"))
         wf_ids = _select_ids(waveform_ids, ("csv",))
 
+        self._refresh_headers()
         fw_map = {}
         for fid in fw_ids:
             if fid not in self.firmware_analyses:
@@ -759,7 +835,8 @@ class ToolBox:
             firmware_analyses=fw_map,
             runtime_analyses=rt_map,
             waveform_analyses=wf_map,
-            store_items=self.store.items,
+            store_items={key: item for key, item in self.store.items.items()
+                         if item.get("kind") != "retest" or key in self.verified_evidence},
             ir=self.ir,
             board=board,
             device_ref=device_ref,
@@ -774,9 +851,9 @@ class ToolBox:
 
     # ------------------------------------------------------------------ #
     def call(self, name, arguments):
-        handler = getattr(self, name, None)
-        if handler is None or name.startswith("_") or name not in TOOL_NAMES:
+        if not isinstance(name, str) or name not in TOOL_NAMES:
             raise ToolError(f"未知工具 {name}；可用：{sorted(TOOL_NAMES)}")
+        handler = getattr(self, name)
         if not isinstance(arguments, dict):
             raise ToolError("工具参数必须是 JSON 对象。")
         try:
@@ -847,7 +924,7 @@ TOOL_SCHEMAS = [
          "limit": {"type": "integer", "description": "返回条目数（1..10），默认 5"}},
          "required": []}},
     {"name": "analyze_runtime",
-     "description": "只读解析串口日志（.log/.txt）、JSONL 事件流（.jsonl）、崩溃转储（.crash/.dump）与寄存器快照（.snapshot.json），自动脱敏凭据，解码 Cortex-M HardFault（CFSR/HFSR/MMFAR/BFAR/PC/LR）与 ESP32 Panic，并结合已上传 .map 符号表反查函数区间（不伪造源码行号）。只读，不单独授予 confirmed 资格。",
+     "description": "只读解析串口日志（.log/.txt）、JSONL 事件流（.jsonl）、崩溃转储（.crash/.dump）与寄存器快照（.snapshot.json），自动读取本轮 .elf/.axf 的函数、源码行号与构建编号，脱敏凭据，解码 Cortex-M HardFault（CFSR/HFSR/MMFAR/BFAR/PC/LR）与 ESP32 Panic，并结合已上传 .map 符号表反查函数区间（不伪造源码行号）。只读，不单独授予 confirmed 资格。",
      "parameters": {"type": "object", "properties": {
          "evidence_id": {"type": "string", "description": "单份日志/崩溃证据编号"},
          "evidence_ids": {"type": "array", "items": {"type": "string"}, "description": "批量日志/崩溃证据编号列表"},
@@ -872,8 +949,7 @@ def _csv_columns(raw: bytes):
     return parse_csv_table(raw)["headers"]
 
 
-def _csv_span(raw: bytes, time_column):
-    table = parse_csv_table(raw)
+def _csv_span(table, time_column):
     headers = table["headers"]
     if time_column not in headers:
         return [0.0, 0.0]

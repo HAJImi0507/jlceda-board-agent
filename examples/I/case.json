@@ -1,0 +1,7 @@
+{
+  "id": "I",
+  "source": "synthetic",
+  "title": "模拟除法异常与构建定位",
+  "symptom": "更新采样逻辑后，首次读取偶发 HardFault。已导出异常时的寄存器与固件构建编号。请判断异常现场并定位相关代码。",
+  "files": ["fault.snapshot.json", "pulse.elf", "pulse.c"]
+}

@@ -43,6 +43,45 @@ def _session(token):
     return slot
 
 
+def bind_client(code, session):
+    """Bind an existing upload to a selected window. Never exposed by the CORS pairing API."""
+    with _lock:
+        now = time.monotonic()
+        _expire(now)
+        slot = _session(code)
+        if not slot.get("project") or not slot["batch_done"] or slot.get("client"):
+            raise ValueError("只有完整同步的新工程才能绑定客户端")
+        slot["client"] = session
+        slot["expires"] = slot["created"] + SESSION_MAX_SECONDS
+        return int(slot["expires"] - now)
+
+
+def client_for(code, project, board):
+    with _lock:
+        _expire(time.monotonic())
+        slot = _session(code if isinstance(code, str) else "")
+        identity = slot.get("project") or {}
+        if not slot.get("client") or not project or project != identity.get("projectUuid"):
+            raise ValueError("当前诊断与已连接的工程不符，请重新同步并分析。")
+        if (identity.get("boardName") or "") != (board or ""):
+            raise ValueError("当前诊断与已连接的板号不符，请重新同步并分析。")
+        return slot["client"]
+
+
+def drop_client(code):
+    with _lock:
+        _sessions.pop(code, None)
+
+
+def disconnect_client(code):
+    """Release a native binding only. Never close or save the user's window."""
+    with _lock:
+        slot = _sessions.get(code) if isinstance(code, str) else None
+        if slot and slot.get("client"):
+            del _sessions[code]
+        return {"ok": True}
+
+
 def pair(action, data):
     if not isinstance(data, dict):
         raise ValueError("请求结构无效")
@@ -55,7 +94,8 @@ def pair(action, data):
             token = secrets.token_hex(12)
             _sessions[token] = {"created": now, "expires": now + TTL_SECONDS, "documents": [],
                                 "delivered": {}, "commands": [], "size": 0,
-                                "project": None, "batch_done": False}
+                                "project": None, "batch_done": False,
+                                "document_types": {}, "results": {}}
             return {"code": token, "seconds": TTL_SECONDS}
 
         token = data.get("code", "")
@@ -73,6 +113,8 @@ def pair(action, data):
             return _locate(slot, data, now)
         if action == "poll":
             return _poll(slot, now)
+        if action in ("locate-result", "locate-status"):
+            return _receipt(slot, action, data, now)
         if action == "status":
             return {"documents": len(slot["documents"]),
                     "pending": len(slot["documents"]),
@@ -102,6 +144,10 @@ def _send(slot, data, now):
         raise ValueError("图页超过 48 MiB 传输上限，请先保存并清理未使用的图页")
     if len(slot["documents"]) >= MAX_DOCUMENTS:
         raise ValueError("本次配对已接收过多图页，请重新连接")
+    if uid not in slot["document_types"] and len(slot["document_types"]) >= MAX_DOCUMENTS:
+        raise ValueError("本次配对已达到图页上限，请重新连接")
+    if uid in slot["document_types"] and slot["document_types"][uid] != data.get("type"):
+        raise ValueError("同一图页的文档类型与已同步记录不一致")
     identity = {
         "projectUuid": _short(data.get("projectUuid"), 90),
         "projectName": _short(data.get("projectName"), 200),
@@ -126,6 +172,7 @@ def _send(slot, data, now):
     document = {"id": secrets.token_hex(8), "name": f"EDA-{uid}.{suffix}",
                 "data": base64.b64encode(source.encode()).decode(),
                 "identity": identity, "bytes": size}
+    slot["document_types"][uid] = data["type"]
     slot["documents"].append(document)
     slot["size"] += size
     slot["batch_done"] = False
@@ -177,6 +224,7 @@ def _touch_active(slot, now):
 def _locate(slot, data, now):
     command = {
         "action": "locate",
+        "projectUuid": (slot.get("project") or {}).get("projectUuid") or "",
         "documentUuid": _short(data.get("documentUuid"), 90),
         "documentType": data.get("documentType"),
         "ref": _short(data.get("ref"), 60),
@@ -188,19 +236,54 @@ def _locate(slot, data, now):
     }
     if not command["documentUuid"]:
         raise ValueError("定位指令需要有效的 documentUuid（请先完成工程解析或选择目标图页）")
+    types = slot["document_types"]
+    if types and command["documentUuid"] not in types:
+        raise ValueError("目标图页未在此次配对中同步，请核对当前板号或重新同步。")
+    if types and types[command["documentUuid"]] != command["documentType"]:
+        raise ValueError("定位文档类型与已同步图页不一致。")
     if len(slot["commands"]) >= 32:
         raise ValueError("定位指令队列已满，请先在 EDA 中处理现有提示")
+    # Retain only small status records. Full project source is discarded on ack.
+    records = slot["results"]
+    if len(records) >= 64:
+        oldest = next((key for key, value in records.items() if value["state"] != "queued"), None)
+        if oldest:
+            records.pop(oldest)
+    records[command["id"]] = {"state": "queued", "created": now}
     slot["commands"].append(command)
-    slot["expires"] = min(slot.get("created", now) + SESSION_MAX_SECONDS, now + TTL_SECONDS)
+    _touch_active(slot, now)
     return {"ok": True, "queued": len(slot["commands"]), "id": command["id"]}
 
 
 def _poll(slot, now=None):
     if now is not None:
         _touch_active(slot, now)
-    if not slot["commands"]:
-        return {"pending": True}
-    return {"command": slot["commands"].pop(0), "remaining": len(slot["commands"])}
+    while slot["commands"]:
+        command = slot["commands"].pop(0)
+        record = slot["results"][command["id"]]
+        if now is not None and now - record["created"] > 20:
+            record.update(state="expired", detail="定位请求已过期，未发送到 EDA。")
+            continue
+        record["state"] = "delivered"
+        return {"command": command, "remaining": len(slot["commands"])}
+    return {"pending": True}
+
+
+def _receipt(slot, action, data, now):
+    key = data.get("id")
+    record = slot["results"].get(key) if isinstance(key, str) else None
+    if not record:
+        raise ValueError("未找到本次配对的定位请求")
+    if action == "locate-result":
+        if type(data.get("ok")) is not bool:
+            raise ValueError("定位反馈必须带布尔型执行结果")
+        if record["state"] == "delivered":
+            record.update(state="selected" if data["ok"] else "failed",
+                          detail=_short(data.get("detail"), 240))
+            _touch_active(slot, now)
+        elif record["state"] not in ("selected", "failed"):
+            raise ValueError("插件尚未领取这条定位请求")
+    return {"id": key, "state": record["state"], "detail": record.get("detail", "")}
 
 
 def _short(value, limit):

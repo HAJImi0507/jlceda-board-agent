@@ -2,251 +2,434 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Board Agent · 首板故障联合诊断</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/style.css">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Board Agent · 首板联合诊断</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%235de3b9'/%3E%3Cpath d='M4 19h7l4-10 6 18 4-12 2 4h5' stroke='%23141619' stroke-width='3' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/intake.css">
-  <script defer src="/intake.js"></script>
+  <script src="/workspace.js" defer></script>
+  <script src="/intake.js" defer></script>
 </head>
 <body class="workbench">
-  <header class="topbar">
-    <a class="brand" href="/">
-      <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9"/><path d="M5 19h6l4-10 6 18 4-12 2 4h4"/></svg>
-      Board Agent
-    </a>
-    <nav aria-label="工作台"><a href="/" aria-current="page">联合诊断台</a><a href="/examples">示例案例</a></nav>
-    <div class="devices">
-      <span class="identity" id="identity">未载入工程</span>
-      <span class="connection" id="connection">EDA 未连接</span>
-      <button type="button" id="openHistory" aria-haspopup="dialog">历史记录</button>
-      <button type="button" id="openConfig" aria-haspopup="dialog" title="模型与外接 API">
-        <span class="apiDot" id="apiDot" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>
-        <span id="modeLabel">自动选择</span>
-      </button>
-    </div>
-  </header>
-  <main>
-    <div class="pagehead">
-      <h1>首板故障联合诊断</h1>
-      <span class="instrument"><span id="roundLabel">第 01 轮</span></span>
-    </div>
-    <div class="columns">
-      <section class="panel composer">
-        <div class="panelhead">
-          <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h12v5M4 4v16h16v-7M9 15l1-4 8-8 3 3-8 8z"/></svg>故障与证据</h2>
-          <div class="panelTools">
-            <details class="quickMenu" id="quickMenu">
-              <summary class="quiet" aria-label="快捷模板与模拟样例">模板 / 示例</summary>
-              <div class="quickPopover">
-                <div class="quickSection">
-                  <small class="quickLabel">快捷分诊模板</small>
-                  <div class="templates">
-                    <button type="button" data-template="damage"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2 4 14h7l-1 8 10-13h-7z"/></svg><span><b>坏板</b><span class="sep"> · </span>短路/发烫/烧毁</span></button>
-                    <button type="button" data-template="silent"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg><span><b>隐蔽失效</b><span class="sep"> · </span>表面完好不工作</span></button>
-                    <button type="button" data-template="design"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg><span><b>烂板</b><span class="sep"> · </span>纹波大/设计体检</span></button>
+  <svg aria-hidden="true" class="vectorLibrary" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-panel" viewBox="0 0 24 24"><path d="M4 4h16a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 4 4ZM9 4v16"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 4h16a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 4 4ZM15 4v16"/></symbol>
+    <symbol id="i-compose" viewBox="0 0 24 24"><path d="M13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-8M10 14l.5-3L18 3.5a2 2 0 1 1 3 3L13.5 14l-3.5.5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><path d="M17 10.5a6.8 6.8 0 1 1-13.6 0 6.8 6.8 0 1 1 13.6 0ZM15.2 15.3 21 21"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 3.8h6v6H4zM14 3.8h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2.5 7V5.8A1.8 1.8 0 0 1 4.3 4h5.3l2.6 2.5h7.3a2 2 0 0 1 2 2v9.4a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V7ZM2.5 9.5h19"/></symbol>
+    <symbol id="i-folderPlus" viewBox="0 0 24 24"><path d="M13 20H4.5a2 2 0 0 1-2-2V6A2 2 0 0 1 4.5 4H10l2.4 2.5h7a2 2 0 0 1 2 2V12m-3 2v7m-3.5-3.5h7"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+    <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 3-10 2 2h3"/></symbol>
+    <symbol id="i-scope" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm1 8h2l2-4 3 7 2-4 1 1h2M7 21v-2m10 2v-2"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><path d="M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4M12 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm5 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A8.8 8.8 0 1 1 10 3.4 7 7 0 0 0 20.5 14Z"/></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></symbol>
+    <symbol id="i-arrowUp" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-12h-8l1-8Z"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v5m6-5v5M5 7h14M7 7v4a5 5 0 0 0 10 0V7m-5 9v3q0 3-4 3H6"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3Zm9-4 5-6M6 13h1m5-6v1"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><path d="m20.5 11.5-8.7 8.6a5.8 5.8 0 0 1-8.2-8.2l8.8-8.7a4 4 0 0 1 5.6 5.6l-8.5 8.5a2 2 0 0 1-2.8-2.8l7.8-7.8"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h7m-7 4h5"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 4h4q4 0 4 3 0-3 4-3h4v15h-4q-4 0-4 2 0-2-4-2H4zM12 7v14"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="m15 3 6 6-4 1-4 5-1 4-7-7 4-1 5-4 1-4ZM8.5 15.5 3 21"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v10q0 2-2 2h-9l-5 3v-3q-2 0-2-2V6q0-2 2-2Z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><path d="M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2ZM8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m9 15 6-6m-5 0 4-4a4 4 0 1 1 6 6l-4 4m-2 0-4 4a4 4 0 1 1-6-6l4-4"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1m-1 7h1m-1 7h1"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v9M7 5a9 9 0 1 0 10 0"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13 6 4h12l3 9v6H3zM3 13h5l2 3h4l2-3h5"/></symbol>
+    <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3h6m-5 0v7L4 19q-.5 2 2 2h12q2 0 2-2l-6-9V3M8 14h8"/></symbol>
+  </svg>
+  <div id="studio">
+    <button type="button" id="scrim" aria-label="关闭侧栏" tabindex="-1" hidden></button>
+    <aside id="sidebar" aria-label="项目与诊断">
+      <div class="brandRow">
+        <div class="brand"><svg class="brandLogo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9"/><path d="M5 17h5l3-9 5.7 16L22 13l2 4h3"/></svg>Board Agent</div>
+        <button type="button" class="iconBtn" id="hideSidebar" title="收起侧栏" aria-label="收起侧栏"><svg class="ico i-panel" aria-hidden="true"><use href="#i-panel"></use></svg></button>
+      </div>
+      <nav class="primaryNav" aria-label="诊断">
+        <button type="button" id="resetCase" class="navRow newSession"><svg class="ico i-compose" aria-hidden="true"><use href="#i-compose"></use></svg>新建诊断<kbd>Ctrl I</kbd></button>
+        <button type="button" id="openHistory" class="navRow" aria-haspopup="dialog"><svg class="ico i-search" aria-hidden="true"><use href="#i-search"></use></svg>搜索诊断<kbd>Ctrl K</kbd></button>
+        <button type="button" id="openExamples" class="navRow" aria-haspopup="dialog"><svg class="ico i-grid" aria-hidden="true"><use href="#i-grid"></use></svg>案例库</button>
+      </nav>
+      <div id="projectScroll">
+        <div class="sectionTitle"><h2>项目</h2>
+          <button type="button" id="createProject" class="iconBtn" title="新建项目" aria-label="新建项目"><svg class="ico i-folderPlus" aria-hidden="true"><use href="#i-folderPlus"></use></svg></button>
+        </div>
+        <div id="projectTree" aria-label="我的项目"></div>
+        <p id="treeError" class="error" role="status" hidden></p>
+        <div class="sectionTitle"><h2>示例项目</h2></div>
+        <div id="starterTree"></div>
+      </div>
+      <nav class="toolsNav" aria-label="工具与设置">
+        <a class="navRow" href="/examples" target="_blank" rel="noopener" title="在新标签页打开波形实验台" id="waveLab"><svg class="ico i-scope" aria-hidden="true"><use href="#i-scope"></use></svg>波形实验台</a>
+        <button type="button" id="sidebarClient" class="navRow"><svg class="ico i-plug" aria-hidden="true"><use href="#i-plug"></use></svg>嘉立创 EDA<span class="connection" id="connection">未连接</span></button>
+        <button type="button" id="sidebarConfig" class="navRow"><svg class="ico i-sliders" aria-hidden="true"><use href="#i-sliders"></use></svg>模型设置<span id="sideModel"></span></button>
+      </nav>
+    </aside>
+    <main id="desk">
+      <header class="appHeader">
+        <button type="button" class="iconBtn" id="showSidebar" title="展开侧栏" aria-label="展开侧栏" aria-controls="sidebar"><svg class="ico i-panel" aria-hidden="true"><use href="#i-panel"></use></svg></button>
+        <div class="crumbs">
+          <button type="button" id="projectSwitch" class="breadcrumb" aria-haspopup="dialog" title="切换项目"><svg class="ico i-folder" aria-hidden="true"><use href="#i-folder"></use></svg><span id="projectName">我的诊断</span><svg class="ico i-down" aria-hidden="true"><use href="#i-down"></use></svg></button>
+          <span class="slash">/</span>
+          <h1 id="sessionName">新建诊断</h1>
+          <button type="button" id="editSession" hidden class="iconBtn" title="重命名、置顶或移动诊断" aria-label="管理当前诊断"><svg class="ico i-more" aria-hidden="true"><use href="#i-more"></use></svg></button>
+          <small id="roundLabel" hidden></small>
+        </div>
+        <div class="headTools">
+          <details id="exportMenu" class="popup" hidden>
+            <summary class="barAction" title="导出诊断" aria-label="导出诊断"><svg class="ico i-export" aria-hidden="true"><use href="#i-export"></use></svg><span>导出</span></summary>
+            <div class="menu">
+              <button id="saveMd" type="button" hidden><svg class="ico i-note" aria-hidden="true"><use href="#i-note"></use></svg>本轮 Markdown</button>
+              <button id="saveJson" type="button" hidden><svg class="ico i-list" aria-hidden="true"><use href="#i-list"></use></svg>本轮 JSON</button>
+              <button id="saveHistory" type="button" hidden>导出全部轮次</button>
+            </div>
+          </details>
+          <button type="button" class="iconBtn" id="themeToggle" title="切换浅色模式" aria-label="切换浅色模式"><svg class="ico i-sun" aria-hidden="true"><use href="#i-sun"></use></svg></button>
+          <span class="divider"></span>
+          <button type="button" class="barAction" id="toggleEvidence" aria-expanded="false" aria-controls="evidenceDrawer" aria-label="打开证据面板" title="证据与实测"><svg class="ico i-right" aria-hidden="true"><use href="#i-right"></use></svg><span>证据</span><b id="evidenceCount" hidden></b></button>
+        </div>
+      </header>
+      <form id="form" novalidate>
+        <div id="canvas" class="landing">
+          <div id="welcome">
+            <svg class="welcomeArt" viewBox="0 0 364 98" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="route" x1="3" y1="47" x2="147" y2="47" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="currentColor" stop-opacity="0"/><stop offset="1" stop-color="currentColor" stop-opacity=".65"/>
+                </linearGradient>
+                <g id="circuit" stroke="url(#route)" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M149 31h-12L114 8H60M149 40h-22l-14-14H79m70 23H83l-9-9H4m145 18h-28l-14 14H67M149 67h-10l-22 22H35M95 49 81 63H18"/>
+                  <g stroke="currentColor" opacity=".53">
+                    <circle cx="76" cy="26" r="2.6"/><circle cx="64" cy="72" r="2.6"/><circle cx="96" cy="49" r="2.25"/>
+                  </g>
+                </g>
+              </defs>
+              <use href="#circuit"/><use href="#circuit" transform="translate(364 0) scale(-1 1)"/>
+              <g stroke="currentColor" stroke-linecap="round">
+                <path stroke-width="1.9" d="M164 22v-8m9 8v-8m9 8v-8m9 8v-8m9 8v-8M164 76v8m9-8v8m9-8v8m9-8v8m9-8v8M155 31h-8m8 9h-8m8 9h-8m8 9h-8m8 9h-8M209 31h8m-8 9h8m-8 9h8m-8 9h8m-8 9h8"/>
+                <rect x="155" y="22" width="54" height="54" rx="10" fill="currentColor" fill-opacity=".075" stroke-width="2.2"/>
+                <rect x="160" y="27" width="44" height="44" rx="6" stroke-opacity=".4"/>
+                <path d="M166 50h7l5-12 7 23 5-15 3 4h5" stroke-width="2.6" stroke-linejoin="round"/>
+              </g>
+            </svg>
+            <h2>这块板出了什么问题？</h2>
+          </div>
+          <section id="thread" aria-label="诊断过程" tabindex="-1">
+            <div id="history" aria-live="polite"></div>
+            <div id="pendingTurn" hidden>
+              <div id="pendingPrompt" class="userPrompt"></div>
+              <div class="responseHead"><span class="tinyLogo"><svg class="ico i-wave" aria-hidden="true"><use href="#i-wave"></use></svg></span><strong>Board Agent</strong><span class="pulseText">正在分析</span></div>
+              <section id="tracePanel" hidden>
+                <details open><summary>工具记录</summary><ol id="trace"></ol></details>
+              </section>
+            </div>
+          </section>
+          <div class="composeDock">
+            <div id="contextBar">
+              <div id="sourceBadge" class="demoNotice" hidden>
+                <div class="row"><strong id="demoName">模拟数据</strong><small id="demoProgress"></small></div>
+                <div id="demoSteps"></div>
+                <label><input type="checkbox" id="demoOffline" checked> 本次演示使用离线计算</label>
+              </div>
+            </div>
+            <p id="offlineWarning" class="notice" role="alert" hidden>离线模式不能识别板照或 PDF 图像。可在模型设置中选用视觉模型。</p>
+            <div id="composer">
+              <div id="attached" hidden></div>
+              <label for="description" class="sr">故障描述与补测记录</label>
+              <textarea id="description" maxlength="12000" rows="1" aria-label="描述故障或补充证据" placeholder="描述故障现象，或拖入原理图、波形和固件…"></textarea>
+              <div class="composeTools">
+                <details class="popup" id="attachMenu">
+                  <summary class="toolBtn plus" aria-label="添加附件或工程" title="添加附件或工程"><svg class="ico i-plus" aria-hidden="true"><use href="#i-plus"></use></svg></summary>
+                  <div class="menu">
+                    <button type="button" id="pickFiles"><svg class="ico i-clip" aria-hidden="true"><use href="#i-clip"></use></svg>添加文件</button>
+                    <button type="button" id="pickFolder"><svg class="ico i-folder" aria-hidden="true"><use href="#i-folder"></use></svg>选择工程文件夹</button>
+                    <button type="button" id="manageFiles"><svg class="ico i-right" aria-hidden="true"><use href="#i-right"></use></svg>管理证据</button>
+                    <button type="button" id="memoryToggle" role="switch" aria-checked="false" title="新增的固件、调试映像和日志原文仅在内存中读取"><svg class="ico i-lock" aria-hidden="true"><use href="#i-lock"></use></svg>软件仅内存读取<span></span></button>
                   </div>
-                </div>
-                <div class="quickSection">
-                  <small class="quickLabel">模拟演示样例</small>
-                  <div class="samples" id="quickSamples" role="group" aria-label="载入模拟数据"></div>
-                </div>
+                </details>
+                <button type="button" id="addReading" class="toolBtn" aria-label="实测读数" title="添加实测或复测读数"><svg class="ico i-gauge" aria-hidden="true"><use href="#i-gauge"></use></svg><span>实测</span></button>
+                <button type="button" id="openClient" class="toolBtn" aria-label="直连客户端" title="直连嘉立创 EDA 客户端"><svg class="ico i-chip" aria-hidden="true"><use href="#i-chip"></use></svg><span>连接 EDA</span></button>
+                <details class="popup" id="quickMenu">
+                  <summary class="toolBtn" title="故障描述模板" aria-label="故障描述模板"><svg class="ico i-note" aria-hidden="true"><use href="#i-note"></use></svg><span>模板</span></summary>
+                  <div class="menu templates">
+                    <button type="button" data-template="silent"><svg class="ico i-power" aria-hidden="true"><use href="#i-power"></use></svg>上电无响应</button>
+                    <button type="button" data-template="damage"><svg class="ico i-bolt" aria-hidden="true"><use href="#i-bolt"></use></svg>短路或发热</button>
+                    <button type="button" data-template="design"><svg class="ico i-wave" aria-hidden="true"><use href="#i-wave"></use></svg>输出纹波异常</button>
+                  </div>
+                </details>
+                <span class="grow"></span>
+                <button type="button" id="openConfig" class="toolBtn" aria-haspopup="dialog" title="模型设置">
+                  <span class="apiDot" id="apiDot" aria-hidden="true"></span>
+                  <span id="demoMode" hidden>离线演示</span><span id="modeLabel">自动选择</span><svg class="ico i-down" aria-hidden="true"><use href="#i-down"></use></svg>
+                </button>
+                <button type="submit" id="analyze" title="分析故障 · Enter 发送，Shift + Enter 换行" aria-label="分析故障"><svg class="ico i-arrowUp" aria-hidden="true"><use href="#i-arrowUp"></use></svg></button>
+                <button type="button" id="stopAnalysis" hidden title="停止分析" aria-label="停止分析"><svg class="ico i-stop" aria-hidden="true"><use href="#i-stop"></use></svg></button>
               </div>
-            </details>
-            <button type="button" id="resetCase" class="quiet">＋ 新建诊断</button>
+            </div>
+            <div id="underComposer">
+              <p id="status" role="status"></p>
+              <small id="charCount" hidden>0 / 12000</small>
+            </div>
+            <div id="starterActions">
+              <button type="button" data-template="silent"><svg class="ico i-power" aria-hidden="true"><use href="#i-power"></use></svg>上电无响应</button>
+              <button type="button" data-template="damage"><svg class="ico i-bolt" aria-hidden="true"><use href="#i-bolt"></use></svg>短路或发热</button>
+              <button type="button" data-template="design"><svg class="ico i-wave" aria-hidden="true"><use href="#i-wave"></use></svg>输出纹波异常</button>
+            </div>
           </div>
+          <p id="homeNote"><button type="button" id="tryDemo"><svg class="ico i-book" aria-hidden="true"><use href="#i-book"></use></svg>从模拟案例开始<svg class="ico i-arrow" aria-hidden="true"><use href="#i-arrow"></use></svg></button></p>
         </div>
-        <form id="form" novalidate>
-          <strong id="sourceBadge" class="notice" hidden>当前为模拟演示样例（synthetic）</strong>
-          <div>
-            <div class="row"><label for="description">故障描述与补测记录</label><small id="charCount">0 / 12000</small></div>
-            <textarea id="description" maxlength="12000" rows="5" placeholder="例如，V2.0 板上电后，3V3 测点只有 0.4 V。请补充板号、工况和预期读数。"></textarea>
+        <aside id="evidenceDrawer" aria-label="证据与实测" hidden>
+          <div class="drawerHead"><strong>证据与实测</strong><button type="button" id="closeEvidence" class="iconBtn" aria-label="收起证据面板"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+          <div class="drawerTabs">
+            <button type="button" id="filesTab" aria-controls="filePanel" aria-pressed="true">附件 <span id="fileCount">0</span></button>
+            <button type="button" id="readingsTab" aria-controls="readingPanel" aria-pressed="false">实测 <span id="measurementCount">0</span></button>
           </div>
-          <fieldset aria-label="实测与复测读数">
-            <details id="measurementEditor">
-              <summary>实测与复测读数 <span id="measurementCount">0</span></summary>
-              <div class="compactGrid">
-                <div id="checkLink" class="wide row" hidden>
-                  <span id="checkOrigin"></span>
-                  <button id="unlinkCheck" type="button" class="quiet">取消关联</button>
+          <div class="drawerScroll">
+            <fieldset id="readingPanel" hidden>
+              <details id="measurementEditor">
+                <summary>添加实测或复测读数</summary>
+                <div class="compactGrid">
+                  <div id="checkLink" class="wide row" hidden>
+                    <span id="checkOrigin"></span>
+                    <button id="unlinkCheck" type="button" class="quiet">取消关联</button>
+                  </div>
+                  <label>类型<select id="measurementKind">
+                    <option value="measured">实测读数</option><option value="retest">返修后复测</option>
+                  </select></label>
+                  <label>项目<select id="measurementMetric">
+                    <option value="voltage">电压</option><option value="resistance">阻值</option>
+                    <option value="current">电流</option><option value="continuity">通断</option>
+                    <option value="uart_config">接收端设置</option><option value="uart_rx">串口接收</option>
+                    <option value="sw_retest">软件受控复测</option><option value="other">其他备注</option>
+                  </select></label>
+                  <label class="wide">测点<input id="measurementPoint" maxlength="120" placeholder="例如 R7-1 / EN / I2C1 / RCC"></label>
+                  <label id="valueField">数值<input id="measurementValue" type="number" step="any" placeholder="输入读数"></label>
+                  <label id="unitField">单位<select id="measurementUnit"></select></label>
+                  <label class="wide" id="continuityField" hidden>通断结果<select id="continuityValue">
+                    <option value="">请选择</option><option>导通</option><option>开路</option>
+                  </select></label>
+                  <div id="uartFields" class="wide compactGrid" hidden>
+                    <label class="wide" id="rxField">接收字节（十六进制）<input id="rxHex" placeholder="55 55 55 55"></label>
+                    <label>接收波特率（可选）<input id="receiverBaud" type="number" min="1" max="4000000" step="1" placeholder="9600"></label>
+                    <label id="receiverField" hidden><input type="checkbox" id="onlyReceiverChanged"> 仅改接收端</label>
+                    <label class="wide" id="txBinding" hidden>绑定原始 TX 波形<select id="txCapture"></select></label>
+                  </div>
+                  <div id="swRetestFields" class="wide compactGrid" hidden>
+                    <label class="wide">单变量软件修改项<input id="swChangeSummary" maxlength="240" placeholder="例如仅将 HAL_I2C 地址改为 0x50<<1"></label>
+                    <label class="wide">复测观察结果（可选）<input id="swObservedResult" maxlength="240" placeholder="例如抓到 0x50 ACK 且读回正确 ID"></label>
+                    <label class="wide">绑定复测后波形（用于闭环确认）<select id="swRetestCapture"><option value="">不绑定（仅作待验证记录）</option></select></label>
+                    <label><input type="checkbox" id="swOnlyTargetChanged"> 仅改单一软件变量</label>
+                    <label><input type="checkbox" id="swRetestPassed"> 观察到现象恢复正常</label>
+                  </div>
+                  <label id="noteField" class="wide" hidden>备注<input id="measurementNote" maxlength="400">
+                    <small class="warning">自由备注不作为 confirmed 依据</small>
+                  </label>
+                  <label class="wide">工况<input id="measurementCondition" maxlength="160" placeholder="例如断电、限流 100 mA 上电"></label>
+                  <p class="wide error" id="measurementError" role="alert"></p>
+                  <button class="wide" type="button" id="addMeasurement">＋ 添加读数</button>
                 </div>
-                <label>类型<select id="measurementKind">
-                  <option value="measured">实测读数</option><option value="retest">返修后复测</option>
-                </select></label>
-                <label>项目<select id="measurementMetric">
-                  <option value="voltage">电压</option><option value="resistance">阻值</option>
-                  <option value="current">电流</option><option value="continuity">通断</option>
-                  <option value="uart_rx">串口接收</option><option value="sw_retest">软件受控复测</option><option value="other">其他备注</option>
-                </select></label>
-                <label class="wide">测点<input id="measurementPoint" maxlength="120" placeholder="例如 R7-1 / EN / I2C1 / RCC"></label>
-                <label id="valueField">数值<input id="measurementValue" type="number" step="any" placeholder="输入读数"></label>
-                <label id="unitField">单位<select id="measurementUnit"></select></label>
-                <label class="wide" id="continuityField" hidden>通断结果<select id="continuityValue">
-                  <option value="">请选择</option><option>导通</option><option>开路</option>
-                </select></label>
-                <div id="uartFields" class="wide compactGrid" hidden>
-                  <label class="wide">接收字节（十六进制）<input id="rxHex" placeholder="55 55 55 55"></label>
-                  <label>接收波特率（可选）<input id="receiverBaud" type="number" min="1" max="4000000" step="1" placeholder="9600"></label>
-                  <label id="receiverField" hidden><input type="checkbox" id="onlyReceiverChanged"> 仅改接收端</label>
+              </details>
+              <ul id="measurementList" aria-live="polite"></ul>
+            </fieldset>
+            <fieldset id="filePanel">
+              <div class="identityLine"><svg class="ico i-folder" aria-hidden="true"><use href="#i-folder"></use></svg><span id="identity">未载入工程</span></div>
+              <label id="boardField" hidden>诊断范围<select id="boardTarget"></select></label>
+              <div id="dropZone">
+                <svg class="ico i-upload" aria-hidden="true"><use href="#i-upload"></use></svg>
+                <strong>拖入证据文件</strong>
+                <div class="actions">
+                  <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.cpp,.hpp,.ino,.ld,.dts,.dtsi,.conf,.ini,.log,.jsonl,.crash,.dump,.map,.elf,.axf,.json,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
+                  <label class="pick">工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
                 </div>
-                <div id="swRetestFields" class="wide compactGrid" hidden>
-                  <label class="wide">单变量软件修改项<input id="swChangeSummary" maxlength="240" placeholder="例如仅将 HAL_I2C 地址改为 0x50<<1"></label>
-                  <label class="wide">复测观察结果（可选）<input id="swObservedResult" maxlength="240" placeholder="例如抓到 0x50 ACK 且读回正确 ID"></label>
-                  <label class="wide">绑定复测后波形（用于闭环确认）<select id="swRetestCapture"><option value="">不绑定（仅作待验证记录）</option></select></label>
-                  <label><input type="checkbox" id="swOnlyTargetChanged"> 仅改单一软件变量</label>
-                  <label><input type="checkbox" id="swRetestPassed"> 复测恢复正常</label>
-                </div>
-                <label id="noteField" class="wide" hidden>备注<input id="measurementNote" maxlength="400">
-                  <small class="warning">自由备注不作为 confirmed 依据</small>
-                </label>
-                <label class="wide">工况<input id="measurementCondition" maxlength="160" placeholder="例如断电、限流 100 mA 上电"></label>
-                <p class="wide error" id="measurementError" role="alert"></p>
-                <button class="wide" type="button" id="addMeasurement">＋ 添加读数</button>
               </div>
-            </details>
-            <ul id="measurementList" aria-live="polite"></ul>
-          </fieldset>
-          <fieldset>
-            <legend>证据附件 <span id="fileCount">0</span></legend>
-            <div id="dropZone">
-              <strong>拖入文件，或选择本地证据</strong>
-              <div class="actions">
-                <label class="pick">选择文件<input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.ioc,.c,.h,.cpp,.hpp,.ino,.ld,.dts,.dtsi,.conf,.ini,.log,.jsonl,.crash,.dump,.map,.json,.epro,.epro2,.eprj3,.esch2,.epcb2,.esym,.efoo,.zip"></label>
-                <label class="pick">工程文件夹<input id="folder" type="file" webkitdirectory multiple></label>
+              <div class="actions edaActions">
+                <button type="button" id="clientFromDrawer"><svg class="ico i-plug" aria-hidden="true"><use href="#i-plug"></use></svg>直连客户端</button>
+                <button type="button" id="disconnectClient" hidden>断开直连</button>
+                <button type="button" id="pair">扩展配对</button>
+                <a href="/board-agent.eext" download>下载扩展</a>
               </div>
-            </div>
-            <div class="row import">
-              <button type="button" id="pair">从 EDA 导入</button>
-              <a href="/board-agent.eext" download>下载 EDA 扩展 ↓</a>
-            </div>
-            <div id="pairInfo" hidden>
-              <small>在 EDA 的 Board Agent 菜单中选择「连接诊断台」</small>
-              <code id="pairCode"></code>
-              <div class="row"><button type="button" id="copyCode">复制连接码</button><span id="countdown"></span></div>
-            </div>
-            <p id="pairStatus" role="status"></p>
-            <ul id="filesList"></ul>
-            <details class="helpNote">
-              <summary>支持格式与隐私选项</summary>
-              <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV（DC/纹波/UART/I²C/SPI/PWM/复位/CAN/RS485/USB）、板照、PDF、多平台固件与链接脚本（.ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.conf）、运行日志/崩溃转储（.log/.jsonl/.crash/.dump/.snapshot.json，自动脱敏凭据）及 .map 符号表；每轮最多 48 MiB。</small>
-              <label class="hint"><input type="checkbox" id="memoryOnlySoftware"> 固件/运行日志仅内存分析（不落盘到本机会话目录）</label>
-            </details>
-          </fieldset>
-          <div class="reviewActions">
-            <p id="offlineWarning" class="notice" role="alert" hidden>当前将运行离线确定性模式，不对板照/PDF 图像做视觉识图；如需识图请点右上角配置在线模型。</p>
-            <div class="actions">
-              <button class="primary" type="submit" id="analyze">分析故障</button>
-              <button type="button" id="stopAnalysis" hidden>停止分析</button>
-            </div>
-            <p id="status" role="status"></p>
+              <div id="pairInfo" hidden>
+                <small>在 EDA 的 Board Agent 菜单中选择「连接诊断台」</small>
+                <code id="pairCode"></code>
+                <div class="row"><button type="button" id="copyCode">复制连接码</button><span id="countdown"></span></div>
+              </div>
+              <p id="pairStatus" role="status"></p>
+              <ul id="filesList"></ul>
+              <small class="hint" id="supportWarning" hidden></small>
+              <details class="helpNote">
+                <summary>证据格式与隐私</summary>
+                <small class="hint">支持嘉立创 EDA 工程、ZIP、示波器/逻辑分析仪原生 CSV（DC/纹波/UART/I²C/SPI/PWM/复位/CAN/RS485/USB）、板照、PDF、多平台固件与链接脚本（.ioc/.c/.h/.cpp/.hpp/.ino/.ld/.dts/.conf）、运行日志/崩溃转储（.log/.jsonl/.crash/.dump/.snapshot.json，自动脱敏凭据）及 .map 符号表、.elf / .axf 调试映像。每轮最多 48 MiB。上传异常快照和同一构建的调试映像，可查看 PC 对应的函数和源码行。</small>
+                <label class="hint"><input type="checkbox" id="memoryOnlySoftware"> 新增固件、调试映像和日志仅在内存中读取</label>
+                <small>勾选后不保存新上传的软件原文和代码片段，仍保留报告、文件名与判读数据。如需全程本地处理，请选择离线模式。</small>
+              </details>
+            </fieldset>
           </div>
-        </form>
-      </section>
-      <section class="panel findings">
-        <div class="panelhead">
-          <h2><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="15" rx="2"/><path d="M5 12h3l2-5 4 9 2-4h3M9 22h6"/></svg>诊断记录</h2>
-          <div class="actions"><button id="saveMd" hidden>导出 Markdown</button><button id="saveJson" hidden>导出 JSON 证据包</button></div>
-        </div>
-        <section id="tracePanel" hidden>
-          <details open><summary>Agent 推理轨迹</summary><ol id="trace"></ol></details>
-        </section>
-        <div id="history" aria-live="polite"></div>
-        <template id="standby">
-          <div class="standby">
-            <div class="screen" aria-hidden="true">
-              <div class="row"><span>STANDBY</span></div>
-              <svg viewBox="0 0 680 120" preserveAspectRatio="none">
-                <path class="axis" d="M0 60h680"/>
-                <path class="signal" d="M0 60h128l6-7 6 14 6-7h86l6-4 6 8 8-4h40l7-14 10 28 11-44 12 66 12-52 10 26 8-14 7 6h54l7-6 7 12 6-6h92l6-3 7 6 6-3h124"/>
-              </svg>
-            </div>
-            <h3>等待诊断</h3>
-            <p>添加故障描述或证据，开始第一轮分析。</p>
-          </div>
-        </template>
-      </section>
-    </div>
-  </main>
+        </aside>
+      </form>
+      <div id="dropMask" hidden><svg class="ico i-upload" aria-hidden="true"><use href="#i-upload"></use></svg>拖到此处，添加诊断证据</div>
+    </main>
+  </div>
+  <dialog id="exampleDialog" aria-labelledby="exampleTitle">
+    <div class="panelhead"><h2 id="exampleTitle">模拟案例库</h2><button type="button" data-close class="iconBtn" aria-label="关闭案例库"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+    <p class="hint">选择一个案例，逐轮查看波形、固件和复测结果。默认使用离线计算。</p>
+    <div id="standbySamples" aria-label="模拟案例库"></div>
+  </dialog>
   <dialog id="historyDialog" aria-labelledby="historyTitle">
-    <div class="panelhead"><h2 id="historyTitle">历史记录</h2><button type="button" id="closeHistory">关闭</button></div>
-    <p id="historyStatus" role="status"></p>
+    <div class="panelhead"><h2 id="historyTitle">搜索诊断</h2><button type="button" class="iconBtn" id="closeHistory" aria-label="关闭搜索"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+    <label class="searchLine"><svg class="ico i-search" aria-hidden="true"><use href="#i-search"></use></svg><input type="search" id="historyQuery" placeholder="搜索项目、诊断标题或结论" aria-label="搜索项目、诊断标题或结论" autocomplete="off" autofocus></label>
+    <p id="historyStatus" role="status" class="hint"></p>
     <div id="sessionList"></div>
   </dialog>
-  <dialog id="configDialog" aria-labelledby="configTitle">
-    <form method="dialog" id="configForm">
-      <div class="row">
-        <h2 id="configTitle">外接 API 与模型后端</h2>
-        <button type="button" id="closeConfig" class="quiet" aria-label="关闭">✕</button>
-      </div>
-      <label for="mode">后端模式</label>
-      <select id="mode">
-        <option value="auto">自动选择</option>
-        <option value="dsh">DeepSeek Harness</option>
-        <option value="openai_compat">OpenAI 兼容 API（外接）</option>
-        <option value="gemini">Gemini API（外接）</option>
-        <option value="offline">离线确定性模式</option>
-      </select>
-      <small id="autoHint">依次探测环境变量/已配外接 API（DSH → OpenAI 兼容 → Gemini），不可用时回退离线。</small>
-      <div id="openaiFields" hidden>
-        <div class="presetGroup">
-          <small>一键填充常用外接 API</small>
-          <div class="presets" id="apiPresets">
-            <button type="button" data-preset="deepseek">DeepSeek</button>
-            <button type="button" data-preset="dashscope">阿里云百炼</button>
-            <button type="button" data-preset="siliconflow">硅基流动</button>
-            <button type="button" data-preset="zhipu">智谱 GLM</button>
-            <button type="button" data-preset="openai">OpenAI</button>
-            <button type="button" data-preset="openrouter">OpenRouter</button>
-            <button type="button" data-preset="ollama">本地 Ollama</button>
-          </div>
-        </div>
-        <label for="apiBase">API Base（支持自动去除 /chat/completions 后缀）</label>
-        <input id="apiBase" placeholder="https://api.deepseek.com/v1" autocomplete="off">
-        <label for="apiKey">API Key</label>
-        <div class="secretRow">
-          <input id="apiKey" type="password" autocomplete="off" placeholder="sk-...">
-          <button type="button" class="toggleSecret" data-target="apiKey" aria-label="显示或隐藏密钥">显示</button>
-        </div>
-        <label for="apiModel">模型名</label>
-        <input id="apiModel" placeholder="deepseek-chat / qwen-vl-max / gpt-4o" autocomplete="off">
-      </div>
-      <div id="geminiFields" hidden>
-        <label for="geminiKey">Gemini API Key</label>
-        <div class="secretRow">
-          <input id="geminiKey" type="password" autocomplete="off" placeholder="AIza...">
-          <button type="button" class="toggleSecret" data-target="geminiKey" aria-label="显示或隐藏密钥">显示</button>
-        </div>
-        <label for="geminiModel">模型名</label>
-        <input id="geminiModel" value="gemini-2.5-flash" autocomplete="off">
-      </div>
-      <label class="rememberRow" id="rememberRow">
-        <input type="checkbox" id="rememberConfig">
-        <span>记住外接 API 配置到本机浏览器（刷新不丢失）</span>
-      </label>
-      <small id="configHint">未勾选时密钥仅驻留当前页面内存，刷新即清除；也支持在项目根目录 `.env` 中配置环境变量。</small>
-      <p id="configStatus" role="status"></p>
-      <div class="actions configFooter">
-        <button type="button" id="clearConfig" class="quiet" hidden>清除已保存</button>
-        <button type="button" id="testConfig">连通性测试</button>
-        <button type="submit" class="primary">保存并完成</button>
+  <dialog id="organizeDialog" aria-labelledby="organizeTitle">
+    <form id="organizeForm">
+      <div class="panelhead"><h2 id="organizeTitle">新建项目</h2><button type="button" data-close class="iconBtn" aria-label="关闭"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+      <label id="nameField"><span>项目名称</span><input id="organizeName" autocomplete="off" maxlength="64" placeholder="例如，电机控制板 Rev B"></label>
+      <label id="moveField" hidden>所属项目<select id="projectSelect"></select></label>
+      <label id="pinField" hidden><input id="pinSession" type="checkbox"> 置顶这条诊断</label>
+      <p id="organizeNote" class="hint"></p>
+      <p id="organizeError" role="alert" class="error"></p>
+      <div class="actions"><button id="dissolveProject" type="button" class="danger" hidden>移除项目</button><span class="grow"></span>
+        <button type="button" data-close>取消</button><button id="saveOrganization" type="submit" class="primary">创建</button>
       </div>
     </form>
   </dialog>
-  <dialog id="roiDialog" aria-labelledby="roiTitle">
-    <form method="dialog" id="roiForm">
-      <h2 id="roiTitle">框选 ROI</h2>
-      <small>在板照上拖动框选需放大的区域，按 Esc 放弃本次修改。</small>
-      <div class="roiStage">
-        <img id="roiImage" alt="板照预览" draggable="false">
-        <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true"><rect id="roiBox" visibility="hidden" vector-effect="non-scaling-stroke"/></svg>
-      </div>
+  <dialog id="switchDialog" aria-labelledby="switchTitle">
+    <div class="panelhead"><h2 id="switchTitle">选择项目</h2><button type="button" data-close class="iconBtn" aria-label="关闭"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+    <div id="switchList"></div>
+    <button type="button" id="switchCreate"><svg class="ico i-folderPlus" aria-hidden="true"><use href="#i-folderPlus"></use></svg>新建项目</button>
+  </dialog>
+  <dialog id="clientDialog" aria-labelledby="clientTitle">
+    <div class="row"><h2 id="clientTitle">直连嘉立创 EDA</h2>
+      <button type="button" id="closeClient" class="quiet" aria-label="关闭直连窗口">✕</button></div>
+    <label for="clientWindow">选择已打开的工程窗口</label>
+    <select id="clientWindow" disabled></select>
+    <p id="clientStatus" role="status" class="hint"></p>
+    <label class="hint"><input id="clientDemo" type="checkbox"> 教学或模拟工程，报告标记为模拟数据</label>
+    <p class="hint">读取当前板的原理图和 PCB，不改动设计。同步只在本机进行。选择在线模型后，点击「分析故障」才会把相关证据发给模型。</p>
+    <div class="actions"><button type="button" id="refreshClient">刷新</button>
+      <button type="button" id="syncClient" class="primary" disabled>同步当前板</button></div>
+  </dialog>
+  <dialog id="projectPicker" aria-labelledby="projectTitle">
+    <div class="row">
+      <h2 id="projectTitle">选择工程证据</h2>
+      <button type="button" id="cancelProject">取消</button>
+    </div>
+    <p id="projectInfo"></p>
+    <div id="projectTypes" class="actions" role="group" aria-label="按文件用途筛选"></div>
+    <input type="search" id="projectSearch" aria-label="筛选相对路径" placeholder="按文件名或目录筛选，例如 Core/Src">
+    <div class="row projectActions">
+      <small id="projectCount"></small>
       <div class="actions">
-        <button type="button" id="roiClear">清除框选</button>
-        <button type="button" id="roiCancel">取消</button>
-        <button type="submit" id="roiApply" class="primary" disabled>应用 ROI</button>
+        <button type="button" id="projectMark">选中筛选结果</button>
+        <button type="button" id="projectClear">取消筛选结果</button>
       </div>
-    </form>
+    </div>
+    <div id="projectFiles" role="group" aria-label="待选的工程文件"></div>
+    <div class="row projectPages">
+      <small id="projectPage"></small>
+      <div class="actions">
+        <button type="button" id="projectPrev">上一页</button>
+        <button type="button" id="projectNext">下一页</button>
+      </div>
+    </div>
+    <label id="groupFolderField" class="projectMemory" hidden><input type="checkbox" id="groupFolder"> <span id="groupFolderLabel"></span></label>
+    <label class="projectMemory"><input type="checkbox" id="projectRam"> 新增固件、调试映像和日志仅在内存中读取</label>
+    <small>复盘崩溃时请手动勾选同一构建的映像、日志与源码。在线模式可能将证据摘要或代码片段发给模型，需要本地处理时请选择离线模式。</small>
+    <div class="row projectFoot">
+      <strong id="projectStatus" role="status"></strong>
+      <button class="primary" type="button" id="addProject">加入诊断</button>
+    </div>
   </dialog>
-</body>
-</html>
+    <dialog id="configDialog" aria-labelledby="configTitle">
+      <form method="dialog" id="configForm">
+        <div class="row">
+          <h2 id="configTitle">模型设置</h2>
+          <button type="button" id="closeConfig" class="quiet" aria-label="关闭">✕</button>
+        </div>
+        <label for="mode">后端模式</label>
+        <select id="mode">
+          <option value="auto">自动选择</option>
+          <option value="claude_cli">本机 CLI 已配置的模型</option>
+          <option value="dsh">DeepSeek Harness</option>
+          <option value="openai_compat">OpenAI 兼容 API（外接）</option>
+          <option value="gemini">Gemini API（外接）</option>
+          <option value="offline">离线确定性模式</option>
+        </select>
+        <small id="autoHint">依次探测环境变量/已配外接 API（DSH → OpenAI 兼容 → Gemini），不可用时回退离线。</small>
+        <small id="cliHint" hidden>使用本机 Claude Code CLI 里已配置的模型和账号。无须在此填写密钥。文本证据和工具结果会交给该模型服务，可能产生费用。仅支持文本，请用「连通性测试」核实当前模型。</small>
+        <div id="openaiFields" hidden>
+          <div class="presetGroup">
+            <small>一键填充常用外接 API</small>
+            <div class="presets" id="apiPresets">
+              <button type="button" data-preset="deepseek">DeepSeek</button>
+              <button type="button" data-preset="dashscope">阿里云百炼</button>
+              <button type="button" data-preset="siliconflow">硅基流动</button>
+              <button type="button" data-preset="zhipu">智谱 GLM</button>
+              <button type="button" data-preset="openai">OpenAI</button>
+              <button type="button" data-preset="openrouter">OpenRouter</button>
+              <button type="button" data-preset="ollama">本地 Ollama</button>
+            </div>
+          </div>
+          <label for="apiBase">API Base（支持自动去除 /chat/completions 后缀）</label>
+          <input id="apiBase" placeholder="https://api.deepseek.com/v1" autocomplete="off">
+          <label for="apiKey">API Key</label>
+          <div class="secretRow">
+            <input id="apiKey" type="password" autocomplete="off" placeholder="sk-...">
+            <button type="button" class="toggleSecret" data-target="apiKey" aria-label="显示或隐藏密钥">显示</button>
+          </div>
+          <label for="apiModel">模型名</label>
+          <input id="apiModel" placeholder="deepseek-chat / qwen-vl-max / gpt-4o" autocomplete="off">
+        </div>
+        <div id="geminiFields" hidden>
+          <label for="geminiKey">Gemini API Key</label>
+          <div class="secretRow">
+            <input id="geminiKey" type="password" autocomplete="off" placeholder="AIza...">
+            <button type="button" class="toggleSecret" data-target="geminiKey" aria-label="显示或隐藏密钥">显示</button>
+          </div>
+          <label for="geminiModel">模型名</label>
+          <input id="geminiModel" value="gemini-2.5-flash" autocomplete="off">
+        </div>
+        <label class="rememberRow" id="rememberRow">
+          <input type="checkbox" id="rememberConfig">
+          <span id="rememberText">记住外接 API 配置到本机浏览器（刷新不丢失）</span>
+        </label>
+        <small id="configHint">未勾选时密钥仅驻留当前页面内存，刷新即清除；也支持在项目根目录 `.env` 中配置环境变量。</small>
+        <p id="configStatus" role="status"></p>
+        <div class="actions configFooter">
+          <button type="button" id="clearConfig" class="quiet" hidden>清除已保存</button>
+          <button type="button" id="testConfig">连通性测试</button>
+          <button type="submit" class="primary">保存并完成</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="roiDialog" aria-labelledby="roiTitle">
+      <form method="dialog" id="roiForm">
+        <h2 id="roiTitle">框选 ROI</h2>
+        <small>在板照上拖动框选需放大的区域，按 Esc 放弃本次修改。</small>
+        <div class="roiStage">
+          <img id="roiImage" alt="板照预览" draggable="false">
+          <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true"><rect id="roiBox" visibility="hidden" vector-effect="non-scaling-stroke"/></svg>
+        </div>
+        <div class="actions">
+          <button type="button" id="roiClear">清除框选</button>
+          <button type="button" id="roiCancel">取消</button>
+          <button type="submit" id="roiApply" class="primary" disabled>应用 ROI</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+  </html>

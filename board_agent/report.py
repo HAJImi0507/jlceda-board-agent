@@ -6,7 +6,13 @@ and then falls back to the deterministic evidence it already extracted.
 """
 from __future__ import annotations
 
+import json
 import re
+
+from .runtime import redact_sensitive_text
+
+from .insights import format_readings
+from .verification import measurement_conflict
 
 CATEGORIES = (
     "漏件", "虚焊", "设计缺陷", "引脚配置",
@@ -164,6 +170,9 @@ def _evidence_supports_hypothesis(location: dict, observation: str,
             elig_ev = set(elig.get("evidence_ids") or ())
             if not (elig_ev and elig_ev.issubset(cited)):
                 continue
+            if any(e not in measured_ids for e in elig_ev
+                   if evidence_context.get(e, {}).get("kind") in MEASURED_KINDS):
+                continue
             elig_target = str(elig.get("target") or "").strip()
             if elig_target:
                 target_ok = (
@@ -173,7 +182,7 @@ def _evidence_supports_hypothesis(location: dict, observation: str,
                 if not target_ok:
                     continue
             elig_facts = set(elig.get("fact_ids") or ())
-            if fact_ids and elig_facts and not (set(fact_ids) & elig_facts):
+            if elig_facts != set(fact_ids or ()) or not elig_facts:
                 continue
             return True, None
 
@@ -183,27 +192,15 @@ def _evidence_supports_hypothesis(location: dict, observation: str,
         return False, "软件根因确认必须匹配后端已验证的受控单变量复测闭环规则（含有效 rule_id、目标与绑定波形哈希）"
 
     hyp_domains = _hypothesis_domains(location, observation)
-    active_uart_csvs = {
-        eid: meta for eid, meta in evidence_context.items()
-        if isinstance(meta, dict) and meta.get("kind") == "csv" and "uart" in (meta.get("tasks") or ())
-    }
+    reason = measurement_conflict(location, observation, measured_ids, evidence_context, category)
+    if reason:
+        return False, reason
     saw_known_context = False
     for eid in measured_ids:
         meta = evidence_context.get(eid)
         if not isinstance(meta, dict):
             continue
         saw_known_context = True
-        if meta.get("kind") == "retest" and meta.get("metric") == "uart_rx":
-            if not (meta.get("has_receiver_baud") and meta.get("only_receiver_changed")):
-                continue
-            if not active_uart_csvs:
-                continue
-            bound_sha = meta.get("capture_sha256")
-            if bound_sha and not any(m.get("sha256") == bound_sha for m in active_uart_csvs.values()):
-                continue
-        if meta.get("kind") == "retest" and meta.get("metric") == "sw_retest":
-            # sw_retest alone without matching a backend eligible_confirmation cannot bypass confirmation gates.
-            continue
         ev_domains = _evidence_domains(meta)
         ev_targets = _evidence_targets(meta)
         target_hit = any(
@@ -345,6 +342,9 @@ def _check_location_consistency(location, field, ir):
 
     candidates = ir.find(ref) if ref else []
     if ref and not candidates:
+        refs = [r.strip() for r in re.split(r"[,，、/\s]+", ref) if r.strip()]
+        if 1 < len(refs) <= 12 and all(ir.find(r) for r in refs):
+            raise ReportError(f"{field}.ref 仅允许一个位号。{ref} 分别存在，请选一个主位号，其他写入 label")
         raise ReportError(f"{field}.ref 声称的位号 {ref} 不在本轮工程中")
     if document_uuid:
         candidates = [c for c in candidates if c.document_uuid == document_uuid]
@@ -480,6 +480,12 @@ def validate(report, evidence_ids, ir=None, evidence_kinds=None,
                 unknown_facts = [fid for fid in fact_ids if fid not in known_facts]
                 if unknown_facts:
                     raise ReportError(f"{field}.fact_ids 包含未经后端工具产出的事实编号：{unknown_facts}")
+                sources = (evidence_context.get("__meta__") or {}).get("fact_sources") or {}
+                for fid in fact_ids:
+                    if not set(sources.get(fid) or ()).issubset(evidence):
+                        raise ReportError(f"{field} 未引用事实 {fid} 的全部来源证据")
+        if any(loc.get("evidence_id") not in evidence for loc in location.get("software", ())):
+            raise ReportError(f"{field} 软件定位的来源文件必须列入证据")
         if status == "confirmed":
             measured = []
             for e in evidence:
@@ -555,8 +561,8 @@ def validate(report, evidence_ids, ir=None, evidence_kinds=None,
     if conclusion == "confirmed" and not any(h["status"] == "confirmed"
                                              for h in cleaned_h):
         conclusion = "hypothesis"
-        if not summary.startswith("【待验证】"):
-            summary = "【待验证】" + summary
+        summary = "【待验证】当前证据不足以确认根因，请按下方步骤复测。"
+
         warnings.append("没有任何候选通过 confirmed 校验，顶层 conclusion_status "
                         "已同步降级为 hypothesis。")
 
@@ -573,19 +579,122 @@ STATUS_LABELS = {"confirmed": "已验证结论", "hypothesis": "待验证假设"
                  "ruled_out": "已排除", "out_of_scope": "超出范围"}
 
 
+def _plain(value):
+    """Render untrusted names and observations as text, never embedded HTML or images."""
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, str):
+        s = " ".join(redact_sensitive_text(value)[0].splitlines())
+        return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("[", "&#91;").replace("]", "&#93;").replace("`", "&#96;"))
+    return value
+
+
+def _label(report):
+    view = report.get("diagnostic") or {}
+    if view.get("controlled_retest"):
+        return "模拟受控复测通过" if view.get("source") == "synthetic" else "受控复测通过"
+    if view.get("observation_only"):
+        return "读数已核对，根因待验证"
+    return STATUS_LABELS.get(report["conclusion_status"], report["conclusion_status"])
+
+
+def session_markdown(state):
+    """Rebuild the history from saved reports. E-numbers are local to a round."""
+    rounds = [item for item in state.get("rounds", ()) if item.get("report")]
+    if not rounds:
+        raise ValueError("当前会话没有已完成的诊断轮次")
+    lines = ["# 首板故障诊断历程", ""]
+    if state.get("source") == "synthetic":
+        lines.extend(["> 模拟数据，仅供流程演示，不代表实板验收结果。", ""])
+    lines += [f"共 {len(rounds)} 轮。按时间先后排列，以最后一轮的有效证据为准。",
+              "证据编号仅在对应轮次内有效。跨轮次可通过文件 SHA-256 和测量编号核对来源。",
+              "", "## 结论演变", ""]
+    for item in rounds:
+        report = item["report"]
+        title = (report.get("diagnostic") or {}).get("title") or report["summary"]
+        lines.append(f"- 第 {item['round']} 轮 · {_label(report)} · {_plain(title)}")
+    for item in rounds:
+        lines += ["", "---", "", f"## 第 {item['round']} 轮", ""]
+        if item.get("description"):
+            lines += ["**本轮记录**　" + _plain(item["description"]), ""]
+        body = markdown(item["report"], item.get("evidence"), item.get("warnings"))
+        for line in body.splitlines()[2:]:
+            lines.append("#" + line if line.startswith("##") else line)
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def markdown(report, evidence_cards=None, warnings=None):
     """Render a validated report as a Markdown engineering report."""
+    report = _plain(report)
+    evidence_cards, warnings = _plain(evidence_cards), _plain(warnings)
     trace = report.get("model_trace") or {}
-    lines = ["# 首板故障联合诊断报告", "",
-             f"结论状态：**{STATUS_LABELS.get(report['conclusion_status'], report['conclusion_status'])}**",
-             "", report["summary"], ""]
+    view = report.get("diagnostic") or {}
+    lines = ["# 首板故障联合诊断报告", ""]
+    if view.get("source") == "synthetic":
+        lines += ["> 模拟数据 · 仅用于复算诊断流程，不能作为实板验收记录。", ""]
+    if view.get("title"):
+        lines += ["## " + view["title"], ""]
+    if view.get("board"):
+        lines += [f"目标板号：{view['board']}", ""]
+    label = _label(report)
+    summary = report["summary"]
+    if trace.get("mode") == "offline":
+        summary = re.sub(r"^【[^】]+】", "", summary)
+    lines += [f"结论状态：**{label}**", "", summary, ""]
+    change = view.get("changes")
+    if change:
+        lines += [f"### 相比第 {change['previous_round']} 轮", ""]
+        for key, name in (("added", "新增"), ("removed", "移除"), ("settings_changed", "条件变化")):
+            if change[key]:
+                lines.append(f"- {name}：{'、'.join(change[key])}")
+        if change["board_changed"]:
+            lines.append("- 已切换目标板，前一轮结论不能直接沿用。")
+        lines += [f"- 状态：{STATUS_LABELS.get(change['previous_status'], '待核对')} → {label}", ""]
+    if view.get("crash_sites"):
+        lines += ["### 崩溃地址定位", ""]
+        for site in view["crash_sites"]:
+            evidence = [site["runtime_id"], site["map_evidence_id"]]
+            if site.get("source_id"):
+                evidence.append(site["source_id"])
+            matched = "构建编号匹配" if site.get("build_id_match") else "构建版本待核对"
+            dest = (f"{site['source_file']}:{site['line']}" if site.get("line") else "仅定位到函数")
+            lines.append(f"- {' / '.join(evidence)} · {site['role']} {site['address']} → "
+                         f"{site['symbol']}{site['offset_hex']} · {dest} · {matched}")
+        lines += ["", "地址来自异常现场。行号取自编译映像的调试行表，返回地址不等同于触发异常的指令。", ""]
+    if view.get("signals"):
+        lines += ["### 波形读数", ""]
+        for wave in view["signals"]:
+            window = wave.get("selected_window")
+            interval = f"{window[0]:g} ～ {window[1]:g} {wave['time_unit']} · " if window else ""
+            lines.append(f"- {wave['id']} · {wave['name']} · {wave['task'].upper()} · "
+                         f"{interval}{wave['samples']} 点 · {format_readings(wave['readings'])}")
+        lines.append("")
+    for timing in view.get("timelines", ()):
+        lines += [f"### 复位时序 · {timing['wave_id']}", ""]
+        if "log_id" in timing:
+            lines.append(f"日志 {timing['log_id']} 平移 {timing['offset_ms']:+g} ms，"
+                         f"允许延迟 {timing['max_delay_ms']:g} ms，匹配 {timing['matched']}/{timing['count']}。")
+        lines += [timing["note"], ""]
+        for event in timing["events"]:
+            end = "窗口结束时未释放" if event["clipped_end"] else f"{event['end_ms']:g} ms 释放"
+            details = [f"{event['start_ms']:g} ms 低电平", end]
+            if "rail_min_V" in event:
+                details.append(f"邻域最低 {event['rail_min_V']:g} V")
+            if "dip_delta_ms" in event:
+                details.append(f"首个低压采样相对复位 {event['dip_delta_ms']:+g} ms")
+            if "boot_line" in event:
+                details.append(f"启动日志 L{event['boot_line']}，对齐 {event['boot_ms']:g} ms，延迟 {event['delay_ms']:g} ms")
+            elif timing.get("log_id"):
+                details.append(event.get("reason", "未匹配"))
+            lines.append("- " + " · ".join(details))
+        lines.append("")
+    if report["checks"]:
+        lines += [f"**优先检查**　{report['checks'][0]['instruction']}", ""]
     lines += [f"- 后端：{trace.get('provider', 'unknown')} / {trace.get('model', 'unknown')}"
               f"（{trace.get('mode', 'unknown')}）"]
-    if trace.get("tool_calls"):
-        lines.append("- 工具调用轨迹：")
-        for step in trace["tool_calls"]:
-            lines.append(f"  - {step.get('step')} · {step.get('tool')} · "
-                         f"{step.get('summary', '')}")
     lines.append("")
     if report["hypotheses"]:
         lines += ["## 候选原因", ""]
@@ -595,6 +704,10 @@ def markdown(report, evidence_cards=None, warnings=None):
                          f"（{STATUS_LABELS.get(item['status'], item['status'])}，"
                          f"置信度 {item['confidence']}）")
             sw_locs = location.get("software") or []
+            if item.get("rule_id"):
+                lines.append(f"- 判读规则：{item['rule_id']} · {'、'.join(item.get('fact_ids') or [])}")
+            if location.get("net"):
+                lines.append(f"- PCB 网络：{location['net']}")
             if sw_locs:
                 sw_parts = []
                 for s in sw_locs:
@@ -604,19 +717,12 @@ def markdown(report, evidence_cards=None, warnings=None):
                     fname = s.get("file") or s["evidence_id"]
                     sw_parts.append(f"{fname}:{ln}" + (f"（{extra}）" if extra else ""))
                 lines += ["", f"- 软件定位：{'；'.join(sw_parts)}"]
-                lines += [f"- 观察：{item['observation']}",
-                          f"- 证据：{'、'.join(item['evidence'])}",
-                          f"- 反证：{item['counter_evidence']}",
-                          f"- 本板处理：{item['repair']}",
-                          f"- 下版对策：{item['revision']}",
-                          f"- 复测验收：{item['verify']}", ""]
-            else:
-                lines += ["", f"- 观察：{item['observation']}",
-                          f"- 证据：{'、'.join(item['evidence'])}",
-                          f"- 反证：{item['counter_evidence']}",
-                          f"- 本板处理：{item['repair']}",
-                          f"- 下版对策：{item['revision']}",
-                          f"- 复测验收：{item['verify']}", ""]
+            lines += ["", f"- 观察：{item['observation']}",
+                      f"- 证据：{'、'.join(item['evidence'])}",
+                      f"- 反证：{item['counter_evidence']}",
+                      f"- 本板处理：{item['repair']}",
+                      f"- 下版对策：{item['revision']}",
+                      f"- 复测验收：{item['verify']}", ""]
     lines += ["## 下一步检查", ""]
     for check in report["checks"]:
         lines += [f"### {check['id']}", "", f"- 操作：{check['instruction']}",
@@ -626,11 +732,30 @@ def markdown(report, evidence_cards=None, warnings=None):
     if report["out_of_scope_notes"]:
         lines += ["## 超出当前材料可确认范围", ""]
         lines += [f"- {note}" for note in report["out_of_scope_notes"]] + [""]
+    if view.get("facts"):
+        lines += ["## 规则引用的事实", ""]
+        for fact in view["facts"]:
+            value = fact.get("value", "")
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
+            lines.append(f"- {fact['fact_id']} · {'、'.join(fact.get('evidence_ids', []))} · "
+                         f"{fact['type']} · {value} {fact.get('unit', '')}".rstrip())
+        lines.append("")
+    if trace.get("tool_calls"):
+        lines += ["## 工具记录", ""]
+        for number, step in enumerate(trace["tool_calls"], 1):
+            source = "本机预检" if step.get("provider") == "offline" else "模型请求"
+            if step.get("ok") is False:
+                source += "（失败）"
+            lines.append(f"- {number} · {source} · {step.get('tool')} · {step.get('summary', '')}")
+        lines.append("")
     if evidence_cards:
         lines += ["## 证据索引", ""]
         for card in evidence_cards:
             suffix = f" · SHA-256 {card['sha256']}" if card.get("sha256") else ""
-            lines.append(f"- {card['id']} · {card['name']}{suffix}")
+            mid = f" · {card['measurement_id']}" if card.get("measurement_id") else ""
+            stale = " · 已失效" if card.get("stale") else ""
+            lines.append(f"- {card['id']}{mid} · {card['name']}{stale}{suffix}")
         lines.append("")
     if warnings:
         lines += ["## 读取范围与告警", ""] + [f"- {w}" for w in warnings] + [""]
