@@ -1,12 +1,45 @@
 # 首板故障反推与软硬物理联合诊断 Agent（Board Agent）
 
+[![Release](https://img.shields.io/badge/Release-v2.7.0-4be3b5?style=flat-square)](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0)
+[![Tests](https://img.shields.io/badge/Tests-370%20Passing-2ea44f?style=flat-square)](#验收对照表对照立项目标)
+[![JLCEDA](https://img.shields.io/badge/JLCEDA%20Pro-%3E%3D4.1.0-1f6feb?style=flat-square)](#接入嘉立创-eda)
+[![Offline](https://img.shields.io/badge/Mode-纯本地离线可用-blueviolet?style=flat-square)](#模型接入与兼容性验证记录)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+
 > **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目（Codex × Gemini 联合打磨）
 >
-> **[▶ 观看 2 分钟演示视频（B站）](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[最新发布 v2.7.0](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](docs/立项方案.md)** ｜ **[MIT License](LICENSE)**
+> **[⬇ 下载 Windows 便携版 & EDA 插件（v2.7.0）](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0)** ｜ **[▶ B站演示视频](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](docs/立项方案.md)**
 
-板子打回来不工作——**串口明明配了 115200 却全是乱码？I²C 读传感器返回 NACK 或总线锁死？Buck 输出没电或纹波飙高？**
+**大家都在用 AI 画 PCB，那板子打回来上电不工作、串口乱码、莫名重启怎么办？**  
+把 **嘉立创 EDA 工程** + **示波器/逻辑分析仪原生 CSV** + **固件源码 / `.elf` / 崩溃快照** 丢进 Board Agent，它会按证据逐轮排查、拒绝无依据瞎确诊，并支持**直连嘉立创 EDA 客户端一键反向高亮定位到原理图 / PCB 具体器件**。
 
-直接把 **嘉立创 EDA 专业版工程（`.epro`/`.epro2`/`.eprj3`/`.esch2`/`.epcb2`）** + **主流示波器/逻辑分析仪原生 CSV（Rigol / Siglent / Tektronix / Keysight / Saleae / PulseView）** + **板照 / 多平台固件与链接脚本（STM32 HAL/LL / ESP32 ESP-IDF / Arduino / Zephyr `.ioc/.c/.h/.ino/.ld/.dts/.conf`） / 运行日志与崩溃转储（`.log/.jsonl/.crash/.dump/.snapshot.json/.map/.elf/.axf`）** 拖进 Board Agent，它会自主调用 **9 个严格只读的确定性软硬联合工具与 92 类故障知识库** 反推漏件、虚焊、上升时间过慢、引脚/时钟/地址移位、看门狗 vs 欠压、HardFault/ESP32 RISC-V Panic/RTOS 栈溢出、ESP32 Strapping 脚冲突、Bootloader VTOR 偏移与 CAN/RS485/USB 软硬错配，给出带 SHA-256 证据索引、严格区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的报告，并支持一键**反向高亮定位回嘉立创 EDA**。内置 3 个可离线复算的模拟验证案例（A/B/C）与 6 个软硬联合验证案例（D/E/F1/F2/G/H），无需 API Key 即可开箱体验。
+<p align="center">
+  <img src="docs/images/eda-highlight-demo.gif" alt="直连嘉立创 EDA 专业版双向高亮原理图与 PCB 实机演示" width="760" />
+  <br />
+  <sub>实机直连嘉立创 EDA 专业版 V4.1.123：全板同步 → 原理图 750% 定位 U3 → PCB 1600% 高亮 U3 → 跨元件锁定 Q2</sub>
+</p>
+
+### ⚡ 30 秒开箱体验（免配 Python / 免 API Key）
+
+1. **下载解压**：前往 [Releases v2.7.0](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0) 下载 `BoardAgent-v2.7.0-win64.zip` 完整解压（保留同级 `_internal` 目录），双击 **`BoardAgent.exe`** 即可自动打开本地诊断台；或克隆源码双击 [启动诊断台.bat](启动诊断台.bat)。
+2. **体验内置 10 大案例**：点左侧「案例库」，推荐先试 **F2 · 看门狗复测打假**、**I · 崩溃地址穿透 ELF 定位源码第 8 行** 或 **D · I²C 无应答**（默认纯本地离线复算，保密图纸不外传）。
+3. **直连嘉立创 EDA**：在嘉立创 EDA 专业版打开工程后，在输入框点「连接 EDA → 同步当前板」，分析完成即可点「在嘉立创 EDA 中定位高亮」。
+
+### 📸 界面与核心能力一览
+
+| 现代 AI 项目工作台（明暗双主题 + 多项目侧栏） |
+| :---: |
+| ![Board Agent 2.7 明暗双主题工作台](docs/images/workbench-dual-theme.png) |
+
+| 防幻觉采样密度拒判（案例 F2：500 ms 驳回 → 5 ms 通过） | 仅凭死机地址穿透 ELF 追到源码第 8 行（案例 I） |
+| :---: | :---: |
+| ![案例 F2 采样过疏拒判与高密复测通过对比](docs/images/case-f2-retest-contrast.png) | ![案例 I PC=0x0800401A 穿透 ELF 定位 pulse.c 第 8 行](docs/images/case-i-elf-source.png) |
+
+---
+
+## 技术架构与支持范围
+
+直接把 **嘉立创 EDA 专业版工程（`.epro`/`.epro2`/`.eprj3`/`.esch2`/`.epcb2`）** + **主流示波器/逻辑分析仪原生 CSV（Rigol / Siglent / Tektronix / Keysight / Saleae / PulseView）** + **板照 / 多平台固件与链接脚本（STM32 HAL/LL / ESP32 ESP-IDF / Arduino / Zephyr `.ioc/.c/.h/.ino/.ld/.dts/.conf`） / 运行日志与崩溃转储（`.log/.jsonl/.crash/.dump/.snapshot.json/.map/.elf/.axf`）** 拖进 Board Agent，它会自主调用 **9 个严格只读的确定性软硬联合工具与 92 类故障知识库** 反推漏件、虚焊、上升时间过慢、引脚/时钟/地址移位、看门狗 vs 欠压、HardFault/ESP32 RISC-V Panic/RTOS 栈溢出、ESP32 Strapping 脚冲突、Bootloader VTOR 偏移与 CAN/RS485/USB 软硬错配，给出带 SHA-256 证据索引、严格区分「已验证结论 / 待验证假设 / 已排除 / 超出范围」的报告，并支持一键**反向高亮定位回嘉立创 EDA**。内置 10 个可离线复算的模拟验证案例（A/B/C/D/E/F1/F2/G/H/I，共 21 轮），无需 API Key 即可开箱体验。
 
 一核四端：CLI、`/examples` 示例页、首页自由上传与标准 **MCP Server**（`python -X utf8 -m board_agent.mcp_server`）共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
 CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
