@@ -76,6 +76,10 @@ def build(destination):
         include_notices(folder)
         shutil.copy2(ROOT / "board_agent/bundled/board-agent.eext", folder / "board-agent.eext")
         shutil.copy2(ROOT / "docs/便携版使用说明.md", folder / "使用说明.md")
+        shutil.copy2(ROOT / "docs/首板实测与返修-2.8.md", folder / "首板实测与返修-2.8.md")
+        shutil.copy2(ROOT / "docs/证据体检与盲测回放-2.9.md", folder / "证据体检与盲测回放-2.9.md")
+        subprocess.run([str(folder / "BoardAgent.exe"), "--blind", "--seed", "20261228"],
+                       cwd=folder, stdout=subprocess.DEVNULL, check=True, timeout=120)
         subprocess.run([str(folder / "BoardAgent.exe"), "--self-test"], cwd=folder,
                        check=True, timeout=180)
         folder.rename(destination)

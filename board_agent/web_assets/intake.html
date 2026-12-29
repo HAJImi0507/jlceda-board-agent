@@ -7,11 +7,21 @@
   <title>Board Agent · 首板联合诊断</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%235de3b9'/%3E%3Cpath d='M4 19h7l4-10 6 18 4-12 2 4h5' stroke='%23141619' stroke-width='3' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/intake.css">
+  <link rel="stylesheet" href="/comparison.css">
   <script src="/workspace.js" defer></script>
+  <script src="/field.js" defer></script>
+  <script src="/guidance.js" defer></script>
+  <script src="/repairs.js" defer></script>
+  <script src="/comparison.js" defer></script>
+  <link rel="stylesheet" href="/inspection.css">
+  <script src="/inspection.js" defer></script>
+  <script src="/blind.js" defer></script>
   <script src="/intake.js" defer></script>
 </head>
 <body class="workbench">
   <svg aria-hidden="true" class="vectorLibrary" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.5 20 6v5c0 5-3.7 8.8-8 10.5C7.7 19.8 4 16 4 11V6Z M8.5 11.5 11 14l4.8-5"/></symbol>
+    <symbol id="i-replay" viewBox="0 0 24 24"><path d="M4 4v5h5M4 9a8.6 8.6 0 1 1 .1 6M10 8.6 15.2 12 10 15.4Z"/></symbol>
     <symbol id="i-panel" viewBox="0 0 24 24"><path d="M4 4h16a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 4 4ZM9 4v16"/></symbol>
     <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 4h16a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 4 4ZM15 4v16"/></symbol>
     <symbol id="i-compose" viewBox="0 0 24 24"><path d="M13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-8M10 14l.5-3L18 3.5a2 2 0 1 1 3 3L13.5 14l-3.5.5"/></symbol>
@@ -74,6 +84,8 @@
         <div id="starterTree"></div>
       </div>
       <nav class="toolsNav" aria-label="工具与设置">
+        <button type="button" class="navRow" id="openBlind" aria-haspopup="dialog"><svg class="ico" aria-hidden="true"><use href="#i-replay"></use></svg>盲测与回放</button>
+        <button type="button" class="navRow" id="openComparison"><svg class="ico i-wave" aria-hidden="true"><use href="#i-wave"></use></svg>波形对比</button>
         <a class="navRow" href="/examples" target="_blank" rel="noopener" title="在新标签页打开波形实验台" id="waveLab"><svg class="ico i-scope" aria-hidden="true"><use href="#i-scope"></use></svg>波形实验台</a>
         <button type="button" id="sidebarClient" class="navRow"><svg class="ico i-plug" aria-hidden="true"><use href="#i-plug"></use></svg>嘉立创 EDA<span class="connection" id="connection">未连接</span></button>
         <button type="button" id="sidebarConfig" class="navRow"><svg class="ico i-sliders" aria-hidden="true"><use href="#i-sliders"></use></svg>模型设置<span id="sideModel"></span></button>
@@ -162,6 +174,7 @@
                   </div>
                 </details>
                 <button type="button" id="addReading" class="toolBtn" aria-label="实测读数" title="添加实测或复测读数"><svg class="ico i-gauge" aria-hidden="true"><use href="#i-gauge"></use></svg><span>实测</span></button>
+                <button type="button" id="openInspection" class="toolBtn" aria-label="证据体检与模型范围" title="证据体检与模型范围" aria-haspopup="dialog"><svg class="ico" aria-hidden="true"><use href="#i-shield"></use></svg><span>体检</span></button>
                 <button type="button" id="openClient" class="toolBtn" aria-label="直连客户端" title="直连嘉立创 EDA 客户端"><svg class="ico i-chip" aria-hidden="true"><use href="#i-chip"></use></svg><span>连接 EDA</span></button>
                 <details class="popup" id="quickMenu">
                   <summary class="toolBtn" title="故障描述模板" aria-label="故障描述模板"><svg class="ico i-note" aria-hidden="true"><use href="#i-note"></use></svg><span>模板</span></summary>
@@ -197,8 +210,42 @@
           <div class="drawerTabs">
             <button type="button" id="filesTab" aria-controls="filePanel" aria-pressed="true">附件 <span id="fileCount">0</span></button>
             <button type="button" id="readingsTab" aria-controls="readingPanel" aria-pressed="false">实测 <span id="measurementCount">0</span></button>
+            <button type="button" id="repairTab" aria-controls="repairPanel" aria-pressed="false">返修</button>
+            <button type="button" id="guideTab" aria-controls="guidePanel" aria-pressed="false" hidden>排查</button>
           </div>
           <div class="drawerScroll">
+            <fieldset id="repairPanel" hidden>
+              <div class="row guideTop"><strong id="ledgerTitle">实物板档案</strong>
+                <button type="button" class="quiet" id="reloadBoard">刷新</button></div>
+              <label class="stackLabel">实物板编号<select id="specimen"><option value="">暂不绑定</option></select></label>
+              <small id="specimenNote">同一设计的不同样板请分别建档。</small>
+              <details id="newSpecimen"><summary>＋ 新建档案</summary>
+                <div class="row"><input id="specimenName" aria-label="样板名称与编号" maxlength="64" autocomplete="off" placeholder="例如 Rev A · 样板 01">
+                  <button id="createSpecimen" type="button">建档</button></div>
+              </details>
+              <p class="error" role="status" id="repairMessage"></p>
+              <div id="boardInfo" hidden>
+                <div id="boardCard"></div>
+                <details id="repairEditor"><summary>＋ 登记改动</summary>
+                  <div class="compactGrid">
+                    <label>类型<select id="repairKind">
+                      <option value="replace">换件</option><option value="remove">拆件</option>
+                      <option value="jumper">飞线</option><option value="firmware">固件</option><option value="other">其他</option>
+                    </select></label>
+                    <label>位号或位置<input id="repairTarget" maxlength="64" placeholder="R10"></label>
+                    <label class="wide">改前<input id="repairBefore" maxlength="160" placeholder="100 kΩ"></label>
+                    <label class="wide">改后<input id="repairAfter" maxlength="240" placeholder="10 kΩ"></label>
+                    <label class="wide">备注（仅本机）<textarea id="repairNote" maxlength="320" rows="2" placeholder="原因、批次或复核条件"></textarea></label>
+                    <div class="row wide"><button id="addPlan" type="button">存为建议</button><button id="addApplied" type="button" class="primary">登记已实施</button></div>
+                  </div>
+                </details>
+                <div class="row boardExports"><button type="button" id="boardCsv">改版清单 CSV</button>
+                  <button type="button" id="boardLog">完整记录 MD</button></div>
+                <div id="repairList"></div>
+              </div>
+              <small>登记仅保存在本机。分析时会引用已实施的改动，原工程保持不变。人工复核只记录你的判断。</small>
+            </fieldset>
+            <fieldset id="guidePanel" hidden></fieldset>
             <fieldset id="readingPanel" hidden>
               <details id="measurementEditor">
                 <summary>添加实测或复测读数</summary>
@@ -238,6 +285,18 @@
                   <label id="noteField" class="wide" hidden>备注<input id="measurementNote" maxlength="400">
                     <small class="warning">自由备注不作为 confirmed 依据</small>
                   </label>
+                  <details class="wide" id="referenceRange">
+                    <summary>参考范围（可选）</summary>
+                    <div class="compactGrid">
+                      <label>下限<input type="number" step="any" id="refLow"></label>
+                      <label>上限<input type="number" step="any" id="refHigh"></label>
+                    </div>
+                    <small id="refUnit"></small>
+                  </details>
+                  <label class="wide" id="checkDecision" hidden>本次观察
+                    <select id="checkAnswer"><option value="">待判断</option><option value="yes">符合“若成立”</option><option value="no">符合“若不成立”</option></select>
+                  </label>
+                  <div id="liveReading" class="wide" role="status" hidden></div>
                   <label class="wide">工况<input id="measurementCondition" maxlength="160" placeholder="例如断电、限流 100 mA 上电"></label>
                   <p class="wide error" id="measurementError" role="alert"></p>
                   <button class="wide" type="button" id="addMeasurement">＋ 添加读数</button>
@@ -283,6 +342,94 @@
       <div id="dropMask" hidden><svg class="ico i-upload" aria-hidden="true"><use href="#i-upload"></use></svg>拖到此处，添加诊断证据</div>
     </main>
   </div>
+  <dialog id="blindDialog" class="labDialog" aria-labelledby="blindTitle">
+    <div class="labHead">
+      <span class="labGlyph"><svg class="ico" aria-hidden="true"><use href="#i-replay"></use></svg></span>
+      <div><h2 id="blindTitle">盲测与回放</h2><small>本机运行 · 不调用模型，不写入项目</small></div>
+      <button type="button" class="iconBtn" data-close aria-label="关闭盲测与回放"><svg class="ico" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div class="labNav">
+      <div class="labSwitch" role="group" aria-label="选择回放模式">
+        <button type="button" id="blindTab" aria-pressed="true">模拟盲测</button>
+        <button type="button" id="replayTab" aria-pressed="false">诊断回放</button>
+      </div>
+      <div id="blindActions">
+        <label for="blindSeed">题组编号</label>
+        <input id="blindSeed" inputmode="numeric" maxlength="10" placeholder="随机" autocomplete="off">
+        <button type="button" class="primary" id="blindRun">开始盲测</button>
+      </div>
+      <select id="replaySelect" aria-label="选择诊断记录" hidden></select>
+    </div>
+    <div id="blindStats"></div>
+    <div id="labBody"></div>
+    <div class="labFoot">
+      <span id="blindStatus" role="status"></span>
+      <button type="button" id="blindFailures" hidden aria-pressed="false">只看未通过</button>
+      <button type="button" id="blindExport" hidden>导出盲测报告</button>
+    </div>
+  </dialog>
+
+  <dialog id="inspectionDialog" aria-labelledby="inspectionTitle" class="labDialog">
+    <div class="labHead">
+      <span class="labGlyph"><svg class="ico" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+      <div><h2 id="inspectionTitle">证据体检</h2><small id="inspectionSub"></small></div>
+      <button type="button" data-close class="iconBtn" aria-label="关闭体检"><svg class="ico" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div id="inspectionContent" class="inspectColumns">
+      <section id="inspectionHealth" aria-label="材料检查"></section>
+      <section id="inspectionScope" aria-label="模型可见范围"></section>
+    </div>
+    <div class="labFoot">
+      <span role="status" id="inspectionCount"></span>
+      <button type="button" id="inspectionBack" data-close>返回修改</button>
+      <button type="button" id="inspectionOffline">仅本机分析</button>
+      <button type="button" id="inspectionConfirm" class="primary"></button>
+    </div>
+  </dialog>
+
+  <dialog id="compareDialog" aria-labelledby="compareTitle">
+    <div class="panelhead">
+      <div class="row cmpIdentity"><svg class="ico i-wave" aria-hidden="true"><use href="#i-wave"></use></svg>
+        <h2 id="compareTitle">波形对比</h2><span>本机复算</span></div>
+      <button type="button" data-close class="iconBtn" aria-label="关闭波形对比" id="closeComparison"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <div class="cmpBody">
+      <div class="cmpTools">
+        <div class="cmpGroup"><select id="comparePurpose" aria-label="比较用途"><option value="neutral">任意两次采集</option><option value="repair">返修前后</option><option value="boards">良板与故障板</option></select>
+          <button type="button" id="swapWaves">交换 A / B</button>
+          <button type="button" id="cmpImport" title="选择两份含单位的 CSV，仅用于本次比较">打开两份 CSV</button>
+          <input id="cmpPair" type="file" multiple accept=".csv" hidden></div>
+        <div class="cmpGroup">
+          <button type="button" id="savePlot" disabled>保存图形</button>
+          <button type="button" id="saveComparison" disabled>导出对比报告</button></div>
+      </div>
+      <div id="waveSources"></div>
+      <div id="compareMessage" role="status"></div>
+      <div id="compareResults" hidden>
+        <div class="cmpTools">
+          <div class="cmpGroup segmented">
+            <button type="button" id="cmpOverlay" aria-pressed="true">叠加</button>
+            <button type="button" id="cmpSplit" aria-pressed="false">并排</button>
+          </div>
+          <div class="cmpGroup">
+            <select id="cmpAlign" aria-label="时间基准">
+              <option value="start">选窗起点对齐</option><option value="edge">首个同向边沿</option>
+              <option value="event">首个事件对齐</option><option value="time">原始时间轴</option>
+            </select>
+            <label>B 偏移 <input type="number" id="cmpOffset" aria-label="B 偏移微秒" step="any" value="0"> µs</label>
+          </div>
+          <div class="cmpGroup"><button type="button" id="cmpClear">清除游标</button><button type="button" id="cmpReset">全览</button></div>
+        </div>
+        <div id="waveFrame"><div id="waveCanvas"></div><div id="cursorReadout" aria-live="polite"></div></div>
+        <div id="compareStatus"></div>
+        <div id="cmpDifference"></div>
+        <div id="waveEvents"></div>
+        <details id="cmpConditions"><summary>查看仪器条件与数据来源</summary><div id="cmpMetadata"></div></details>
+        <div id="waveMetrics"></div>
+        <small>数值取自两份采集的原选窗。拖动只调整视图。对比、角色与游标均不改变诊断结论。</small>
+      </div>
+    </div>
+  </dialog>
   <dialog id="exampleDialog" aria-labelledby="exampleTitle">
     <div class="panelhead"><h2 id="exampleTitle">模拟案例库</h2><button type="button" data-close class="iconBtn" aria-label="关闭案例库"><svg class="ico i-close" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
     <p class="hint">选择一个案例，逐轮查看波形、固件和复测结果。默认使用离线计算。</p>

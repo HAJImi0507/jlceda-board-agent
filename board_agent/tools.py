@@ -22,6 +22,7 @@ from pathlib import Path
 from .eda_parser import (GROUND_NET, POWER_NODES, SUPPLY_RAIL_NET,
                          AmbiguousDesignator, net_topology, decoupling_hints,
                          pcb_connectivity_hints, similar_net_candidates)
+from .acquisition import flags as capture_flags
 from .evidence import capture, infer_time_unit, infer_value_unit, parse_csv_table
 from .firmware import (
     FUNCTION_TOKENS,
@@ -95,6 +96,7 @@ class EvidenceStore:
 class ToolBox:
     def __init__(self, ir=None, store=None, workspace=None):
         self.ir = ir
+        self.as_built = []
         self.store = store or EvidenceStore()
         self.workspace = Path(workspace) if workspace else None
         self.verified_evidence: set[str] = {
@@ -118,6 +120,7 @@ class ToolBox:
         store = EvidenceStore()
         store.items.update(self.store.items)
         other = ToolBox(ir=self.ir, store=store, workspace=self.workspace)
+        other.as_built = self.as_built
         other._headers, other._headers_key = self._headers, self._headers_key
         # Analysis results and source byte strings are read-only. Only indexes mutate.
         for field in ("verified_evidence", "verified_waveform_modes", "waveform_analyses",
@@ -230,6 +233,9 @@ class ToolBox:
             if needle and needle not in haystack:
                 continue
             entry = comp.as_dict()
+            delta = next((e for e in self.as_built if e["target"].upper() == (comp.ref or "").upper()), None)
+            if delta:
+                entry["physical_override"] = delta
             entry["pcb_pads"] = {pin: {"net": pad.get("net"), "xy": pad.get("xy"),
                                        "pad_id": pad.get("pad_id")}
                                  for pin, pad in comp.pads.items()}
@@ -311,6 +317,14 @@ class ToolBox:
                "geometric_risks": risks,
                "boards_present": sorted(b for b in matched_boards if b),
                "note": "几何线索不是寄生参数仿真，不能由线长换算 L/C。"}
+        if self.as_built:
+            refs = {str(row["ref"]).upper() for row in schematic + pcb}
+            relevant = [e for e in self.as_built if e["target"].upper() in refs | {net_name.upper()}
+                        or e["kind"] == "jumper"]
+            if relevant:
+                out["physical_overrides"] = relevant
+                out["physical_note"] = ("以上引脚和布线来自原图。拆件后该器件不参与实物电路，焊盘仍存在。"
+                                        "飞线连接以实物核对为准，不能从原图推定改后通断。")
         if len(out["boards_present"]) > 1 and not board:
             out["multi_board_warning"] = (
                 f"同一工程中 {net_name} 出现在多块板（{'、'.join(out['boards_present'])}），"
@@ -514,6 +528,10 @@ class ToolBox:
             if isinstance(exc, ToolError):
                 raise
             raise ToolError(f"波形分析失败：{exc}") from exc
+        for key, warning, action in meta.get("acquisition_flags", ()):
+            if key == "factor":
+                self._invalidate_waveform(evidence_id)
+                raise ToolError(warning + action)
         if meta.get("missing_units") or meta != self.waveform_analyses.get(evidence_id):
             self._invalidate_waveform(evidence_id)
         if not meta.get("missing_units"):
@@ -522,7 +540,7 @@ class ToolBox:
             self.waveform_analyses[evidence_id] = meta
         return meta
 
-    def _read_waveform(self, evidence_id, channel, secondary_channel, secondary_unit, window, task):
+    def _read_waveform(self, evidence_id, channel, secondary_channel, secondary_unit, window, task, *, _series=None):
         if task not in ("auto", "dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
             raise ToolError(f"不支持的波形分析模式：{task}；可选：auto / dc / ripple / uart / i2c / spi / pwm / reset / can / rs485 / usb")
         item = self.store.get(evidence_id)
@@ -590,7 +608,11 @@ class ToolBox:
         effective_task = task
         if effective_task == "auto" and spec.get("task") in ("dc", "ripple", "uart", "i2c", "spi", "pwm", "reset", "can", "rs485", "usb"):
             effective_task = spec["task"]
-        meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw, _parsed_table=table)
+        series = {} if _series is None else _series
+        meta = capture(Path("."), spec, task=effective_task, raw_bytes=raw, _parsed_table=table, _series=series)
+        notes = capture_flags(meta, spec, series)
+        if notes:
+            meta["acquisition_flags"] = notes
         meta["evidence_id"] = evidence_id
         meta["columns"] = columns
         return meta

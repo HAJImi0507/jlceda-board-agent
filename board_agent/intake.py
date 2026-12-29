@@ -28,9 +28,10 @@ from .insights import diagnostic_view
 from .offline import offline_report
 from .providers import ProviderError, ScriptedProvider, build, build_auto_candidates
 from .report import markdown as report_markdown
+from . import acquisition, asbuilt, inspection
 from .runtime import redact_sensitive_text
 from .samples import guide
-from .session import SessionStore
+from .session import Session, SessionStore
 from .tools import EvidenceStore, ToolBox
 
 DESIGN = {".epro", ".epro2", ".eprj3", ".esch2", ".epcb2", ".esym", ".efoo"}
@@ -136,6 +137,8 @@ def validate_measurements(entries, existing_ids=None, round_index=1):
         }
         if check_id:
             record["check_id"] = check_id
+            if raw.get("check_answer") in ("yes", "no"):
+                record["check_answer"] = raw["check_answer"]
         if check_round is not None:
             record["check_round"] = check_round
         if capture_sha:
@@ -163,6 +166,16 @@ def validate_measurements(entries, existing_ids=None, round_index=1):
                 raise ValueError(f"测点 {point} 的读数在单位换算后超出范围")
             record["value"] = val
             record["unit"] = unit
+            limits = raw.get("reference")
+            if limits is not None:
+                if not isinstance(limits, dict) or limits.get("unit") != unit:
+                    raise ValueError("参考范围单位与读数不一致。")
+                low, high = limits.get("low"), limits.get("high")
+                if any(type(v) not in (int, float) or abs(v) > 1e300 or not math.isfinite(v)
+                       for v in (low, high)) or low > high or (metric != "voltage" and low < 0):
+                    raise ValueError("参考范围无效，请核对上下限。")
+                record["reference"] = {"low": low, "high": high, "unit": unit,
+                                       "within": low <= val <= high}
             record["verified"] = True
             if metric == "voltage":
                 record["value_V"] = round(val * scale, 6)
@@ -171,6 +184,9 @@ def validate_measurements(entries, existing_ids=None, round_index=1):
             elif metric == "current":
                 record["value_A"] = round(val * scale, 6)
             val_desc = f"{METRIC_LABELS[metric]} {val:g} {unit}"
+            if "reference" in record:
+                within = "范围内" if record["reference"]["within"] else "范围外"
+                val_desc += f"（用户参考 {low:g}–{high:g} {unit}，{within}）"
         elif metric == "continuity":
             val = str(raw.get("value") or "").strip()
             if val not in CONTINUITY_VALUES:
@@ -256,7 +272,7 @@ def _validate_setup(setup):
     if not isinstance(setup, dict):
         raise ValueError("仪器条件必须是对象")
     result = {}
-    for key in ("load_mA", "input_V", "bandwidth_MHz", "sample_rate_Hz"):
+    for key in ("load_mA", "input_V", "bandwidth_MHz", "sample_rate_Hz", "probe_factor", "channel_factor"):
         value = setup.get(key)
         if value in (None, ""):
             continue
@@ -265,7 +281,8 @@ def _validate_setup(setup):
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"仪器条件 {key} 数值无效") from exc
         if (isinstance(value, bool) or not math.isfinite(number)
-                or number < 0 or (key != "load_mA" and not number)):
+                or number < 0 or (key != "load_mA" and not number)
+                or (key.endswith("_factor") and not .01 <= number <= 100000)):
             raise ValueError(f"仪器条件 {key} 超出有效范围")
         result[key] = number
     for key in ("probe", "coupling"):
@@ -511,7 +528,7 @@ def _roi_bytes(image):
 
 
 def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=None,
-            measurements=None, csv_specs=None, target_board="", current_round=None):
+            measurements=None, csv_specs=None, target_board="", current_round=None, specimen=""):
     """Build the evidence table, the image payload and the parsed board model."""
     regions = regions or {}
     pdf_pages = pdf_pages or {}
@@ -702,7 +719,8 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
 
     # Register structured bench measurements / retests AFTER file attachments so
     # evidence IDs never collide or drift onto an attachment slot.
-    bind_measurements(measurements, store, ir, current_round)
+    bind_measurements(measurements, store, ir, current_round, specimen)
+    acquisition.conflicts(measurements)
     next_index = len(files) + 1
     for m in measurements:
         if not m.get("active", True):
@@ -717,6 +735,7 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
         detail = {k: v for k, v in m.items()
                   if k in ("id", "kind", "metric", "point", "value", "unit", "value_V",
                            "value_ohm", "value_A", "condition", "check_id", "check_round",
+                           "check_answer", "reference",
                            "rx_hex", "receiver_baud", "only_receiver_changed",
                            "change_summary", "only_target_changed", "passed", "observed_result",
                            "capture_sha256", "note", "round") and v not in (None, "")}
@@ -728,7 +747,7 @@ def prepare(description, files, pages=None, regions=None, pdf_pages=None, meta=N
             "kind": ev_kind,
             "measurement_id": m["id"],
             "verified": verified,
-            "stale": stale,
+            "stale": stale, "stale_reason": m.get("stale_reason", ""),
             "detail": detail,
         }
         evidence.append(rec)
@@ -780,10 +799,12 @@ def _session_history(session, current_round, excluded):
             yield attachment["name"], raw
 
 
-def _prior_rounds_note(session, current_round):
+def _prior_rounds_note(session, current_round, *, for_model=False):
     lines = []
-    for past in session.rounds[-5:]:
+    for past in session.rounds[max(0, current_round-5):current_round-1]:
         if past["round"] >= current_round or not past.get("report"):
+            continue
+        if for_model and "description" not in past.get("model_scope", inspection.GROUPS):
             continue
         lines.append(f"第 {past['round']} 轮用户记录：{past['description'][:2400]}")
     return "\n".join(lines)[-TEXT_LIMIT_CHARS:]
@@ -817,7 +838,7 @@ def _preserve_retests(local, proposed, toolbox, candidate_tools):
         proposed["model_trace"]["local_retests"] = len(accepted)
 
 
-def review(data, provider=None, session_store=None, on_step=None, cancel_event=None):
+def review(data, provider=None, session_store=None, on_step=None, cancel_event=None, *, _preview=False):
     """Run one round of the joint diagnosis and return a validated report."""
     def check_cancelled():
         if cancel_event is not None and cancel_event.is_set():
@@ -851,8 +872,13 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
         raise ValueError("source 仅支持 measured 或 synthetic")
 
     store_ = session_store or SessionStore()
-    session = (store_.load(data["session_id"]) if data.get("session_id") else
-               store_.create({"source": req_source or "web", "mode": data.get("mode")}))
+    if data.get("session_id"):
+        session = store_.load(data["session_id"])
+    elif _preview:
+        # Parsing and validating a draft must not create a visible session or persist bytes.
+        session = Session(store_.root / "_preview", {"id": "preview0", "rounds": [], "blobs": {}, "meta": {}})
+    else:
+        session = store_.create({"source": req_source or "web", "mode": data.get("mode")})
     if req_source == "synthetic" or session.state.get("source") == "synthetic":
         session.state["source"] = "synthetic"
     else:
@@ -867,6 +893,7 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     if not isinstance(target_board, str) or len(target_board) > 450:
         raise ValueError("目标板号无效")
 
+    physical = asbuilt.resolve(store_, session, data)
     next_round_idx = len(session.rounds) + 1
     existing_measurements = list(session.state.get("measurements") or [])
     existing_ids = {m["id"] for m in existing_measurements if isinstance(m, dict) and m.get("id")}
@@ -938,8 +965,10 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
                     persisted_csv_specs.pop(name, None)
                 if name not in eda_meta:
                     persisted_meta.pop(name, None)
+    historical = asbuilt.prior_captures(session, physical) - set(incoming.values())
+    excluded.update(historical)
     excluded.difference_update(incoming.values())
-    excluded.difference_update(restored)
+    excluded.difference_update(set(restored) - historical)
     excluded.update(removed)
     session.state["excluded_shas"] = sorted(excluded.intersection(session.state["blobs"]))
     for ex_sha in excluded:
@@ -964,7 +993,16 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     evidence, images, warnings, evidence_store, ir = prepare(
         description, merged, data.get("pages", ""), regions, pdf_pages, persisted_meta,
         measurements=active_measurements, csv_specs=persisted_csv_specs, target_board=target_board,
-        current_round=round_record["round"])
+        current_round=round_record["round"], specimen=asbuilt.token(physical))
+    asbuilt.scope(physical, ir, evidence_store.items.values())
+    built = asbuilt.snapshot(physical, ir)
+    asbuilt.register(built, evidence_store)
+    if historical:
+        warnings.append(f"返修状态已变化，{len(historical)} 份旧采集记录仅保留在历史轮次，"
+                        "不用于本轮判断。可在波形对比中查看。")
+    if built and built["active"]:
+        warnings.append("已载入实物板改动。工程标称值、网络连接与设计一致性检查仍按原图解释，"
+                        "请核对实际装配和返修后读数。")
     session.state["board_options"] = ir.board_options if ir else []
     session.state["target_board"] = ir.target_board if ir else ""
     round_record["target_board"] = session.state["target_board"]
@@ -988,7 +1026,8 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
         digest = item.get("sha256")
         if digest and session.has_blob(digest):
             item["path"] = str(session.blob_path(digest))
-    toolbox = ToolBox(ir=ir, store=evidence_store, workspace=session.path)
+    toolbox = ToolBox(ir=ir, store=evidence_store, workspace=None if _preview else session.path)
+    toolbox.as_built = asbuilt.context(built)
     if ir is not None:
         # Remember where each designator, net and object ID lives so a later
         # locate command can always be completed with documentUuid/documentType.
@@ -1036,7 +1075,19 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     note = _prior_rounds_note(session, round_record["round"])
     agent_description = description if not note else f"{description}\n\n【历史轮次】\n{note}"
 
+    permitted_note = _prior_rounds_note(session, round_record["round"], for_model=True)
+    scope = inspection.selection(data, session.state)
+    plan = inspection.inventory(data, session, toolbox, description, permitted_note, images, scope,
+                                memory_only_shas, files, physical, MAX_INITIAL_IMAGES)
+    if _preview:
+        inspection.previews(plan, toolbox, images)
+        return {**plan, "quality": inspection.quality(toolbox, warnings),
+                "board_options": session.state["board_options"], "warnings": warnings}
+    session.state["model_scope"] = scope
+    round_record["model_scope"] = scope
     mode = data.get("mode") or "auto"
+    if data.get("local_only") or not any(g["present"] and g["key"] in scope for g in plan["groups"]):
+        mode = "offline"
     reason = None
     candidates = []
     if mode == "offline":
@@ -1056,6 +1107,18 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     check_cancelled()
     if not candidates and reason and mode != "offline":
         warnings.append(f"未使用模型后端：{reason}")
+    boundary = inspection.footprint(plan, scope, bool(candidates))
+    boundary["reviewed"] = bool(data.get("preview_digest"))
+    if permitted_note != note and candidates:
+        boundary["limited"] = True
+    audit = {"scope": boundary}
+    model_tools, model_description, model_images = toolbox, agent_description, images
+    if boundary["limited"]:
+        model_tools, model_description, model_images = inspection.limited_inputs(
+            toolbox, scope, description, permitted_note, images)
+        # Never seed the restricted workspace with facts computed from the full evidence.
+        offline_report(model_tools, model_description, ir=model_tools.ir,
+                       evidence_cards=model_tools.store.cards(), cancel_event=cancel_event)
     # Always compute the physical observations locally. A model may inspect other
     # views, but a failed attempt cannot revoke or pollute the baseline.
     baseline = offline_report(toolbox, agent_description, ir=ir,
@@ -1063,20 +1126,35 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
                               on_step=on_step, cancel_event=cancel_event)
     bind_retest_support(active_measurements, evidence_store, baseline["report"], round_record["round"])
     outcome = baseline
+    audit["quality"] = inspection.quality(toolbox, warnings)
     if candidates:
-        if len(images) > MAX_INITIAL_IMAGES:
-            warnings.append(f"模型首轮仅附带前 {MAX_INITIAL_IMAGES} 张图像或页面，共 {len(images)} 张。"
+        if len(model_images) > MAX_INITIAL_IMAGES:
+            warnings.append(f"模型首轮仅附带前 {MAX_INITIAL_IMAGES} 张图像或页面，共 {len(model_images)} 张。"
                             "其余图像未随首轮发送，关键内容请分批提交。")
         last_error = None
         for candidate in candidates:
             check_cancelled()
-            candidate_tools = toolbox.for_model()
+            candidate_tools = model_tools.for_model()
             try:
-                attempt = retry_once(candidate, candidate_tools, agent_description, ir=ir,
-                                     images=images, on_step=on_step,
+                attempt = retry_once(candidate, candidate_tools, model_description, ir=model_tools.ir,
+                                     images=model_images, on_step=on_step,
                                      evidence_cards=candidate_tools.store.cards(),
                                      cancel_event=cancel_event)
                 proposed = attempt["report"]
+                if boundary["limited"]:
+                    # A partial opinion may add questions but cannot overwrite the full local verdict.
+                    audit["second_opinion"] = {
+                        "summary": proposed["summary"][:1600],
+                        "checks": [x["instruction"][:600] for x in proposed.get("checks", [])[:4]],
+                    }
+                    engine = "scoped_model"
+                    outcome["warnings"] = baseline["warnings"] + attempt["warnings"]
+                    step_count = len(baseline["trace"])
+                    outcome["trace"] = baseline["trace"] + attempt["trace"]
+                    outcome["report"]["model_trace"] = {
+                        **proposed["model_trace"], "tool_calls": outcome["trace"],
+                        "local_steps": step_count}
+                    break
                 citations = {eid for h in proposed["hypotheses"] for eid in h["evidence"]}
                 local_lead = next((h for h in baseline["report"]["hypotheses"]
                                    if h["status"] == "confirmed"), None)
@@ -1105,6 +1183,7 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
             warnings.append(f"全部可用模型后端均失败，已回退到确定性模式：{last_error}")
     check_cancelled()
     report = outcome["report"]
+    inspection.caution(report, audit["quality"])
     report["model_trace"]["mode"] = engine
     # Cards are taken after the loop so evidence created by a tool (an ROI crop)
     # is part of the exported index and persisted for page-reload restore.
@@ -1112,9 +1191,21 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
     warnings = list(dict.fromkeys(w for w in warnings + outcome["warnings"] if w))
     previous = session.rounds[-2] if len(session.rounds) >= 2 else None
     round_record["csv_specs"] = persisted_csv_specs
+    # Keep just the references needed to re-run this round locally. In particular, never
+    # serialize provider_config, request headers or a second copy of an uploaded file.
+    round_record["replay"] = {
+        "version": 1, "source": session.state["source"],
+        "files": [{"name": name, "sha256": hashlib.sha256(raw).hexdigest()} for name, raw in merged],
+        "readings": [m["id"] for m in active_measurements], "eda_meta": persisted_meta,
+        "regions": regions, "pdf_pages": pdf_pages, "pages": data.get("pages", ""),
+    }
     report["diagnostic"] = diagnostic_view(
         report, toolbox, cards, previous, persisted_csv_specs, session.state["target_board"],
         session.state["source"])
+    report["diagnostic"]["inspection"] = audit
+    if built:
+        asbuilt.explain(report, built)
+        report["diagnostic"]["as_built"] = built
     md_text = report_markdown(report, cards, warnings)
     consistency_summary = None
     if ir is not None:
@@ -1159,11 +1250,14 @@ def review(data, provider=None, session_store=None, on_step=None, cancel_event=N
             session.attach(name, raw, round_record["round"])
     if not memory_only_software:
         round_record["software_snippets"] = software_snippets
+    asbuilt.commit(store_, session, physical)
     session.save()
     return {
         "session_id": session.id, "round": round_record["round"], "engine": engine,
+        "physical_id": physical["id"] if physical else "", "historical_shas": sorted(historical),
         "target_board": session.state["target_board"], "board_options": session.state["board_options"],
         "sample": session.state.get("sample"), "memory_only_software": memory_only_software,
+        "model_scope": scope,
         "report": report, "evidence": cards, "warnings": warnings,
         "trace": outcome["trace"], "roi_images": roi_images,
         "software_snippets": software_snippets,

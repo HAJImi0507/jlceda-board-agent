@@ -1,0 +1,64 @@
+/* Local waveform viewer */
+#compareDialog {width:min(1160px,calc(100vw - 36px)); max-height:calc(100dvh - 44px); padding:0; background:var(--page)}
+#compareDialog>.panelhead {position:sticky; top:0; z-index:2; background:var(--page); margin:0; padding:15px 23px; border-bottom:1px solid var(--line)}
+.cmpIdentity {align-items:center; gap:10px}
+.cmpIdentity .ico {color:var(--mint); width:22px; height:22px}
+.cmpIdentity span {font-size:12px; color:var(--muted)}
+.cmpBody {padding:17px 23px 22px}
+.cmpGroup,.cmpTools {display:flex; gap:8px; align-items:center; flex-wrap:wrap}
+.cmpTools {justify-content:space-between}
+#compareDialog :is(button,select,input) {font-size:13px; min-height:32px}
+#compareDialog select {width:auto; max-width:100%; min-width:0; overflow:hidden; text-overflow:ellipsis; padding-block:5px}
+#compareDialog .segmented {gap:2px; border-radius:9px; padding:3px; background:var(--control); border:1px solid var(--line)}
+.segmented button {border-color:transparent; background:none; color:var(--muted); min-width:60px}
+#compareDialog .segmented button[aria-pressed=true] {color:var(--mint); background:var(--mint-wash)}
+#compareDialog label {display:inline-flex; align-items:center; flex-flow:row wrap; color:var(--muted); font-size:12px; gap:6px}
+#cmpOffset {width:78px; padding:5px}
+#waveSources {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); margin:14px 0; gap:12px}
+.waveSource {display:grid; grid-template-columns:minmax(0,1.55fr) minmax(0,1fr); gap:7px; background:var(--field); padding:11px 14px; border-radius:12px; border:1px solid var(--line)}
+.waveSource>.cmpTools,.waveSource small,.waveSource select:first-of-type {grid-column:1/-1}
+.waveSource small {overflow-wrap:anywhere; color:var(--muted)}
+.waveSource:first-child strong,.waveEventRow:first-child strong {color:var(--mint)}
+.waveSource:last-child strong,.waveEventRow:last-child strong {color:var(--blue)}
+.waveSource .cmpJump {background:none; border:0; color:var(--muted); padding:0}
+#compareDialog .cmpJump {min-height:23px; font-size:12px}
+#compareDialog .cmpJump:hover {color:var(--ink)}
+#compareMessage:not(:empty) {padding:22px 8px; text-align:center; font-size:14px}
+#waveFrame {border:1px solid var(--line); border-radius:12px; background:var(--control); margin-top:12px; overflow:hidden}
+#waveCanvas {cursor:crosshair; touch-action:none; user-select:none; width:100%}
+#waveCanvas svg {display:block; width:100%}
+#waveCanvas:focus-visible {outline-offset:-2px}
+#cursorReadout {padding:10px 14px; display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; border-top:1px solid var(--line); font:12px var(--mono)}
+#cursorReadout small {font:12px/1.65 "Microsoft YaHei UI",sans-serif}
+#compareStatus {display:flex; gap:2px 12px; flex-wrap:wrap; font-size:12px; line-height:1.75; margin:11px 0; color:var(--muted)}
+#compareStatus.limited {color:var(--amber)}
+.waveEventRow {display:flex; align-items:center; overflow:auto; gap:8px; padding:4px 0; scrollbar-width:thin}
+.waveEventRow strong {font:600 14px var(--mono); margin:0 7px}
+#compareDialog .waveEventRow button {font-size:12px; min-height:28px; white-space:nowrap; padding:4px 9px; border:1px solid var(--line)}
+.eventAlert {color:var(--amber); background:color-mix(in srgb,var(--amber) 7%,transparent)}
+.eventNormal {color:var(--body)}
+#cmpConditions {margin-top:14px}
+#cmpConditions summary {font-size:13px; color:var(--muted)}
+#compareDialog table {width:100%; table-layout:fixed; font-size:13px; border-collapse:collapse; overflow-wrap:anywhere; margin:14px 0}
+#compareDialog :is(td,th) {padding:8px 11px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; text-align:left; font-weight:400}
+#compareDialog thead {color:var(--ink); background:var(--field)}
+#compareDialog tbody th {color:var(--muted)}
+#compareDialog tbody td {font:12px/1.6 var(--mono)}
+.compareFromReport {color:var(--mint); margin-left:auto; padding:4px 9px; border:1px solid var(--line); font-size:12px}
+.signalId .row {flex-wrap:wrap}
+@media(max-width:720px) {
+  #compareDialog {width:100%; max-height:100dvh; border-radius:0; margin:auto}
+  #compareDialog>.panelhead {padding:10px 14px}
+  .cmpBody {padding:12px}
+  #waveSources {grid-template-columns:minmax(0,1fr); gap:8px}
+  .waveSource {padding:9px 11px}
+  #compareDialog :is(td,th) {padding:6px 4px; font-size:12px}
+  #compareDialog tbody td {font-size:11px}
+  #cmpOffset {width:62px}
+}
+
+#cmpDifference {display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:10px 0}
+#cmpDifference:empty {display:none}
+#cmpDifference small {line-height:1.65}
+#compareDialog .deltaZone {font-size:12px; padding:4px 8px; min-height:28px; color:var(--lilac); border-color:var(--line)}
+.guideInstruction .measureHint {display:block; margin:10px 0; color:var(--muted)}

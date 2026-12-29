@@ -105,6 +105,7 @@ function syncReadingFields() {
   }
   if (metric.value === "uart_config") readingKind.value = "measured";
   syncReadingKind();
+  guidance.live();
   el("measurementError").textContent = "";
 }
 function syncReadingKind() {
@@ -115,12 +116,16 @@ metric.onchange = syncReadingFields;
 readingKind.onchange = syncReadingKind;
 function unlinkCheck() {
   linkedCheck = null;
+  el("checkDecision").hidden = true;
+  el("checkAnswer").value = "";
+  el("liveReading").hidden = true;
   el("checkOrigin").textContent = "";
   el("checkLink").hidden = true;
 }
 el("unlinkCheck").onclick = unlinkCheck;
 function resetReading() {
   unlinkCheck();
+  el("referenceRange").open = false;
   for (const input of el("measurementEditor").querySelectorAll("input")) {
     if (input.type === "checkbox") input.checked = false;
     else input.value = "";
@@ -147,35 +152,23 @@ function checkPoint(check) {
   const points = text.match(/\b(?:[A-Z]{1,4}\d+(?:[-.]\d+)?(?:\s*\/\s*[A-Z][A-Z0-9_]*\b(?![-.]\d))?|VIN|VOUT|VCC|VDD|EN|NRST|TX|RX|3V3|5V)\b/g) || [];
   return points.length === 1 && !/分别|各路|两端|多个|依次|→|\/[^/]+\/|与.*之间/.test(text) ? points[0] : "";
 }
-function fillCheck(check, round, input) {
+function fillCheck(check, round, input, evidence, action, fromGuide = false) {
   if (busy) return;
+  if (action.kind === "setup") return fieldDesk.setup(check, evidence);
+  if (el("measurementEditor").open && (readingInput().value.trim() || el("measurementCondition").value.trim())
+    && !confirm("还有未添加的读数。要放弃这条草稿，切换检查项吗？")) return;
   resetReading();
-  linkedCheck = {id: check.id, round, input};
+  guidance.link(check, round, fromGuide);
   el("checkLink").hidden = false;
-  el("checkOrigin").textContent = "正在回填第 " + round + " 轮检查项 · " + check.id;
-  el("measurementPoint").value = checkPoint(check);
-  const text = check.instruction;
-  metric.value = /通断|导通/.test(text) ? "continuity" : /阻值|电阻/.test(text) ? "resistance"
-    : /电流/.test(text) ? "current" : /串口|接收端|UART/i.test(text) ? "uart_rx" : "voltage";
-  if (check.id === "check_receiver" || check.id === "check_receiver_retest") {
-    metric.value = check.id === "check_receiver" ? "uart_config" : "uart_rx";
-    el("measurementPoint").value = "RX";
-    if (metric.value === "uart_rx") readingKind.value = "retest";
-  } else if (check.id === "measure_en") {
-    metric.value = "voltage";
-    el("measurementPoint").value = "EN";
-  } else if (check.id.startsWith("check_fw_")) {
-    const points = {i2c_address_shift: "I2C", clock_tree_scale_mismatch: "RCC",
-      watchdog_reset_loop: "RESET", spi_mode_cs_timing: "SPI", rs485_de_timing: "RS485"};
-    const rule = Object.keys(points).find(k => check.id.startsWith("check_fw_" + k + "_"));
-    metric.value = rule ? "sw_retest" : "other";
-    el("measurementPoint").value = check.target || points[rule] || "";
-  }
+  el("measurementPoint").value = action.point || "";
+  metric.value = action.metric;
+  if (action.retest) readingKind.value = "retest";
   syncReadingFields();
   studio.readings(true);
   readingInput().focus();
 }
 function renderMeasurements() {
+  fieldDesk.refresh();
   const list = el("measurementList");
   list.replaceChildren();
   el("measurementCount").textContent = measurements.length;
@@ -194,6 +187,7 @@ function renderMeasurements() {
       node("small", [m.id, m.kind === "retest" ? "返修后复测" : "实测读数", m.condition,
         m.check_id && "第 " + m.check_round + " 轮 " + m.check_id].filter(Boolean).join(" · ")));
     if (m.stale_reason) label.append(node("small", "已失效 · " + m.stale_reason, "warning"));
+    if (m.reference && !m.stale_reason) label.append(guidance.resultBox(guidance.interpret(null, m)));
     const remove = button("移除", () => {
       if (m.id) excludedMeasurementIds.add(m.id);
       measurements.splice(index, 1);
@@ -220,6 +214,13 @@ el("addMeasurement").onclick = () => {
     m.value = input.valueAsNumber;
     if (m.metric !== "voltage" && m.value < 0) return invalid(input, "阻值和电流不能为负。");
     m.unit = el("measurementUnit").value;
+    try {
+      const limits = guidance.readLimits();
+      if (limits) m.reference = limits;
+    } catch (error) {
+      el("referenceRange").open = true;
+      return invalid(el("refLow"), error.message);
+    }
   } else if (m.metric === "continuity") {
     m.value = value;
     m.unit = "";
@@ -253,15 +254,15 @@ el("addMeasurement").onclick = () => {
   if (linkedCheck) {
     m.check_id = linkedCheck.id;
     m.check_round = linkedCheck.round;
-    linkedCheck.input.checked = true;
-    linkedCheck.input.onchange();
+    if (el("checkAnswer").value) m.check_answer = el("checkAnswer").value;
   }
+  const previousLink = linkedCheck;
   measurements.push(m);
   renderMeasurements();
   resetReading();
   el("measurementEditor").open = false;
   status("读数已添加，将在本轮分析时使用。");
-  if (studio.inOverlay()) studio.panel(false);
+  if (!guidance.afterAdd(previousLink) && studio.inOverlay()) studio.panel(false);
 };
 el("measurementEditor").onkeydown = e => {
   if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") {
@@ -747,18 +748,20 @@ function csvSettings(li, name, entry) {
     syncEditor(grid, spec, () => { csvSpecs[key] = spec; }, mode);
     const setup = node("details", undefined, "wide captureSetup");
     const setupFields = node("div", undefined, "compactGrid");
-    setup.append(node("summary", "纹波对照条件"), setupFields);
+    setup.append(node("summary", "采集条件与探头倍率"), setupFields);
     grid.append(setup);
     for (const [keyName, title, type] of [
       ["load_mA", "负载 (mA)", "number"], ["input_V", "输入 (V)", "number"],
       ["bandwidth_MHz", "带宽 (MHz)", "number"], ["sample_rate_Hz", "采样率 (Hz)", "number"],
-      ["probe", "探头与接地", "text"], ["coupling", "耦合方式", "select"]
+      ["probe", "探头与接地", "text"], ["coupling", "耦合方式", "select"],
+      ["probe_factor", "实际探头倍率 (×)", "number"], ["channel_factor", "仪器通道倍率 (×)", "number"]
     ]) {
       const label = node("label", title);
       const item = node(type === "select" ? "select" : "input");
       if (type === "select") item.append(new Option("未填", ""), new Option("AC"), new Option("DC"));
       else item.type = type;
       if (type === "number") { item.min = "0"; item.step = "any"; }
+      if (keyName.endsWith("_factor")) { item.min = ".01"; item.max = "100000"; item.placeholder = "可选，如 10"; }
       if (type === "text") item.maxLength = 120;
       item.value = spec.setup?.[keyName] ?? "";
       item.dataset.setup = keyName;
@@ -790,10 +793,14 @@ function csvSettings(li, name, entry) {
       plot.append(canvas, overlay);
       wrap.append(plot, hint, caption);
       details.before(wrap);
-      entry.preview = {wrap, selection, ready: drawWave(canvas, entry.file, hint, {...spec}).catch(() => {
-        hint.textContent = "无法预览，请检查 CSV 格式。";
-        canvas.hidden = true;
-      })};
+      const ready = fieldDesk.previewFile(entry)
+        .then(file => drawWave(canvas, file, hint, {...spec}))
+        .catch(err => {
+          hint.textContent = entry.file ? "无法预览，请检查 CSV 格式。" : err.message;
+          canvas.hidden = true;
+          return entry.csvInfo;
+        });
+      entry.preview = {wrap, selection, ready};
     }
     const cached = entry.preview;
     details.before(cached.wrap);
@@ -803,7 +810,7 @@ function csvSettings(li, name, entry) {
       bindWindow(cached.wrap, info);
     });
   }
-  if (entry.file) preview();
+  if (entry.file || entry.retained) preview();
   else controls(entry.csvInfo);
 }
 
@@ -908,6 +915,7 @@ async function addFile(file, name, identity, version) {
   const old = files.get(key);
   if (old && old.sha !== sha) removeFile(key);
   const entry = old?.sha === sha ? old : {sha, bytes: file.size};
+  if (!entry.file) delete entry.preview;
   entry.file ||= file;
   setIncluded(entry, true);
   files.set(key, entry);
@@ -1583,35 +1591,30 @@ function actionGrid(fields) {
   }
   return dl;
 }
-function checklist(items, references, round) {
+function checklist(items, references, round, evidence) {
   const section = node("section", undefined, "checks");
   const title = node("h3"), list = node("ol");
   const progressBar = node("div", undefined, "checkProgress");
   const progressFill = node("div", undefined, "checkProgressFill");
   progressBar.append(progressFill);
-  function progress() {
-    const done = list.querySelectorAll(":checked").length;
-    title.textContent = "下一步检查 · 已完成 " + done + " / " + items.length;
-    progressFill.style.width = (items.length ? Math.round(done / items.length * 100) : 0) + "%";
-  }
   for (const check of items) {
     const li = node("li");
     const label = node("label");
     const input = node("input");
     input.type = "checkbox";
-    input.checked = measurements.some(m => m.check_id === check.id && m.check_round === round);
-    input.onchange = progress;
+    input.title = "手动标记检查进度，不会产生实测证据";
     label.append(input, node("span", check.instruction));
     const row = node("div", undefined, "row");
-    const fill = button("回填实测", () => fillCheck(check, round, input), "fillCheck");
+    const action = fieldDesk.action(check);
+    const fill = button(action.label || "回填实测", () => fillCheck(check, round, input, evidence, action), "fillCheck");
     fill.id = "fillCheck-" + round + "-" + check.id;
     row.append(label, fill);
     li.append(row, branchCards(check.expected_if_true, check.expected_if_false),
       references(check.evidence));
     list.append(li);
   }
-  progress();
   section.append(title, progressBar, list);
+  fieldDesk.bind(section, list, round, items, title, progressFill);
   return section;
 }
 
@@ -1671,6 +1674,10 @@ function candidate(h, references, images, snippets) {
       ["改版对策", h.revision, "revision"],
       ["复测验收", h.verify, "verify"]
     ]));
+  if (h.as_built) card.append(node("p", "实物登记 · " + h.as_built.target + " 已由 " +
+    h.as_built.before + " 改为 " + h.as_built.after + "，请按改后状态复核。", "physicalNote"));
+  const origin = rounds;
+  if (h.repair) card.append(button("记为返修建议", () => repairs.suggest(h, origin), "quiet planRepair"));
   if (Array.isArray(loc.software) && loc.software.length) {
     const swWrap = node("details", undefined, "record");
     const summaryParts = loc.software.map(s => {
@@ -1793,7 +1800,7 @@ function timelinePanel(t, references) {
   return card;
 }
 
-function signalRows(signals, references) {
+function signalRows(signals, references, round) {
   const wrap = node("section", undefined, "signalRows");
   wrap.setAttribute("aria-label", "波形复算结果");
   const deck = node("div", undefined, "signals");
@@ -1804,6 +1811,7 @@ function signalRows(signals, references) {
     const title = node("div", undefined, "row");
     title.append(ref, node("strong", wave.task.toUpperCase()));
     id.append(title, node("small", wave.name));
+    title.append(button("对比波形", () => waveCompare.open(round, wave.id), "compareFromReport"));
     if (wave.selected_window) id.append(node("small", wave.selected_window.join(" ～ ") + " " + wave.time_unit));
     id.title = [wave.channel, wave.secondary_channel, wave.samples + " 点",
       wave.sample_rate_Hz && "采样间隔中位数对应 " + wave.sample_rate_Hz + " Hz"].filter(Boolean).join(" · ");
@@ -1857,10 +1865,11 @@ function show(result, descriptionText) {
   rounds = result.round || rounds + 1;
   const article = node("details", undefined, "round");
   article.open = true;
+  article.dataset.round = rounds;
   const engine = result.engine || trace.mode;
   const view = r.diagnostic || {};
   const info = engine === "offline" ? "离线计算 · " + (result.trace?.length || 0) + " 步"
-    : [engine === "agent_loop" ? "Agent 联合诊断" : engine, trace.provider, trace.model].filter(Boolean).join(" · ");
+    : [engine === "agent_loop" ? "Agent 联合诊断" : engine === "scoped_model" ? "本机诊断 · 模型限读" : engine, trace.provider, trace.model].filter(Boolean).join(" · ");
   const heading = node("summary");
   heading.append(node("span", "第 " + rounds + " 轮"),
     node("span", view.title || r.summary.slice(0, 54), "collapsedTitle"), node("small", info));
@@ -1919,28 +1928,34 @@ function show(result, descriptionText) {
   }
   hero.append(tags);
   if (view.title) hero.append(node("h3", view.title));
-  const summary = engine === "offline" ? r.summary.replace(/^【[^】]+】/, "") : r.summary;
+  const summary = engine !== "agent_loop" ? r.summary.replace(/^【[^】]+】/, "") : r.summary;
   hero.append(node("p", summary, "reportSummary"));
   if (view.changes) hero.append(changeLine(view.changes, r));
   if (r.checks?.[0]) {
     const first = node("div", undefined, "priorityCheck");
     first.append(node("strong", view.controlled_retest ? "后续验收" : "优先检查"), node("span", r.checks[0].instruction));
+    const guideRound = rounds;
+    first.append(button("引导排查 →", () => guidance.open(guideRound, 0), "startGuide"));
     hero.append(first);
   }
   hero.append(metrics);
   article.append(hero);
+  if (view.inspection) article.append(inspectionDesk.receipt(view.inspection, engine));
   if (isDemo && demo && demo.stage < demo.steps.length) {
     const {id, stage, steps} = demo;
     const next = button("下一步  ·  " + steps[stage] + "  →", () => loadSample(id, stage + 1), "nextDemo");
     article.append(next);
   }
   if (view.crash_sites?.length) article.append(crashPanel(view.crash_sites, references, result.software_snippets || {}));
-  if (view.signals?.length) article.append(signalRows(view.signals, references));
+  if (view.signals?.length) article.append(signalRows(view.signals, references, rounds));
   for (const timeline of view.timelines || []) article.append(timelinePanel(timeline, references));
   for (const message of alerts) article.append(node("p", message, "warningBanner"));
   if (result.consistency) article.append(consistencyPanel(result.consistency));
   if (view.facts?.length) article.append(factDetails(view.facts, references));
-  article.append(checklist(r.checks, references, rounds));
+  if (view.as_built) article.append(repairs.snapshot(view.as_built));
+  const checksSection = checklist(r.checks, references, rounds, evidence);
+  article.append(checksSection);
+  guidance.register(rounds, r, evidence, checksSection);
   article.append(node("h3", "判读依据 · " + r.hypotheses.length));
   for (const h of r.hypotheses) article.append(candidate(h, references, result.roi_images || [], result.software_snippets || {}));
   if (!r.hypotheses.length) article.append(node("small", "现有证据不足以列出候选原因，请按检查清单补测。"));
@@ -2111,11 +2126,14 @@ el("stopAnalysis").onclick = () => {
   controller.abort();
 };
 
-el("form").onsubmit = async e => {
-  e.preventDefault();
+el("form").onsubmit = e => { e.preventDefault(); return analyzeRound(false); };
+el("openInspection").onclick = () => analyzeRound(true);
+
+async function analyzeRound(manualPreview) {
   if (busy || receiving) return;
   const text = description.value.trim();
-  if (!text && !files.size && !excluded.size && !measurements.length && !excludedMeasurementIds.size) {
+  const boardUpdate = rounds > 0 && repairs.changed();
+  if (!text && !files.size && !excluded.size && !measurements.length && !excludedMeasurementIds.size && !boardUpdate) {
     status("请先描述故障、添加读数或附件。", true);
     return;
   }
@@ -2128,6 +2146,7 @@ el("form").onsubmit = async e => {
     invalidField.reportValidity();
     return;
   }
+  if (!repairs.ready()) return;
   const entries = [...files];
   const pending = entries.filter(([, entry]) => !sent.has(entry.sha));
   if (pending.length > 160 || pending.reduce((sum, [, entry]) => sum + entry.bytes, 0) > 48 * 1024 * 1024) {
@@ -2141,10 +2160,10 @@ el("form").onsubmit = async e => {
     setIncluded(entry, true);
   }
   const controller = new AbortController(), requestId = crypto.randomUUID();
-  activeReview = {controller, requestId};
+  let fix = null;
   const payload = {
-    description: text || (rounds ? "更新本轮证据" : measurements.length ? "本轮提供实测读数" : "本轮仅添加附件"),
-    request_id: requestId, source: sessionSource, csv_specs: csvSpecs,
+    description: text || (boardUpdate ? "按本轮实物板状态重新核对" : rounds ? "更新本轮证据" : measurements.length ? "本轮提供实测读数" : "本轮仅添加附件"),
+    request_id: requestId, source: sessionSource, csv_specs: csvSpecs, ...repairs.request(),
     // The server merges retained IDs. Resending those records would duplicate them.
     measurements: measurements.filter(m => !m.id), excluded_measurement_ids: [...excludedMeasurementIds],
     files: [], excluded_shas: [...excluded], restored_shas: [...restored], regions, pdf_pages: pdfPages,
@@ -2154,25 +2173,44 @@ el("form").onsubmit = async e => {
     mode: effectiveMode(),
     provider_config: demo && el("demoOffline").checked ? {} : providerConfig()
   };
+  // A negative discovery result must never race a newly configured backend into a send.
+  if (payload.mode === "auto" && onlineAvailable === false) payload.mode = "offline";
+  const preview = manualPreview || payload.mode !== "offline";
   setBusy(true);
   const firstRound = !rounds;
-  studio.pending(payload.description);
   status("正在核对证据…");
   try {
     for (const [name, entry] of pending) {
       controller.signal.throwIfAborted();
       payload.files.push({name, data: await dataOf(entry.file, controller.signal)});
     }
+    if (preview) {
+      const decision = await inspectionDesk.inspect(payload, controller.signal);
+      if (!decision || decision.fix) {
+        fix = decision;
+        status("");
+        return;
+      }
+      Object.assign(payload, decision);
+      if (payload.local_only) payload.provider_config = {};
+    }
+    activeReview = {controller, requestId};
+    setBusy(true);
+    studio.pending(payload.description);
     const result = await streamReview(payload, controller.signal);
     controller.signal.throwIfAborted();
     rememberUploads(pending, result.evidence || [], result.memory_only_shas || []);
     restored.clear();
     rememberSession(result.session_id || sessionId);
     applyState(result);
+    for (const [name, entry] of files) {
+      if (result.historical_shas?.includes(entry.sha)) removeFile(name);
+    }
+    await repairs.restore(result);
     renderFiles();
     if (payload.mode === "claude_cli") {
       const trace = result.report?.model_trace;
-      setCliModel(result.engine === "agent_loop" && trace?.provider === "claude_cli" ? trace.model : "");
+      setCliModel(["agent_loop", "scoped_model"].includes(result.engine) && trace?.provider === "claude_cli" ? trace.model : "");
     }
     show(result, text);
     description.value = "";
@@ -2183,16 +2221,18 @@ el("form").onsubmit = async e => {
     if (controller.signal.aborted || error.name === "AbortError") {
       status("已停止本轮分析");
       if (!el("trace").childElementCount) el("tracePanel").hidden = true;
-      if (activeReview.cancel && !(await activeReview.cancel)?.ok) {
+      if (activeReview?.cancel && !(await activeReview.cancel)?.ok) {
         status("已停止本轮分析，未能确认服务端取消。", true);
       }
     } else status(error.message, true);
   } finally {
+    const started = !!activeReview;
     activeReview = null;
     setBusy(false);
-    studio.finish();
+    if (started) studio.finish();
+    if (fix) inspectionDesk.openSource(fix.fix, fix.rows);
   }
-};
+}
 
 const examples = {
   A: ["供电使能", "输入正常，输出近零", "VIN / EN", 2],
@@ -2294,6 +2334,9 @@ function clearWorkspaceState() {
   rounds = 0;
   lastMarkdown = lastJson = "";
   rememberSession("");
+  fieldDesk.reset();
+  guidance.reset();
+  repairs.reset();
   el("form").reset();
   resetReading();
   renderMeasurements();
@@ -2583,7 +2626,9 @@ async function restoreSession(id, switching = false) {
   try {
     const state = await getJson("/api/session/" + encodeURIComponent(id));
     if (switching) clearWorkspaceState();
+    fieldDesk.reset(state);
     applyState(state);
+    await repairs.restore(state);
     const history = state.rounds || [];
     const latest = history.filter(round => round.report).at(-1);
     const current = Array.isArray(latest?.evidence)
@@ -2598,7 +2643,8 @@ async function restoreSession(id, switching = false) {
         const detail = card?.detail || a.detail;
         const csvInfo = {channels: (detail?.channels || []).map(c => c.name || c),
           missing: !!detail?.missing_units?.length || !!latest?.warnings?.some(w => card?.id && w.startsWith(card.id + " ") && w.includes("缺少单位"))};
-        files.set(a.name, {sha, bytes: a.bytes, csvInfo});
+        const retained = card?.kind === "csv" ? {session_id:state.id, round:latest.round, sha256:sha} : null;
+        files.set(a.name, {sha, bytes:a.bytes, csvInfo, retained});
         if (state.eda_meta?.[a.name]) edaMeta.set(a.name, state.eda_meta[a.name]);
       }
     }
@@ -2617,7 +2663,8 @@ async function restoreSession(id, switching = false) {
     }
     rememberSession(state.id || id);
     studio.saved();
-    if (latest?.memory_only_shas?.length) {
+    if (state.checklist_warning) status(state.checklist_warning, true);
+    else if (latest?.memory_only_shas?.length) {
       status("已恢复历史报告。仅内存分析的固件与日志未保存，继续分析前请重新选择需要的文件。");
     } else status(latest ? "" : "该会话暂无诊断报告。");
   } catch (error) {
@@ -2639,6 +2686,10 @@ syncReadingFields();
 syncReadingKind();
 sampleButtons(el("standbySamples"), "standbySample");
 studio.start();
+guidance.start();
+repairs.start();
+waveCompare.start();
+blindDesk.start();
 standby();
 getJson("/api/config").then(config => {
   onlineAvailable = (config.available || []).some(mode => mode !== "offline" && mode !== "claude_cli");

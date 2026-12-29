@@ -63,7 +63,7 @@ const studio = (() => {
   let savedExclusions = new Set();
   function saved() { savedExclusions = new Set(excluded); }
   function dirty() {
-    return description.value.trim() || excludedMeasurementIds.size ||
+    return description.value.trim() || repairs.changed() || excludedMeasurementIds.size ||
       excluded.size !== savedExclusions.size || [...excluded].some(sha => !savedExclusions.has(sha)) ||
       measurements.some(m => !m.id) || [...files.values()].some(entry => !sent.has(entry.sha)) ||
       (el("measurementEditor").open && (el("measurementPoint").value.trim() || readingInput().value.trim()));
@@ -392,12 +392,15 @@ const studio = (() => {
     if (open && hidden) returnFocus = document.activeElement;
     if (open) {
       el("studio").classList.remove("navOpen");
+      if (which === "guide" && el("guideTab").hidden) which = "files";
       lastPanel = which;
-      const reading = which === "readings";
-      el("filePanel").hidden = reading;
-      el("readingPanel").hidden = !reading;
-      el("readingsTab").setAttribute("aria-pressed", String(reading));
-      el("filesTab").setAttribute("aria-pressed", String(!reading));
+      for (const [key, target] of [["files","filesTab"],["readings","readingsTab"],["guide","guideTab"],["repairs","repairTab"]]) {
+        const tab = el(target), active = key === which;
+        el(tab.getAttribute("aria-controls")).hidden = !active;
+        tab.setAttribute("aria-pressed", String(active));
+      }
+      if (which === "guide") guidance.render();
+      if (which === "repairs") repairs.load();
     }
     drawer.hidden = !open;
     el("form").classList.toggle("drawerOpen", open);
@@ -436,7 +439,7 @@ const studio = (() => {
     input.style.height = Math.min(input.scrollHeight + 2, limit) + "px";
     el("charCount").hidden = input.value.length < 500;
     el("canvas").classList.toggle("hasText", !!input.value.trim());
-    el("composer").classList.toggle("ready", !!(input.value.trim() || files.size || measurements.length || excluded.size));
+    el("composer").classList.toggle("ready", !!(input.value.trim() || files.size || measurements.length || excluded.size || repairs.changed()));
   }
   function syncMode() {
     const forced = !!demo && el("demoOffline").checked;
@@ -461,6 +464,7 @@ const studio = (() => {
       entry.append(icon(symbol), node("span", label));
       container.append(entry);
     };
+    if (repairs.label()) chip("chip", repairs.label(), () => panel(true, "repairs"));
     if (measurements.length) chip("gauge", measurements.length + " 条读数", () => readings(false));
     const limit = measurements.length ? 2 : 3;
     for (const [index, name] of Array.from(files.keys()).slice(0, limit).entries()) {
@@ -516,7 +520,7 @@ const studio = (() => {
   }
   function lock(value) {
     for (const item of document.querySelectorAll("#projectTree, #starterTree")) item.inert = value;
-    for (const control of document.querySelectorAll("#createProject, #editSession, #projectSwitch, #openExamples, #tryDemo, #sidebarClient, #sidebarConfig, #openClient, #addReading, #attached button, #starterActions button, #attachMenu button")) {
+    for (const control of document.querySelectorAll("#createProject, #editSession, #projectSwitch, #openExamples, #tryDemo, #sidebarClient, #sidebarConfig, #openClient, #addReading, #openInspection, #openBlind, #attached button, #starterActions button, #attachMenu button")) {
       control.disabled = value;
     }
     el("analyze").hidden = !!activeReview;
@@ -550,6 +554,8 @@ const studio = (() => {
     el("toggleEvidence").onclick = () => panel(el("evidenceDrawer").hidden);
     el("closeEvidence").onclick = () => panel(false);
     el("readingsTab").onclick = () => readings(false);
+    el("repairTab").onclick = () => panel(true,"repairs");
+    el("guideTab").onclick = () => guidance.open();
     el("filesTab").onclick = el("manageFiles").onclick = () => panel(true, "files");
     el("addReading").onclick = () => readings(true);
     el("pickFiles").onclick = () => el("files").click();
@@ -641,6 +647,6 @@ const studio = (() => {
     refresh();
     chips();
   }
-  return {start, saved, dirty, suggestFolder, useFolder, resize, sample, panel, readings, paint, refresh, chips, finish, pending, completed,
+  return {start, saved, dirty, allowSwitch, suggestFolder, useFolder, resize, sample, panel, readings, paint, refresh, chips, finish, pending, completed,
     lock, setScreen, icon, clearProject: () => project(""), inOverlay: () => compact.matches};
 })();

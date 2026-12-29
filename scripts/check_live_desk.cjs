@@ -54,6 +54,7 @@ async function verify(page, url) {
   }
   await page.locator("#configForm button[type=submit]").click();
   await byId("analyze").click();
+  if (online) await byId("inspectionConfirm").click();
   await page.locator("#analyze:enabled").waitFor({timeout:480000});
   await page.locator(".reportHero").first().waitFor();
   await save("review");
@@ -89,6 +90,25 @@ async function verify(page, url) {
   await locate.evaluate(button => button.scrollIntoView({block:"center"}));
   await save("selected");
   console.log("Verified " + result.engine + " / " + result.report.model_trace.model + " and a positive editor selection receipt.");
+  if (!online && result.report.checks[0].id.startsWith("check_unrouted_")) {
+    const expected = result.report.checks[0].id.slice("check_unrouted_".length);
+    await page.locator(".startGuide").first().click();
+    const linked = page.locator(".guideLocate").filter({hasText:expected}).first();
+    await linked.click();
+    const feedback = page.locator(".guideLocations").getByText("EDA 已确认选中 " + expected, {exact:false});
+    await feedback.waitFor({timeout:60000});
+    await save("guide-selected");
+    await page.locator(".guidedAction").click();
+    assert.equal(await byId("measurementPoint").inputValue(), expected);
+    assert.equal(await byId("measurementMetric").inputValue(), "continuity");
+    await byId("continuityValue").selectOption("开路");
+    assert.match(await byId("liveReading").innerText(), /支持开路假设/);
+    await byId("continuityValue").selectOption("导通");
+    assert.match(await byId("liveReading").innerText(), /已导通/);
+    await byId("continuityValue").selectOption("");
+    await byId("filesTab").click();
+    console.log("Guided navigation received a positive client receipt. Both synthetic continuity branches passed.");
+  }
   if (online || await page.locator(".edaTarget").count()) {
     const target = page.locator(".edaTarget").first();
     assert(await target.count(), "Expected a designator resolvable on both sheets");

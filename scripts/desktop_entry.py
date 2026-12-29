@@ -22,6 +22,9 @@ def desktop_main():
         from board_agent.mcp_server import main
         del sys.argv[1]
         return main() or 0
+    if sys.argv[1:2] == ["--blind"]:
+        from board_agent.blind import main
+        return main(sys.argv[2:])
     if "--self-test" in sys.argv:
         from board_agent.samples import replay, STAGES
         count = 0

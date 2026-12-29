@@ -881,7 +881,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
     write_data_nacks = []
     read_final_nacks = 0
 
-    def close_frame(ended_by):
+    def close_frame(ended_by, end_time):
         nonlocal current, bits, pending_bit, read_final_nacks
         if current is None:
             return
@@ -893,6 +893,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
         if bits:
             current["trailing_bits"] = len(bits)
         current["ended_by"] = ended_by
+        current["end_time_s"] = round(end_time, 12)
         total_bytes = len(current["data_bytes"])
         if current["rw"] == "R" and total_bytes > 0 and current["data_bytes"][-1]["ack"] is False:
             read_final_nacks += 1
@@ -921,6 +922,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
                 current["address_7bit"] = f"0x{byte_val >> 1:02X}"
                 current["rw"] = "R" if (byte_val & 1) else "W"
                 current["address_ack"] = ack
+                current["address_ack_time_s"] = round(times[i], 12)
             else:
                 idx = len(current["data_bytes"])
                 current["data_bytes"].append({"hex": f"0x{byte_val:02X}", "ack": ack})
@@ -941,7 +943,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
         if scl_prev == 1 and scl_now == 1 and sda_prev == 1 and sda_now == 0:
             if current is not None:
                 repeated_start_count += 1
-                close_frame("repeated_start")
+                close_frame("repeated_start", times[i])
             start_count += 1
             current = {
                 "start_time_s": round(times[i], 9),
@@ -958,7 +960,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
         if scl_prev == 1 and scl_now == 1 and sda_prev == 0 and sda_now == 1:
             if current is not None:
                 stop_count += 1
-                close_frame("stop")
+                close_frame("stop", times[i])
             continue
         if current is None:
             continue
@@ -980,7 +982,7 @@ def _decode_i2c_transactions(times, scl_logic, sda_logic):
                 push_bit(sda_now)
 
     if current is not None:
-        close_frame("incomplete")
+        close_frame("incomplete", times[-1])
 
     addr_acks = sorted({tx["address_7bit"] for tx in transactions
                         if tx["address_7bit"] and tx["address_ack"] is True})
@@ -1993,7 +1995,7 @@ def _supply_columns(table, spec, primary_unit):
     return {k: v for k, v in cols.items() if v}, errors
 
 
-def capture(base, spec, task="auto", raw_bytes: bytes | None = None, *, _parsed_table=None):
+def capture(base, spec, task="auto", raw_bytes: bytes | None = None, *, _parsed_table=None, _series=None):
     """Read an inclusive time window. Headers, units and probe identity are explicit.
 
     ``task`` selects the analysis: ``auto`` decides from the declared unit and
@@ -2241,6 +2243,10 @@ def capture(base, spec, task="auto", raw_bytes: bytes | None = None, *, _parsed_
                 actual_sample_rate_Hz=round(1 / step, 3) if step > 0 else None,
                 window_duration_s=round(times[-1] - times[0], 9))
     meta["task"] = mode
+    if _series is not None:
+        # Opt-in, transient values for the local comparison viewer only. Never return in reports.
+        _series.update(times=times, values=values, secondary=sec_values,
+                       secondary_unit=norm_sec_unit, secondary_channel=secondary_channel)
     if mode == "i2c":
         if secondary_channel:
             meta["secondary_channel"] = secondary_channel

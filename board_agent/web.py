@@ -22,6 +22,8 @@ from .agent import ReviewCancelled
 from .eda_pair import SIZE_LIMIT, disconnect_client, pair
 from . import eda_client
 from .workspace import Workspace
+from . import asbuilt, comparison, playback
+from .casework import checklist_marks, mark_check, retained_csv
 from .intake import review
 from .launcher import PORT, capabilities
 from .providers import ProviderError, available_modes, build, build_auto_candidates
@@ -276,8 +278,16 @@ class Handler(BaseHTTPRequestHandler):
         route = urllib.parse.urlsplit(self.path).path
         assets = {"/": ("intake.html", "text/html"),
                   "/examples": ("index.html", "text/html"),
+                  "/inspection.js": ("inspection.js", "text/javascript"),
+                  "/inspection.css": ("inspection.css", "text/css"),
+                  "/blind.js": ("blind.js", "text/javascript"),
                   "/intake.js": ("intake.js", "text/javascript"),
                   "/workspace.js": ("workspace.js", "text/javascript"),
+                  "/field.js": ("field.js", "text/javascript"),
+                  "/comparison.js": ("comparison.js", "text/javascript"),
+                  "/comparison.css": ("comparison.css", "text/css"),
+                  "/repairs.js": ("repairs.js", "text/javascript"),
+                  "/guidance.js": ("guidance.js", "text/javascript"),
                   "/intake.css": ("intake.css", "text/css"),
                   "/app.js": ("app.js", "text/javascript"),
                   "/style.css": ("style.css", "text/css")}
@@ -335,7 +345,11 @@ class Handler(BaseHTTPRequestHandler):
                 session = SessionStore().load(identifier)
             except ValueError as exc:
                 return self.reply(404, {"error": str(exc)})
-            return self.reply(200, session.state)
+            try:
+                marks = checklist_marks(session)
+            except ValueError as exc:
+                return self.reply(200, {**session.state, "checklist_warning": str(exc)})
+            return self.reply(200, {**session.state, "checklist_marks": marks})
         return self.reply(404, {"error": "页面不存在"})
 
     def end_headers(self):
@@ -440,7 +454,8 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_POST(self):
-        routes = {"/api/run", "/api/review", "/api/review/cancel", "/api/config/test", "/api/workspace",
+        routes = {"/api/run", "/api/playback", "/api/review/preview", "/api/review", "/api/review/cancel", "/api/config/test", "/api/workspace",
+                  "/api/field/capture", "/api/field/check", "/api/field/boards", "/api/field/wave",
                   "/api/client/projects", "/api/client/sync", "/api/client/locate",
                   "/api/client/disconnect"}
         if self.path not in routes and not self.path.startswith("/api/eda/"):
@@ -454,7 +469,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "需要 JSON 格式"})
         try:
-            limit = {"/api/review": BODY_LIMIT, "/api/config/test": 4096,
+            limit = {"/api/review": BODY_LIMIT, "/api/review/preview": BODY_LIMIT,
+                     "/api/field/wave": BODY_LIMIT, "/api/config/test": 4096,
                      "/api/review/cancel": 4096}.get(
                 self.path, SIZE_LIMIT if self.path == "/api/eda/send" else 8192)
             data = self.read_json(limit)
@@ -473,7 +489,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/review" and data.get("stream"):
             return self.stream_review(data)
         try:
-            if self.path == "/api/workspace":
+            if self.path == "/api/field/capture":
+                return self.reply(200, retained_csv(SessionStore(), data), "application/octet-stream")
+            if self.path == "/api/field/check":
+                result = mark_check(SessionStore(), data)
+            elif self.path == "/api/field/wave":
+                result = comparison.request(SessionStore(), data)
+            elif self.path == "/api/field/boards":
+                result = asbuilt.change(SessionStore(), data)
+            elif self.path == "/api/workspace":
                 result = Workspace(SessionStore()).change(data)
             elif self.path == "/api/client/projects":
                 result = eda_client.projects()
@@ -490,6 +514,10 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "locate":
                     data = resolve_locate(data)
                 result = pair(action, data)
+            elif self.path == "/api/playback":
+                result = playback.request(data)
+            elif self.path == "/api/review/preview":
+                result = review(data, _preview=True)
             elif self.path == "/api/review":
                 sid = ensure_session_id(data)
                 lock = session_lock(sid)

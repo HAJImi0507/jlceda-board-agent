@@ -632,6 +632,7 @@ def markdown(report, evidence_cards=None, warnings=None):
     evidence_cards, warnings = _plain(evidence_cards), _plain(warnings)
     trace = report.get("model_trace") or {}
     view = report.get("diagnostic") or {}
+    from . import asbuilt, inspection
     lines = ["# 首板故障联合诊断报告", ""]
     if view.get("source") == "synthetic":
         lines += ["> 模拟数据 · 仅用于复算诊断流程，不能作为实板验收记录。", ""]
@@ -644,6 +645,8 @@ def markdown(report, evidence_cards=None, warnings=None):
     if trace.get("mode") == "offline":
         summary = re.sub(r"^【[^】]+】", "", summary)
     lines += [f"结论状态：**{label}**", "", summary, ""]
+    lines += asbuilt.markdown(view.get("as_built"))
+    lines += inspection.describe(view.get("inspection"))
     change = view.get("changes")
     if change:
         lines += [f"### 相比第 {change['previous_round']} 轮", ""]

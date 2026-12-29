@@ -1,7 +1,7 @@
 # 首板故障反推与软硬物理联合诊断 Agent（Board Agent）
 
 [![Release](https://img.shields.io/badge/Release-v2.7.0-4be3b5?style=flat-square)](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0)
-[![Tests](https://img.shields.io/badge/Tests-370%20Passing-2ea44f?style=flat-square)](#验收对照表对照立项目标)
+[![Tests](https://img.shields.io/badge/Tests-416%20Passing-2ea44f?style=flat-square)](#验收对照表对照立项目标)
 [![JLCEDA](https://img.shields.io/badge/JLCEDA%20Pro-%3E%3D4.1.0-1f6feb?style=flat-square)](#接入嘉立创-eda)
 [![Offline](https://img.shields.io/badge/Mode-纯本地离线可用-blueviolet?style=flat-square)](#模型接入与兼容性验证记录)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
@@ -44,11 +44,17 @@
 一核四端：CLI、`/examples` 示例页、首页自由上传与标准 **MCP Server**（`python -X utf8 -m board_agent.mcp_server`）共用同一个解析内核（`eda_parser`）和同一个确定性波形/工程工具箱（`evidence` / `tools`）。
 CLI 与 `/examples` 按 `case.json` 的测点映射运行 `diagnose.assess()` 规则验收；首页是自由多模态输入，不读取 `case.json`，经 `report.validate()` 硬校验，物理测点由用户描述或 Agent 工具核对。
 
-## 本地版 2.7.0 快速体验
+## 本地版 2.9.0 快速体验
+
+[证据体检与盲测回放](docs/证据体检与盲测回放-2.9.md) · 在输入框旁点「体检」核对采样条件和读数。在线分析前可以限制模型可读的资料，部分授权时会保留完整的本机主结论。左侧「盲测与回放」可运行 16 个模拟场景、26 轮回归，也可按历史轮次核对原件后离线复算。
+
+模拟盲测可以用题组编号复现。它检查软件的确定性行为，不能用来推算实板诊断命中率。
+
+[首板实测与返修指南](docs/首板实测与返修-2.8.md) · 点「引导排查」逐步回填实测，在「证据 → 返修」管理每块样板的改动，从左侧「波形对比」查看两次采集。三项操作都可离线体验。
 
 **项目工作台**　左侧按项目整理诊断，`Ctrl+K` 搜索，`Ctrl+I` 新建。中间写现象，`Enter` 发送，`Shift+Enter` 换行。右上角「证据」打开波形、附件与实测面板。点太阳或月亮切换主题。参见[工作台指南](docs/项目工作台-2.7.md)。
 
-**已验证的联调路径**　用嘉立创 EDA 专业版打开工程，在输入框点「连接 EDA」读取当前板，再选择「本机 CLI 已配置的模型」并测试连接。选择在线模式会将文字证据发送到配置的模型服务。参见[客户端与模型联调记录](docs/客户端与模型联调-2.6.md)。
+**此前验证的联调路径**　用嘉立创 EDA 专业版打开工程，在输入框点「连接 EDA」读取当前板，再选择「本机 CLI 已配置的模型」并测试连接。选择在线模式会将文字证据发送到配置的模型服务。参见[客户端与模型联调记录](docs/客户端与模型联调-2.6.md)。
 
 **Windows 便携版**　完整解压后双击 `BoardAgent.exe`，保留同级的 `_internal` 目录。无需安装 Python 或配置模型密钥。[便携版使用说明](docs/便携版使用说明.md) 包含历史目录、离线选项和故障排查。源码目录可通过 `python -X utf8 scripts/build_windows.py .\dist\BoardAgent` 构建便携包。
 
@@ -87,7 +93,7 @@ board-agent-mcp --root .         # 启动零依赖 MCP Server（图片 ROI 裁�
 
 > 若已安装 `uv`，也可直接一行拉起工作台：
 > `uvx --with "Pillow>=10,<14" --with "PyMuPDF>=1.24.3,<3" --from git+https://github.com/HAJImi0507/jlceda-board-agent.git board-agent-web --open`
-> 本地构建的 2.7.0 Wheel 包含十个案例及两份参考工程。历史版本资源可能不同。
+> 本地构建的 2.9.0 Wheel 包含十个案例及两份参考工程。历史版本资源可能不同。
 
 打开 [联合诊断台](http://127.0.0.1:8765/) 描述故障，可附板照、示波器或逻辑分析仪截图、PDF、TXT、波形 CSV、多平台固件与链接脚本（`.ioc`/`.c`/`.h`/`.cpp`/`.hpp`/`.ino`/`.ld`/`.dts`/`.dtsi`/`.conf`/`.ini`）、运行日志/崩溃转储/符号表（`.log`/`.jsonl`/`.crash`/`.dump`/`.snapshot.json`/`.map`/`.elf`/`.axf`，可选择仅在内存中读取原文件，提取结果仍会保存），以及嘉立创 EDA 的工程文件、工程文件夹或 ZIP。附件解包后合计上限 48 MiB、160 个文件；每轮最多 16 张图片或 PDF 页。
 
@@ -151,24 +157,29 @@ MCP 客户端配置示例（`mcpServers`）：
 
 共暴露 11 个只读工具（`load_eda_project`、`load_evidence_file` + 9 个确定性软硬联合分析与知识库工具，均标记 `readOnlyHint: true`）与 2 个只读资源（`board-agent://knowledge/catalog`、`board-agent://session/overview`）。
 
-## 运行串口示例
+## 运行串口示例（可运行测试案例 B）
 
-在包含本 README 的目录打开 PowerShell。使用 Python 3.11 或更高版本，除网页依赖外无第三方 Python 依赖。默认调用已配置模型的 DSH headless；程序按 `BOARD_AGENT_DSH`、PATH、本机桌面版启动器 `C:/dsh/resources/runtime/cli/bin/dsh.cmd` 的顺序寻找入口。只复算结果可加 `--offline`，也可用 `--provider openai_compat|gemini` 切换后端。
+在包含本 README 的目录打开 PowerShell。纯 CLI 核心案例仅需 **Python 3.11 或更高版本、零第三方依赖**，直接复制下方 `--offline` 命令即可离线复算（如需完整网页图片/PDF 功能，请先执行 `python -m pip install -r requirements-web.txt`）。如需启用在线大模型决策，去掉 `--offline` 或传入 `--provider openai_compat|gemini|claude_cli` 即可；默认在线模式按 `BOARD_AGENT_DSH`、PATH、本机桌面版启动器 `C:/dsh/resources/runtime/cli/bin/dsh.cmd` 的顺序寻找入口。
 
 ```powershell
-python -X utf8 -m board_agent examples/B/case.json
-python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.json
-python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.json --add examples/B/retest.json
+# 第 1 轮（预期：算出 PA9_TX 位宽 104.00 µs / 约 9615 baud，提示核对接收端波特率）
+python -X utf8 -m board_agent examples/B/case.json --offline
+
+# 第 2 轮（预期：识别 115200 baud 失配，要求仅调整接收端后受控复测）
+python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.json --offline
+
+# 第 3 轮（预期：绑定 tx.csv SHA-256 哈希，连续收到 55 后判复测完成）
+python -X utf8 -m board_agent examples/B/case.json --add examples/B/followup.json --add examples/B/retest.json --offline
 ```
 
 第一轮在 H4-15 的 `PA9_TX` 波形中找到约 104 µs 的位宽（9615 baud），并请求接收设置。第二轮收到 115200 baud 的设置，指出它与发送速率不一致，并要求改回发送速率复测。第三轮读取只改变接收端后连续收到 `55` 的模拟记录，完成这个软件案例。旧测量与旧配置保存在各自的输入文件中；追加文件按命令行顺序应用，同名字段采用最近一次提供的值。复测结论绑定到当时的 TX 波形 SHA-256，替换波形后旧复测自动作废。
 
-## 另外两个案例
+## 另外两个案例（可运行测试案例 A / C）
 
-| 案例 | 运行命令 | 补测内容与预期结果 |
+| 案例 | 离线运行命令（零依赖，复制即跑） | 补测内容与预期结果 |
 |---|---|---|
-| A · 供电使能 | `python -X utf8 -m board_agent examples/A/case.json` | 初诊缺少 EN。追加 `--add examples/A/followup.json` 后，结合 U3-2、R7-1 和 F1-2 的读数，把排查范围收窄到使能支路。阈值为示例案例的筛查参数。 |
-| C · 输出纹波 | `python -X utf8 -m board_agent examples/C/case.json` | 在 C5 两端算出两段波形分别为 20 和 80 mVpp。追加 `--add examples/C/followup.json` 后，在给定的匹配测量条件下报告 +60 mV 的变化。布局根因仍需额外的受控对照。 |
+| A · 供电使能 | `python -X utf8 -m board_agent examples/A/case.json --offline`<br>`python -X utf8 -m board_agent examples/A/case.json --add examples/A/followup.json --offline` | 第 1 轮缺 EN，请求补测 `measure_en`；第 2 轮结合 U3-2、R7-1 和 F1-2 读数，将排查范围收窄至使能支路（阈值为示例案例筛查参数）。 |
+| C · 输出纹波 | `python -X utf8 -m board_agent examples/C/case.json --offline`<br>`python -X utf8 -m board_agent examples/C/case.json --add examples/C/followup.json --offline` | 第 1 轮在 C5 两端算出 20.00 / 80.00 mVpp，因条件未对齐拒绝直接对比（`align_setup`）；第 2 轮补齐匹配条件后报告 `+60.00 mV` 变化，布局根因保留待受控对照。 |
 
 三个案例的初诊、补测报告保存在各自的 `examples` 子目录，B 另有复测报告。运行时默认打印 Markdown；用 `--out 我的报告.md` 保存结果，或用 `--json --out 证据.json` 导出完整索引，包含工程及波形 SHA-256、原理图路径、PCB 对象 ID、选窗信息与复测绑定。模型生成的选择理由在不同运行间可能有差异。
 
@@ -222,7 +233,7 @@ node scripts/check_desk.cjs .\dist\BoardAgent\BoardAgent.exe
 
 | 验收项目 | 命令 / 入口 | 预期结果与证据 | 状态 |
 |---|---|---|---|
-| **自动化回归测试** | `python -X utf8 -m unittest -v` | 370 项通过（集中于 `tests/`，不依赖本机 DSH 安装，覆盖解析、9 个只读工具、仪器原生 CSV 与 I²C/SPI/PWM/复位/CAN/RS485/USB 波形分析、多平台固件（STM32 HAL/LL、ESP32、Arduino、Zephyr、.ld）与 HardFault/ESP32 RISC-V/RTOS/VTOR/Flash/.map 运行态联合诊断、92 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
+| **自动化回归测试** | `python -X utf8 -m unittest -v` | 416 项检查（集中于 `tests/`，不依赖本机 DSH 安装，覆盖解析、9 个只读工具、仪器原生 CSV 与 I²C/SPI/PWM/复位/CAN/RS485/USB 波形分析、多平台固件（STM32 HAL/LL、ESP32、Arduino、Zephyr、.ld）与 HardFault/ESP32 RISC-V/RTOS/VTOR/Flash/.map 运行态联合诊断、92 条故障知识库、MCP Server、零依赖 Web 懒加载、GBK 输出、安装态降级、会话、插件协议、Agent Loop 与安全边界） | ✅ 已达成 |
 | **EDA 插件包同步** | `python -X utf8 scripts/build_eext.py --check` | `eda_extension/board-agent.eext`（v0.4.0，含图标/README/CHANGELOG）与 `board_agent/bundled/board-agent.eext` 逐字节一致（`ok: true`） | ✅ 已达成 |
 | **案例 A · 供电使能** | `python -X utf8 -m board_agent examples/A/case.json --offline` 及追加 `followup.json` | 缺 EN 请求 `measure_en`；补测后定位到使能支路（`compare_en`），报告见 `examples/A/` | ✅ 已达成 |
 | **案例 B · UART 乱码** | `python -X utf8 -m board_agent examples/B/case.json --offline` 及追加 `followup.json`、`retest.json` | 算出位宽 `104.00 µs / 9615 baud`，识别 `115200` 失配，受控复测绑定 `tx.csv` 哈希后判 `complete`，报告见 `examples/B/` | ✅ 已达成 |

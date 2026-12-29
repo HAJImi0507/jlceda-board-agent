@@ -375,6 +375,7 @@ details[open]:not(.popup)>summary::before { transform:translateY(-2px) rotate(45
 .checks li .row { flex-wrap:nowrap; align-items:flex-start; gap:12px; }
 .checks label { display:flex; gap:6px; flex:1; align-items:baseline; font-size:14px; color:var(--ink); line-height:1.75; cursor:pointer; overflow-wrap:anywhere; }
 .checks label input { align-self:flex-start; margin-top:5px; }
+.taskState { display:block; margin:4px 0 4px 21px; color:var(--mint); }
 .checks li:has(input:checked) label { color:var(--muted); }
 .fillCheck { min-height:27px; font-size:12px; padding:3px 9px; color:var(--mint); flex:none; border-color:var(--line); }
 .branchGrid,.actionGrid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:10px 0; }
@@ -713,3 +714,61 @@ dialog .row>.quiet, #projectClose { color:var(--muted); font-size:16px; padding:
 @media (prefers-reduced-motion: reduce) {
   *,*::before,*::after { transition:none!important; animation:none!important; }
 }
+
+.drawerTabs {gap:10px; align-items:center}
+.drawerTabs button {font-size:13px; white-space:nowrap}
+.startGuide {color:var(--mint); align-self:center; margin-left:auto; flex:none; background:var(--sheet); border-color:var(--line); border-radius:8px}
+.guideTop,.guideNext {justify-content:space-between}
+.guideSteps,.guideLocations {display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:14px 0}
+.guideSteps button {font:13px var(--mono); min-width:35px; border-radius:20px}
+.guideSteps button[aria-current=step] {color:var(--on-mint); background:var(--mint-fill)}
+.guideInstruction {padding:16px; border:1px solid var(--line); border-radius:14px; background:var(--sheet); margin-bottom:12px; overflow-wrap:anywhere}
+.guideInstruction h3 {line-height:1.72; font-size:15px; margin:6px 0 12px}
+.guideInstruction>small,.guideLocate {color:var(--mint)}
+.guideLocations:empty,.guideLocations small:empty {display:none}
+.guideLocations small {flex-basis:100%}
+#guidePanel .branchGrid {grid-template-columns:1fr}
+#guidePanel .suggested {box-shadow:0 0 0 1px var(--mint)}
+.guideNext {margin-top:18px}
+.guideFoot {display:block; margin-top:14px; line-height:1.7}
+.stepResult {padding:10px 12px; border-radius:10px; margin-top:10px; background:var(--hover); color:var(--body); font-size:13px; overflow-wrap:anywhere}
+.stepResult strong {display:block; margin-bottom:4px; color:var(--blue)}
+.stepResult.warn strong {color:var(--amber)}
+.stepResult.pass strong {color:var(--mint)}
+#referenceRange {margin-top:10px}
+#checkAnswer {max-width:100%; text-overflow:ellipsis}
+#checkLink {overflow-wrap:anywhere}
+@media(max-width:680px) {
+  .drawerTabs {gap:6px; overflow-x:auto}
+  .priorityCheck {flex-wrap:wrap; gap:8px}
+  .priorityCheck span {flex:1 0 65%}
+}
+
+#repairPanel details {padding:10px 0}
+#repairPanel .stackLabel {display:grid; gap:6px; margin:16px 0 6px}
+#repairPanel .row {gap:8px}
+#repairPanel small,.physicalSnapshot small {display:block; line-height:1.68; overflow-wrap:anywhere}
+#newSpecimen input {min-width:0; flex:1}
+#newSpecimen .row,#repairEditor .compactGrid {margin-top:12px}
+#repairNote {resize:vertical; min-height:58px}
+#repairMessage:empty {display:none}
+#boardCard,.repairEntry,.physicalSnapshot {padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--sheet); overflow-wrap:anywhere}
+#boardCard {background:var(--mint-wash); margin:8px 0}
+#boardCard strong {color:var(--mint)}
+#repairEditor {border-block:1px solid var(--line)}
+.boardExports {margin:14px 0}
+.boardExports button {flex:1; min-width:0; font-size:12px}
+.repairEntry {margin-bottom:12px; padding-bottom:4px}
+.repairEntry p,.physicalNote {font-size:13px; color:var(--body); margin:8px 0}
+.repairEntry select {margin-top:8px; max-width:100%; text-overflow:ellipsis}
+.repairEntry .actions {margin-top:10px}
+.repairEntry .row small {flex:none}
+.repairEntry:is(.applied,.verified) .row small,.physicalNote {color:var(--mint)}
+.repairEntry.undone {background:none; color:var(--muted)}
+.repairEntry summary,.emptyLedger {font-size:12px; color:var(--muted)}
+.physicalSnapshot {margin:14px 0}
+.physicalDelta {border-top:1px solid var(--line); margin-top:10px; padding-top:10px; font-size:13px}
+.planRepair {color:var(--muted);font-size:12px}
+#repairPanel :is(input,select,textarea) {min-width:0}
+#repairPanel select {width:100%}
+#repairPanel .compactGrid {grid-template-columns:repeat(2,minmax(0,1fr))}

@@ -16,7 +16,7 @@ def _capture_spec(item):
     return {k: v for k, v in spec.items() if v not in (None, "", {}, [])}
 
 
-def bind_measurements(measurements, store, ir, current_round):
+def bind_measurements(measurements, store, ir, current_round, specimen=""):
     """Assign origins on ingestion. Recompute validity, never rewrite an older origin."""
     boards = sorted(str(key) for key in ir.groups()) if ir else []
     items = list(store.items.values())
@@ -33,10 +33,15 @@ def bind_measurements(measurements, store, ir, current_round):
         capture = m.get("capture_sha256")
         if current_round is None or m.get("round") == current_round:
             m["binding"] = {"board": board_id}
+            if specimen:
+                m["binding"]["specimen"] = specimen
             if capture:
                 m["binding"]["capture"] = inputs.get(capture)
         binding = m.get("binding") or {}
         is_retest = m.get("kind") == "retest"
+        if binding.get("specimen", "") != specimen:
+            m["stale_reason"] = "实物板或返修状态已变化，请在当前板上重新测量"
+            continue
         if capture and capture not in waves:
             m["stale_reason"] = f"绑定的原始波形哈希 {capture[:12]} 已变更或移除，该复测记录已作废"
         elif not binding and is_retest:
@@ -55,10 +60,12 @@ def bind_measurements(measurements, store, ir, current_round):
         key = (m.get("metric"), m.get("point", "").strip().casefold())
         if not is_retest:
             key += ("measured", m.get("condition", "").strip().casefold())
-        prior = newest.get(key)
-        if prior and (is_retest or prior.get("round") != m.get("round")):
-            prior["stale_reason"] = f"已由同一测点的新记录 {m['id']} 替代"
-        newest[key] = m
+        prior = newest.setdefault(key, [])
+        if prior and (is_retest or prior[-1].get("round") != m.get("round")):
+            for old in prior:
+                old["stale_reason"] = f"已由同一测点的新记录 {m['id']} 替代"
+            prior.clear()
+        prior.append(m)
 
 
 def bind_retest_support(measurements, store, report, current_round):
