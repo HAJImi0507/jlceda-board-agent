@@ -1,6 +1,6 @@
 # 首板故障反推与软硬物理联合诊断 Agent（Board Agent）
 
-[![Release](https://img.shields.io/badge/Release-v2.7.0-4be3b5?style=flat-square)](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0)
+[![Release](https://img.shields.io/badge/Release-v2.9.0-4be3b5?style=flat-square)](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.9.0)
 [![Tests](https://img.shields.io/badge/Tests-416%20Passing-2ea44f?style=flat-square)](#验收对照表对照立项目标)
 [![JLCEDA](https://img.shields.io/badge/JLCEDA%20Pro-%3E%3D4.1.0-1f6feb?style=flat-square)](#接入嘉立创-eda)
 [![Offline](https://img.shields.io/badge/Mode-纯本地离线可用-blueviolet?style=flat-square)](#模型接入与兼容性验证记录)
@@ -8,7 +8,7 @@
 
 > **#嘉立创EDA AI生态热身赛** · AI Agent 赛道参赛项目（Codex × Gemini 联合打磨）
 >
-> **[⬇ 下载 Windows 便携版 & EDA 插件（v2.7.0）](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0)** ｜ **[▶ B站演示视频](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](docs/立项方案.md)**
+> **[⬇ 下载 Windows 便携版 & EDA 插件（v2.9.0）](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.9.0)** ｜ **[▶ B站演示视频](https://www.bilibili.com/video/BV1SgUSzbEu2/)** ｜ **[📖 用户与评委操作手册](docs/USER_GUIDE.md)** ｜ **[立项方案](docs/立项方案.md)**
 
 **大家都在用 AI 画 PCB，那板子打回来上电不工作、串口乱码、莫名重启怎么办？**  
 把 **嘉立创 EDA 工程** + **示波器/逻辑分析仪原生 CSV** + **固件源码 / `.elf` / 崩溃快照** 丢进 Board Agent，它会按证据逐轮排查、拒绝无依据瞎确诊，并支持**直连嘉立创 EDA 客户端一键反向高亮定位到原理图 / PCB 具体器件**。
@@ -21,7 +21,7 @@
 
 ### ⚡ 30 秒开箱体验（免配 Python / 免 API Key）
 
-1. **下载解压**：前往 [Releases v2.7.0](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0) 下载 `BoardAgent-v2.7.0-win64.zip` 完整解压（保留同级 `_internal` 目录），双击 **`BoardAgent.exe`** 即可自动打开本地诊断台；或克隆源码双击 [启动诊断台.bat](启动诊断台.bat)。
+1. **下载解压**：前往 [Releases v2.9.0](https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.9.0) 下载 `BoardAgent-v2.9.0-win64.zip` 完整解压（保留同级 `_internal` 目录），双击 **`BoardAgent.exe`** 即可自动打开本地诊断台；或克隆源码双击 [启动诊断台.bat](启动诊断台.bat)。
 2. **体验内置 10 大案例**：点左侧「案例库」，推荐先试 **F2 · 看门狗复测打假**、**I · 崩溃地址穿透 ELF 定位源码第 8 行** 或 **D · I²C 无应答**（默认纯本地离线复算，保密图纸不外传）。
 3. **直连嘉立创 EDA**：在嘉立创 EDA 专业版打开工程后，在输入框点「连接 EDA → 同步当前板」，分析完成即可点「在嘉立创 EDA 中定位高亮」。
 
@@ -29,7 +29,7 @@
 
 | 现代 AI 项目工作台（明暗双主题 + 多项目侧栏） |
 | :---: |
-| ![Board Agent 2.7 明暗双主题工作台](docs/images/workbench-dual-theme.png) |
+| ![Board Agent 明暗双主题工作台](docs/images/workbench-dual-theme.png) |
 
 | 防幻觉采样密度拒判（案例 F2：500 ms 驳回 → 5 ms 通过） | 仅凭死机地址穿透 ELF 追到源码第 8 行（案例 I） |
 | :---: | :---: |
@@ -263,7 +263,8 @@ node scripts/check_desk.cjs .\dist\BoardAgent\BoardAgent.exe
 
 - **B站完整版介绍视频**（2分18秒 · 全程配音+中文字幕）：https://www.bilibili.com/video/BV1SgUSzbEu2/
 - **抖音完整版介绍视频**（4:3 & 3:4 原生双封面）：https://www.douyin.com/video/7722366076268465418
-- **GitHub v2.7.0 Release**（附嘉立创 EDA 插件 `.eext` v0.4.0）：https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.7.0
+- **抖音实机直连 EDA 双向高亮演示（v2.9）**：https://www.douyin.com/video/7724599817246133547
+- **GitHub v2.9.0 Release**（附 Windows 便携版 `BoardAgent-v2.9.0-win64.zip` 与嘉立创 EDA 插件 `.eext` v0.4.0）：https://github.com/HAJImi0507/jlceda-board-agent/releases/tag/v2.9.0
 - 详细操作与评委验收步骤见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
 ## 开源协议
